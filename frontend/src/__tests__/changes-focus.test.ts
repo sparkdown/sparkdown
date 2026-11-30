@@ -49,6 +49,40 @@ describe('Changes list focus after it loads', () => {
   });
 });
 
+describe('Diff pane after a commit', () => {
+  function withTab(tab: unknown) {
+    const ctx = { tabs: { activeTab: () => tab } };
+    const diff = new DiffController(ctx as never, {} as never);
+    const order: string[] = [];
+    const d = diff as unknown as {
+      changesView: unknown;
+      refreshBranch(): Promise<void>;
+      showDiffForTab(t: unknown): Promise<void>;
+      refreshAfterGitAction(): Promise<void>;
+    };
+    d.changesView = { refresh: async () => void order.push('changes') };
+    d.refreshBranch = async () => void order.push('branch');
+    const shown = vi.fn(async () => void order.push('diff'));
+    d.showDiffForTab = shown;
+    return { d, order, shown };
+  }
+
+  it('re-renders the open diff after the list refresh', async () => {
+    const tab = { id: 't1', path: '/r/notes.md', viewMode: 'diff' };
+    const { d, order, shown } = withTab(tab);
+    await d.refreshAfterGitAction();
+    expect(order).toEqual(['changes', 'branch', 'diff']);
+    expect(shown).toHaveBeenCalledWith(tab);
+  });
+
+  it('leaves an editor tab alone', async () => {
+    const { d, order, shown } = withTab({ id: 't2', path: '/r/notes.md', viewMode: 'edit' });
+    await d.refreshAfterGitAction();
+    expect(order).toEqual(['changes', 'branch']);
+    expect(shown).not.toHaveBeenCalled();
+  });
+});
+
 describe('isTextField', () => {
   it('is true for text inputs, text areas and selects only', () => {
     const el = (html: string) => {

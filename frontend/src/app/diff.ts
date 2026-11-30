@@ -205,10 +205,7 @@ export class DiffController {
         },
         {
           repoRoot: () => this.changesView?.getRepoRoot() ?? null,
-          refresh: async () => {
-            await this.changesView?.refresh();
-            await this.refreshBranch();
-          },
+          refresh: () => this.refreshAfterGitAction(),
           report: this.deps.gitReporter,
           onPushRejected: () => this.fetcher?.afterRejectedPush(),
           lastFetched: () => this.fetcher?.lastFetchedAt() ?? null,
@@ -467,6 +464,18 @@ export class DiffController {
     const tab = this.ctx.tabs.activeTab();
     if (!tab?.path || !this.deps.openAt) return;
     await this.deps.openAt(tab.path, line, 1);
+  }
+
+  /**
+   * After Commit, Pull or Push: refresh Changes and the branch, then the
+   * open diff, whose Staged / Unstaged layers may have changed too (a
+   * committed hunk leaves Staged). The watcher refreshes only the list.
+   */
+  private async refreshAfterGitAction(): Promise<void> {
+    await this.changesView?.refresh();
+    await this.refreshBranch();
+    const tab = this.ctx.tabs.activeTab();
+    if (tab && isDiff(tab)) await this.showDiffForTab(tab);
   }
 
   /** Stage or unstage one hunk, or the whole layer, from a button on the diff. */
