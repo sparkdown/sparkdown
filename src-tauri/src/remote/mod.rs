@@ -206,10 +206,10 @@ pub fn connect_with(
 
 /// Remote `command -v` probe body. Always ends with `true` so a missing last
 /// bin does not make the whole SSH call fail (`ssh_run` treats non-zero as Err).
-fn detect_agent_probe_inner(safe_bins: &[&str]) -> String {
+fn detect_agent_probe_inner(names: &[&str]) -> String {
     format!(
         "for b in {}; do command -v \"$b\" >/dev/null 2>&1 && echo \"$b\"; done; true",
-        safe_bins.join(" ")
+        names.join(" ")
     )
 }
 
@@ -218,7 +218,7 @@ fn detect_agent_probe_inner(safe_bins: &[&str]) -> String {
 /// no session is active or the probe fails.
 pub fn detect_agent_bins(bins: &[&str]) -> Option<Vec<String>> {
     let session = current_session()?;
-    let safe: Vec<&str> = bins
+    let wanted: Vec<&str> = bins
         .iter()
         .copied()
         .filter(|b| {
@@ -226,17 +226,69 @@ pub fn detect_agent_bins(bins: &[&str]) -> Option<Vec<String>> {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
         })
         .collect();
-    let inner = detect_agent_probe_inner(&safe);
-    // Interactive login shell so rc-file PATH additions and aliases apply.
-    let cmd = format!("${{SHELL:-/bin/sh}} -lic {}", shell_quote(&inner));
-    let out = ssh_run(&session.host, &cmd).ok()?;
+    let out = ssh_run(&session.host, &detect_agent_probe(&wanted)).ok()?;
     Some(
         out.lines()
             .map(str::trim)
-            .filter(|l| !l.is_empty())
+            .filter(|l| wanted.contains(l))
             .map(str::to_string)
             .collect(),
     )
+}
+
+/// fish body of the agent probe: fish has no `do`/`done`, and `type -q`
+/// counts functions (fish's aliases) as well as commands.
+fn detect_agent_probe_fish(names: &[&str]) -> String {
+    format!(
+        "for b in {}; if type -q $b; echo $b; end; end; true",
+        names.join(" ")
+    )
+}
+
+/// The whole probe, run by `/bin/sh` on the host: the user's interactive
+/// login shell (so rc-file PATH additions and aliases apply) runs a loop
+/// in its own syntax. Before, a fish login shell got the POSIX loop,
+/// failed to parse it, and the window showed no agent chips.
+fn detect_agent_probe(names: &[&str]) -> String {
+    format!(
+        "case \"${{SHELL:-}}\" in *fish) \"$SHELL\" -lic {} ;; *) \"${{SHELL:-/bin/sh}}\" -lic {} ;; esac",
+        shell_quote(&detect_agent_probe_fish(names)),
+        shell_quote(&detect_agent_probe_inner(names)),
+    )
+}
+
+/// Name of the host's login shell (`$SHELL`'s last part, e.g. "fish"),
+/// for terminal tab names; cached per host. None when no session is
+/// active or the host doesn't answer.
+pub fn login_shell_name() -> Option<String> {
+    static NAMES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let session = current_session()?;
+    let names = NAMES.get_or_init(Default::default);
+    if let Some(n) = names
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&session.host)
+    {
+        return Some(n.clone());
+    }
+    let out = ssh_run(&session.host, "printf '%s\\n' \"${SHELL:-/bin/sh}\"").ok()?;
+    let name = shell_basename(out.lines().map(str::trim).find(|l| !l.is_empty())?)?;
+    names
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session.host.clone(), name.clone());
+    Some(name)
+}
+
+/// "/usr/bin/fish" → "fish"; None for an empty or unusable value.
+fn shell_basename(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next()?.trim();
+    let ok = !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    ok.then(|| name.to_string())
 }
 
 /// A stable-per-install id for THIS SparkDown client, so two clients sharing
@@ -2516,6 +2568,64 @@ Host *.example.com
             .filter(|l| !l.is_empty())
             .collect();
         assert_eq!(found, vec!["ls"]);
+    }
+
+    /// The probe as `/bin/sh` runs it on the host, with `$SHELL` set to
+    /// a stand-in that prints the loop it was handed.
+    fn probe_with_shell(shell_name: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join(shell_name);
+        std::fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$2\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = crate::proc::command("sh")
+            .arg("-c")
+            .arg(detect_agent_probe(&["claude", "grok"]))
+            .env("SHELL", &fake)
+            .output()
+            .expect("sh");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_probe_uses_the_login_shell_syntax() {
+        assert_eq!(
+            probe_with_shell("fish"),
+            "for b in claude grok; if type -q $b; echo $b; end; end; true"
+        );
+        assert_eq!(
+            probe_with_shell("bash"),
+            detect_agent_probe_inner(&["claude", "grok"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_probe_finds_commands_under_sh() {
+        let out = crate::proc::command("sh")
+            .arg("-c")
+            .arg(detect_agent_probe(&[
+                "ls",
+                "sparkdown-no-such-agent-bin-xyzzy",
+            ]))
+            .env("SHELL", "/bin/sh")
+            .output()
+            .expect("sh");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ls");
+    }
+
+    #[test]
+    fn shell_basename_takes_the_last_part() {
+        assert_eq!(shell_basename("/usr/bin/fish").as_deref(), Some("fish"));
+        assert_eq!(
+            shell_basename("/workspace/sec/bin/fish").as_deref(),
+            Some("fish")
+        );
+        assert_eq!(shell_basename("bash").as_deref(), Some("bash"));
+        assert_eq!(shell_basename("/bin/"), None);
+        assert_eq!(shell_basename("/bin/a b"), None);
     }
 
     #[test]

@@ -743,6 +743,16 @@ describe('TerminalManager layout persistence + restore', () => {
     expect(mem.data[key]).toBeUndefined();
   });
 
+  it('names new tabs after the login shell of the current folder (local, then remote)', async () => {
+    const { mgr } = makeManager({ tmux: true, cwd: '/w' });
+    await mgr.addTerminal();
+    expect(last(api.terminalStart.mock.calls)![4]).toMatch(/-bash-1$/);
+    api.shellName.mockImplementation(async () => 'fish');
+    mgr.setCwd('/remote/proj');
+    await mgr.addTerminal();
+    expect(last(api.terminalStart.mock.calls)![4]).toMatch(/-fish-1$/);
+  });
+
   it('round trip: a new manager restores the same tree, reattaching each session', async () => {
     const mem = memoryStore();
     const live: string[] = [];

@@ -1399,6 +1399,8 @@ export class TerminalManager {
     const changed = cwd !== this.cwd;
     this.cwd = cwd;
     if (changed) {
+      // A local folder and a remote one may have different login shells.
+      this.shellName = '';
       this.refreshAgents();
       // Remote workspaces show "host · path" in new pane headers.
       this.remoteReady = Promise.resolve()

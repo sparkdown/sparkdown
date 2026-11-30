@@ -2047,11 +2047,23 @@ pub fn terminal_close(
 }
 
 /// Basename of the user's login shell ("zsh", "bash", "powershell") — used as
-/// the default tab name for terminals opened with "+".
+/// the default tab name for terminals opened with "+". In a remote window
+/// it is the host's login shell, which its terminals run (a local `bash`
+/// named every remote tab before). Async: the first ask per host is an
+/// ssh round trip.
 #[tauri::command]
-pub fn shell_name(webview_window: tauri::WebviewWindow) -> String {
-    let _scope = crate::windows::enter(webview_window.label());
-    default_shell().name
+pub async fn shell_name(webview_window: tauri::WebviewWindow) -> String {
+    let label = webview_window.label().to_string();
+    crate::windows::blocking(label, || {
+        if crate::remote::is_active() {
+            if let Some(name) = crate::remote::login_shell_name() {
+                return name;
+            }
+        }
+        default_shell().name
+    })
+    .await
+    .unwrap_or_else(|_| default_shell().name)
 }
 
 /// `$SHELL` unset (some desktop launchers): the first of zsh, bash, sh
