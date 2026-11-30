@@ -953,7 +953,7 @@ export function ptySizeUsable(cols: number, rows: number): boolean {
 
 /**
  * The "shell-N[-a-agent]" part of a tmux session name. A window also
- * reattaches sessions it started under another prefix (#108), e.g.
+ * reattaches sessions it started under another prefix, e.g.
  * `sd-none-bash-1` from before a folder was open; cutting those at this
  * workspace's prefix length named the pane "-1".
  */
