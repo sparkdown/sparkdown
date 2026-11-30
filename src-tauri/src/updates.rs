@@ -1241,6 +1241,20 @@ fn raise_version_floor(floor: &str, seen: &str) -> String {
     }
 }
 
+/// What a check that read `manifest` while running `current` does: whether
+/// to offer the manifest (Err when it is newer than `current` but below the
+/// floor), and the floor to store. The floor rises only to `current`, never
+/// to the manifest's version. A manifest at or below `current` is "up to
+/// date" whatever the floor.
+fn check_outcome(floor: &str, current: &str, manifest: &str) -> (Result<bool, String>, String) {
+    let floor = raise_version_floor(floor, current);
+    if !is_newer(manifest, current) {
+        return (Ok(false), floor);
+    }
+    let offer = check_version_floor(&floor, manifest).map(|()| true);
+    (offer, floor)
+}
+
 /// Raise the stored version floor to `seen` (see [`raise_version_floor`]).
 fn save_version_floor(store: &crate::session::ConfigStore, seen: &str) {
     let floor = store
@@ -1280,12 +1294,16 @@ pub async fn update_check(
         // The manifest itself carries no signature, so its version raises
         // the floor only once `update_download` has checked the package.
         let store = app.state::<crate::session::ConfigStore>();
-        save_version_floor(&store, &current);
         let floor = store
             .pref_string("highest_update_version_seen")
             .unwrap_or_default();
-        check_version_floor(&floor, &manifest.version)?;
-        if !is_newer(&manifest.version, &current) {
+        let (offer, new_floor) = check_outcome(&floor, &current, &manifest.version);
+        if new_floor != floor {
+            if let Err(e) = store.set_pref_string("highest_update_version_seen", &new_floor) {
+                eprintln!("warning: could not save the update version floor: {e}");
+            }
+        }
+        if !offer? {
             return Ok(None);
         }
         let (mut install, mut reason) = resolve_install(current_kind());
@@ -3033,6 +3051,49 @@ mod tests {
         // An unparseable stored floor is replaced, not kept.
         assert_eq!(raise_version_floor("junk", "0.4.6"), "0.4.6");
         assert_eq!(raise_version_floor("0.4.6", "junk"), "0.4.6");
+    }
+
+    /// A manifest equal to the running version is "up to date": no error,
+    /// and the floor rises only to the running version.
+    #[test]
+    fn a_manifest_equal_to_the_running_version_is_up_to_date() {
+        for stored in ["", "0.4.7", "0.4.8", "junk"] {
+            let (offer, floor) = check_outcome(stored, "0.4.8", "0.4.8");
+            assert_eq!(offer, Ok(false), "{stored}");
+            assert_eq!(floor, "0.4.8", "{stored}");
+        }
+    }
+
+    /// A manifest older than the running version (the live latest.json
+    /// still naming the previous release) is "up to date", not an error,
+    /// and never lowers or sets the floor.
+    #[test]
+    fn a_manifest_older_than_the_running_version_is_up_to_date() {
+        for stored in ["", "0.4.7", "0.4.8", "junk"] {
+            let (offer, floor) = check_outcome(stored, "0.4.8", "0.4.7");
+            assert_eq!(offer, Ok(false), "{stored}");
+            assert_eq!(floor, "0.4.8", "{stored}");
+        }
+        // After a downgrade (floor above the running version) too.
+        let (offer, floor) = check_outcome("0.5.0", "0.4.8", "0.4.7");
+        assert_eq!(offer, Ok(false));
+        assert_eq!(floor, "0.5.0");
+    }
+
+    /// A newer manifest is offered; the floor still rises only to the
+    /// running version. Below a floor left by a downgrade it is refused.
+    #[test]
+    fn a_newer_manifest_is_offered_without_raising_the_floor() {
+        let (offer, floor) = check_outcome("0.4.7", "0.4.8", "0.4.9");
+        assert_eq!(offer, Ok(true));
+        assert_eq!(floor, "0.4.8");
+        let (offer, floor) = check_outcome("", "0.4.8", "9999.0.0");
+        assert_eq!(offer, Ok(true));
+        assert_eq!(floor, "0.4.8");
+        let (offer, floor) = check_outcome("0.5.0", "0.4.8", "0.4.9");
+        assert!(offer.is_err());
+        assert_eq!(floor, "0.5.0");
+        check_outcome("0.5.0", "0.4.8", "0.5.0").0.unwrap();
     }
 
     /// A check only reads the manifest's version: a manifest naming a much
