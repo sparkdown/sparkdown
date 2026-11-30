@@ -59,6 +59,20 @@ export interface OpenFileOptions {
   folderOnly?: boolean;
 }
 
+/** The backend's refusal of a path outside the window's folder (local and
+ *  remote `read_file` with `folderOnly`). */
+const OUTSIDE_FOLDER = "is not inside this window's folder";
+
+/**
+ * What to tell the user when a link, terminal path or agent request named a
+ * file outside the window's folder, or null for any other error (exported
+ * for tests). Before, the refusal only reached the console.
+ */
+export function outsideFolderMessage(path: string, err: unknown): string | null {
+  if (!String(err).includes(OUTSIDE_FOLDER)) return null;
+  return `${basename(path) || path} is not inside this window's folder, so it was not opened.`;
+}
+
 export class DocumentController {
   // Tabs with a save in progress: a watcher event that lands between our
   // write and markSaved() would otherwise look like a foreign change.
@@ -136,6 +150,8 @@ export class DocumentController {
       this.ctx.tabs.openTab(path, content);
     } catch (err) {
       console.error('Failed to open file:', err);
+      const text = options.folderOnly ? outsideFolderMessage(path, err) : null;
+      if (text) void message(text, { title: 'Open', kind: 'warning' }).catch(() => {});
     }
   }
 
