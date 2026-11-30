@@ -190,13 +190,20 @@ export class WorkspaceController {
    *  form is written we also drop any bare-path twin so the list stays clean. */
   rememberRecentFolder(dir: string): void {
     const remote = parseRemoteRecent(dir);
-    const drop = new Set<string>([dir]);
-    if (remote) drop.add(remote.path);
-    const recents = [dir, ...(this.ctx.config.recent_folders ?? []).filter((d) => !drop.has(d))];
-    this.ctx.config.recent_folders = recents.slice(0, MAX_RECENT_FOLDERS);
-    // Persist even when remote.ts rewrites a bare path → ssh://host/path after
-    // openFolder already scheduled a save (debounce may have already fired).
-    this.ctx.saveConfigSoon();
+    // The core edits the shared list in one step (other windows may have
+    // added folders since this window loaded it) and returns it.
+    void api
+      .rememberRecentFolder(dir, remote ? [remote.path] : [])
+      .then((list) => {
+        this.ctx.config.recent_folders = list;
+      })
+      .catch(() => {
+        const drop = new Set<string>([dir]);
+        if (remote) drop.add(remote.path);
+        const recents = [dir, ...(this.ctx.config.recent_folders ?? []).filter((d) => !drop.has(d))];
+        this.ctx.config.recent_folders = recents.slice(0, MAX_RECENT_FOLDERS);
+        this.ctx.saveConfigSoon();
+      });
   }
 
   updateBaseDirForTab(tab: Tab): void {

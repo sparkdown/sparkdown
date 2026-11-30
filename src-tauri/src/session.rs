@@ -625,6 +625,9 @@ pub fn positions_supported() -> bool {
 /// Closed windows kept for Reopen (#89).
 const MAX_CLOSED: usize = 10;
 
+/// Length of the recent folders list (welcome page, Open Recent).
+const MAX_RECENT_FOLDERS: usize = 8;
+
 struct Inner {
     stored: Stored,
     /// Sessions of windows the user closed this run, newest last (#89):
@@ -757,6 +760,42 @@ impl ConfigStore {
         let cfg = g.stored.config_for(label);
         g.given.insert(label.to_string(), prefs_of(&cfg));
         cfg
+    }
+
+    /// Put `entry` at the front of the shared recent folders and drop
+    /// `drop` (a remote folder's bare-path twin), in one step on the stored
+    /// list. Windows used to edit their own copy and save it whole, so a
+    /// window with an older copy wrote back a list without the folder
+    /// another window had just opened. The caller's base is left as is: a
+    /// save still carrying its old copy then counts as unchanged.
+    pub fn remember_recent(&self, entry: &str, drop: &[String]) -> Vec<String> {
+        let next = {
+            let mut g = self.lock();
+            let current: Vec<String> = g
+                .stored
+                .prefs
+                .get("recent_folders")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut next = vec![entry.to_string()];
+            next.extend(
+                current
+                    .into_iter()
+                    .filter(|d| d != entry && !drop.contains(d)),
+            );
+            next.truncate(MAX_RECENT_FOLDERS);
+            g.stored
+                .prefs
+                .insert("recent_folders".into(), Value::from(next.clone()));
+            next
+        };
+        let _ = self.write();
+        next
     }
 
     /// A window saved: merge and write.
@@ -1330,6 +1369,37 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         store.flush().unwrap();
         assert_eq!(mode(&path), 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_one_window_opens_stays_in_recents_when_another_window_saves() {
+        let d = tmpdir("recents-two-windows");
+        let store = ConfigStore::open(d.join("config.json"));
+        let recents = |s: &ConfigStore| -> Vec<String> {
+            serde_json::from_value(s.lock().stored.prefs["recent_folders"].clone()).unwrap()
+        };
+        // Both windows loaded the same list.
+        let mut a = store.load_for("w-a");
+        let mut b = store.load_for("w-b");
+        a.recent_folders = store.remember_recent("/tmp/it's a \\ dir", &[]);
+        store.save_from("w-a", &a, None).unwrap();
+        // B opens another folder with its older copy, then saves twice: once
+        // still carrying that copy, once with the list it got back.
+        let from_b = store.remember_recent("/tmp/pushrepo", &[]);
+        store.save_from("w-b", &b, None).unwrap();
+        b.recent_folders = from_b;
+        store.save_from("w-b", &b, None).unwrap();
+        assert_eq!(recents(&store), vec!["/tmp/pushrepo", "/tmp/it's a \\ dir"]);
+        // A remote entry drops its bare-path twin; the list stays capped.
+        for i in 0..10 {
+            store.remember_recent(&format!("/tmp/f{i}"), &[]);
+        }
+        store.remember_recent("/srv/p", &[]);
+        let list = store.remember_recent("ssh://h/srv/p", &["/srv/p".into()]);
+        assert_eq!(list.len(), MAX_RECENT_FOLDERS);
+        assert_eq!(list[0], "ssh://h/srv/p");
+        assert!(!list.contains(&"/srv/p".to_string()));
         let _ = std::fs::remove_dir_all(&d);
     }
 

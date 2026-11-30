@@ -842,6 +842,7 @@ fn main() {
             commands::load_config,
             commands::folder_session,
             commands::save_config,
+            commands::remember_recent_folder,
             commands::get_pending_files,
             terminal::tmux_window_sessions,
             commands::quit,

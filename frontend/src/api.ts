@@ -215,6 +215,8 @@ export const api = {
     }),
   loadConfig: () => invoke<AppConfig>("load_config"),
   saveConfig: (config: AppConfig) => invoke<void>("save_config", { config }),
+  rememberRecentFolder: (entry: string, drop: string[]) =>
+    invoke<string[]>("remember_recent_folder", { entry, drop }),
   loadUserRun: () => invoke<UserRunView>("load_user_run"),
   saveUserRun: (file: UserRunFile) => invoke<UserRunView>("save_user_run", { file }),
   userRunPath: () => invoke<string>("user_run_path"),

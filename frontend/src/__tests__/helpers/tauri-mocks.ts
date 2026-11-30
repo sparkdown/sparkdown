@@ -303,6 +303,14 @@ async function mockInvoke(cmd: string, args?: Record<string, unknown>): Promise<
     case 'save_config':
       savedConfigs.push(args?.config);
       return;
+    case 'remember_recent_folder': {
+      const entry = args?.entry as string;
+      const drop = (args?.drop as string[]) ?? [];
+      const disk = configOnDisk ?? { ...DEFAULT_CONFIG };
+      const list = [entry, ...((disk.recent_folders as string[]) ?? []).filter((d) => d !== entry && !drop.includes(d))].slice(0, 8);
+      configOnDisk = { ...disk, recent_folders: list };
+      return list;
+    }
     case 'get_pending_files':
       return pendingFiles;
     case 'folder_session':

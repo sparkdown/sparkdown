@@ -1132,6 +1132,17 @@ pub fn folder_session(
     store.folder_tabs(&folder)
 }
 
+/// Put a folder at the front of the recent folders (see
+/// [`ConfigStore::remember_recent`]); returns the new list.
+#[tauri::command]
+pub fn remember_recent_folder(
+    store: State<'_, crate::session::ConfigStore>,
+    entry: String,
+    drop: Vec<String>,
+) -> Vec<String> {
+    store.remember_recent(&entry, &drop)
+}
+
 /// Save this window's configuration (debounced by the frontend). The core
 /// merges it: only preferences this window changed are written, and its
 /// session goes to its own section.
