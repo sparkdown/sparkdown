@@ -126,6 +126,20 @@ describe('agent pane that exits right after it started', () => {
     pane.destroy();
   });
 
+  it('counts the connect and login time: an exit 10 s after the start still shows it', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const now = vi.spyOn(Date, 'now');
+    now.mockReturnValue(2_000_000);
+    const { pane, exit } = await startPane('grok');
+    now.mockReturnValue(2_000_000 + 10_000);
+    exit();
+    expect(pane.isStartFailed()).toBe(true);
+    expect(written.text).toContain('exited right after it started');
+    now.mockRestore();
+    warn.mockRestore();
+    pane.destroy();
+  });
+
   it('a plain shell exit still closes silently', async () => {
     const { pane, onExit, exit } = await startPane(null);
     exit();

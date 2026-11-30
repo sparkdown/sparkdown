@@ -237,22 +237,25 @@ pub fn detect_agent_bins(bins: &[&str]) -> Option<Vec<String>> {
 }
 
 /// Starts an agent chip's command in a remote terminal. Same contract as the
-/// local PTY (terminal.rs): the command runs as the shell's foreground
-/// process once the login shell is ready, carried in $SPARKDOWN_LAUNCH so it
-/// needs no quoting into the wrapper. This text is POSIX sh (tmux, or the
-/// fallback, runs it under /bin/sh); it picks the login shell's syntax:
-/// - fish: `fish -lic` loads the fish config (PATH to the agent), then
-///   /bin/sh runs the command, which is sh syntax. Before, fish was handed
-///   the sh `case`/`eval` text below, failed to parse it and the pane ended
-///   at once, so the chip opened nothing.
-/// - others: the shell itself runs it. We source the interactive rc
+/// local PTY (terminal.rs `AGENT_RUN_POSIX` / `AGENT_RUN_FISH`: the agent
+/// runs once the login shell is ready, a login shell follows a normal end,
+/// and a start failure ends the pane with its status), carried in
+/// $SPARKDOWN_LAUNCH so it needs no quoting into the wrapper. This text is
+/// POSIX sh (tmux, or the fallback, runs it under /bin/sh); it picks the
+/// login shell's syntax at run time:
+/// - fish: `fish -lic` with the fish body. Before, fish was handed the sh
+///   body, failed to parse it and the pane ended at once.
+/// - others: the shell itself runs the sh body. We source the interactive rc
 ///   EXPLICITLY: a `-c` shell comes up non-interactive and never reads
 ///   ~/.zshrc, dropping the PATH additions that hold the agent binary (so it
 ///   would fail with "command not found"). The rc file is chosen by the
 ///   remote $SHELL; sourcing errors are dropped.
-///
-/// Each branch ends in the user's login shell, as a plain terminal does.
-const AGENT_WRAP: &str = r#"case "${SHELL:-}" in *fish) exec "$SHELL" -lic '/bin/sh -c "$SPARKDOWN_LAUNCH"; exec "$SHELL" -l';; *) exec ${SHELL:-/bin/sh} -lic 'case "${SHELL:-}" in *zsh) [ -f "${ZDOTDIR:-$HOME}/.zshrc" ] && . "${ZDOTDIR:-$HOME}/.zshrc" 2>/dev/null;; *bash) [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc" 2>/dev/null;; esac; eval "$SPARKDOWN_LAUNCH"; exec "${SHELL:-/bin/sh}" -l';; esac"#;
+fn agent_wrap() -> String {
+    use crate::terminal::{AGENT_RUN_FISH, AGENT_RUN_POSIX};
+    format!(
+        r#"case "${{SHELL:-}}" in *fish) exec "$SHELL" -lic '{AGENT_RUN_FISH}';; *) exec ${{SHELL:-/bin/sh}} -lic 'case "${{SHELL:-}}" in *zsh) [ -f "${{ZDOTDIR:-$HOME}}/.zshrc" ] && . "${{ZDOTDIR:-$HOME}}/.zshrc" 2>/dev/null;; *bash) [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc" 2>/dev/null;; esac; {AGENT_RUN_POSIX}';; esac"#
+    )
+}
 
 /// fish body of the agent probe: fish has no `do`/`done`, and `type -q`
 /// counts functions (fish's aliases) as well as commands.
@@ -1782,8 +1785,9 @@ pub fn terminal_command(
                     // older tmux too. The same one-liner is the non-tmux
                     // fallback after `||`.
                     let inner = format!(
-                        "{pane_env}export SPARKDOWN_LAUNCH={}; {AGENT_WRAP}",
-                        shell_quote(cmd_str)
+                        "{pane_env}export SPARKDOWN_LAUNCH={}; {}",
+                        shell_quote(cmd_str),
+                        agent_wrap()
                     );
                     format!(
                         "command -v tmux >/dev/null 2>&1 && tmux new-session -A -s {name} -- /bin/sh -c {q} \\; set-option -t ={name}: detach-on-destroy on \\; set-option -t ={name}: status off || ({inner})",
@@ -1806,8 +1810,9 @@ pub fn terminal_command(
         None => {
             let body = match launch {
                 Some(cmd_str) => format!(
-                    "export SPARKDOWN_LAUNCH={}; {AGENT_WRAP}",
-                    shell_quote(cmd_str)
+                    "export SPARKDOWN_LAUNCH={}; {}",
+                    shell_quote(cmd_str),
+                    agent_wrap()
                 ),
                 None => "exec ${SHELL:-/bin/sh} -l".to_string(),
             };
@@ -2596,15 +2601,16 @@ Host *.example.com
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// Runs AGENT_WRAP under sh with $SHELL set to a stub login shell that
-    /// evaluates its `-c` body with sh and ends at once when asked for `-l`.
+    /// Runs `agent_wrap()` under sh with $SHELL set to a stub login shell that
+    /// prints its `-c` body to stderr, then (as `bash`) runs it with sh and
+    /// prints LOGIN when asked for a login shell.
     #[cfg(unix)]
-    fn launch_with_shell(shell_name: &str) -> (String, String) {
+    fn launch_with_shell(shell_name: &str, launch: &str) -> (Option<i32>, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join(shell_name);
         std::fs::write(
             &fake,
-            "#!/bin/sh\n[ \"$1\" = -l ] && exit 0\nprintf 'BODY:%s\\n' \"$2\" >&2\neval \"$2\"\n",
+            "#!/bin/sh\n[ \"$1\" = -l ] && echo LOGIN && exit 0\nprintf 'BODY:%s\\n' \"$2\" >&2\n[ \"${0##*/}\" = fish ] && exit 0\neval \"$2\"\n",
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -2612,31 +2618,41 @@ Host *.example.com
         let out = crate::proc::command("sh")
             .arg("-c")
             .arg(format!(
-                "export SPARKDOWN_LAUNCH='echo started'; {AGENT_WRAP}"
+                "export SPARKDOWN_LAUNCH={}; {}",
+                shell_quote(launch),
+                agent_wrap()
             ))
             .env("SHELL", &fake)
             .env("HOME", dir.path())
             .output()
             .expect("sh");
         (
-            String::from_utf8_lossy(&out.stdout).trim().to_string(),
-            String::from_utf8_lossy(&out.stderr).to_string(),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     }
 
     #[cfg(unix)]
     #[test]
     fn agent_launch_uses_the_login_shell_syntax() {
-        let (out, body) = launch_with_shell("fish");
-        assert_eq!(out, "started");
-        assert!(
-            body.contains("BODY:/bin/sh -c \"$SPARKDOWN_LAUNCH\"; exec \"$SHELL\" -l"),
-            "{body}"
+        let (_, _, body) = launch_with_shell("fish", "echo started");
+        assert_eq!(
+            body.trim_end(),
+            format!("BODY:{}", crate::terminal::AGENT_RUN_FISH)
         );
-        assert!(!body.contains("case"), "fish got sh syntax: {body}");
-        let (out, body) = launch_with_shell("bash");
-        assert_eq!(out, "started");
+        let (code, out, body) = launch_with_shell("bash", "echo started");
+        assert_eq!(code, Some(0));
+        assert_eq!(out, "started\nLOGIN\n");
         assert!(body.contains("eval \"$SPARKDOWN_LAUNCH\""), "{body}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_agent_that_fails_to_start_ends_the_pane() {
+        let (code, out, _) = launch_with_shell("bash", "sparkdown-no-such-agent-xyzzy");
+        assert_eq!(code, Some(127));
+        assert!(!out.contains("LOGIN"), "{out}");
     }
 
     #[cfg(unix)]

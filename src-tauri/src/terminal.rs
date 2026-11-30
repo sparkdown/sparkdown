@@ -42,11 +42,27 @@ fn rc_source_for(shell_name: &str) -> &'static str {
     }
 }
 
-/// Login-shell wrapper that runs the agent chip's command (passed in
-/// `$SPARKDOWN_LAUNCH`) once shell init has finished, then drops the user into
-/// a fresh login shell when the agent exits. Running it as the shell's own
-/// process (not typed keystrokes) removes the "typed before the prompt was
-/// ready" race and submits the command immediately.
+/// Body (for `<shell> -lic`) that runs an agent chip's command, passed in
+/// `$SPARKDOWN_LAUNCH`, once shell init has finished. Running it as the
+/// shell's own process (not typed keystrokes) removes the "typed before the
+/// prompt was ready" race and submits the command immediately.
+///
+/// When the agent ends, the user gets a fresh login shell in the pane. Except
+/// when it fails to start: a nonzero status within 5 seconds of running
+/// it (127 for "not found" included) ends the pane
+/// with that status instead, so the frontend can show that the agent didn't
+/// run (terminal.ts quick-exit message). A shell prompt there would look
+/// like the agent had started and quit. POSIX sh text with no `'`, so it can
+/// be single-quoted into a remote command (remote/mod.rs).
+pub(crate) const AGENT_RUN_POSIX: &str = r#"sd_t=$(date +%s 2>/dev/null); eval "$SPARKDOWN_LAUNCH"; sd_s=$?; if [ "$sd_s" -ne 0 ] && [ -n "$sd_t" ] && [ $(( $(date +%s) - sd_t )) -le 5 ]; then exit "$sd_s"; fi; exec "${SHELL:-/bin/sh}" -l"#;
+
+/// fish counterpart of [`AGENT_RUN_POSIX`]: fish has loaded its config (the
+/// PATH to the agent), and /bin/sh runs the launch line, which is sh syntax.
+/// No `'` either.
+pub(crate) const AGENT_RUN_FISH: &str = r#"set -l sd_t (date +%s 2>/dev/null); /bin/sh -c "$SPARKDOWN_LAUNCH"; set -l sd_s $status; if test $sd_s -ne 0; and test -n "$sd_t"; and test (math (date +%s) - $sd_t) -le 5; exit $sd_s; end; exec $SHELL -l"#;
+
+/// Local login-shell wrapper for an agent chip: [`AGENT_RUN_FISH`] for fish,
+/// else [`AGENT_RUN_POSIX`] after the interactive rc.
 ///
 /// We source the interactive rc EXPLICITLY: when a shell runs `-c`, it comes
 /// up non-interactive (verified: under tmux `zsh -lic` reports
@@ -55,13 +71,16 @@ fn rc_source_for(shell_name: &str) -> &'static str {
 /// agent fails with "command not found". Errors during sourcing (a stray
 /// `bindkey` with ZLE absent) are non-fatal, so they are dropped. Unix only.
 fn launch_wrapper(shell_name: &str) -> String {
+    if shell_name == "fish" {
+        return AGENT_RUN_FISH.to_string();
+    }
     let rc = rc_source_for(shell_name);
     let prefix = if rc.is_empty() {
         String::new()
     } else {
         format!("{rc} 2>/dev/null; ")
     };
-    format!(r#"{prefix}eval "$SPARKDOWN_LAUNCH"; exec "${{SHELL:-/bin/sh}}" -l"#)
+    format!("{prefix}{AGENT_RUN_POSIX}")
 }
 
 /// PowerShell script (for `-Command`) that runs an agent chip's launch line
@@ -3029,9 +3048,60 @@ mod tests {
         assert!(w.contains(".zshrc"), "{w}");
         assert!(launch_wrapper("bash").contains(".bashrc"));
         // Unknown shells: no rc line, still run + exec.
-        let f = launch_wrapper("fish");
+        let f = launch_wrapper("sh");
         assert!(!f.contains(".zshrc") && !f.contains(".bashrc"));
         assert!(f.contains(r#"eval "$SPARKDOWN_LAUNCH""#));
+        // fish gets fish syntax, the launch line still runs under sh.
+        assert_eq!(launch_wrapper("fish"), super::AGENT_RUN_FISH);
+    }
+
+    /// Runs [`AGENT_RUN_POSIX`] as `sh -c` with a stub $SHELL that prints
+    /// LOGIN when the fallback login shell starts.
+    #[cfg(unix)]
+    fn run_posix_body(launch: &str) -> (Option<i32>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("sh-login");
+        std::fs::write(&stub, "#!/bin/sh\necho LOGIN\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = crate::proc::command("sh")
+            .arg("-c")
+            .arg(super::AGENT_RUN_POSIX)
+            .env("SHELL", &stub)
+            .env("SPARKDOWN_LAUNCH", launch)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_that_fails_to_start_ends_the_pane_with_its_status() {
+        let (code, out) = run_posix_body("sparkdown-no-such-agent-xyzzy");
+        assert_eq!(code, Some(127));
+        assert!(!out.contains("LOGIN"), "{out}");
+        let (code, out) = run_posix_body("false");
+        assert_eq!(code, Some(1));
+        assert!(!out.contains("LOGIN"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_that_ends_normally_leaves_a_login_shell() {
+        let (code, out) = run_posix_body("echo agent");
+        assert_eq!(code, Some(0));
+        assert_eq!(out, "agent\nLOGIN\n");
+    }
+
+    #[test]
+    fn agent_bodies_have_no_single_quote_and_share_the_limit() {
+        for body in [super::AGENT_RUN_POSIX, super::AGENT_RUN_FISH] {
+            assert!(!body.contains('\''), "{body}");
+            assert!(body.contains("-le 5"), "{body}");
+        }
     }
 
     type SharedWriter = std::sync::Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>;

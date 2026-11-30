@@ -146,8 +146,12 @@ function openTerminalUrl(url: string): void {
 const REDRAW_WINDOW_EVENTS = ['afterprint', 'focus', 'blur', 'pageshow'] as const;
 
 /** An agent pane whose shell ends sooner than this after starting is kept
- *  open with AGENT_QUICK_EXIT_TEXT instead of closing silently. */
-const AGENT_QUICK_EXIT_MS = 5000;
+ *  open with AGENT_QUICK_EXIT_TEXT instead of closing silently. The launch
+ *  wrapper (terminal.rs AGENT_RUN_POSIX / AGENT_RUN_FISH) ends the pane only
+ *  when the agent exits nonzero within 5 s of running; after a normal end the
+ *  pane keeps a login shell. This window adds room for the ssh connect and
+ *  the login shell's startup before the agent runs. */
+const AGENT_QUICK_EXIT_MS = 15000;
 const AGENT_QUICK_EXIT_TEXT =
   'The agent exited right after it started, so it may not be installed or could not run here. Run it in a plain terminal to see why, then close this pane.';
 
