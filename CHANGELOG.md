@@ -27,7 +27,7 @@ requests.
 - **Recent Folders:** a folder opened in one window is no longer dropped from the list when another window saves its session.
 - **Terminals:** closing a window or a terminal no longer sometimes ends the shell of a tmux session that should keep running. The closed terminal could pass Enter and Ctrl-D on to that shell, which then exited.
 - **Remote folders** on a host whose login shell is fish: an agent chip now starts the agent. Before, its pane closed right away without a message.
-- **Agent chips:** an agent pane that ends right after it starts stays open with a message, instead of closing as if nothing happened.
+- **Agent chips:** when the agent fails to start (for example, it isn't installed where the terminal runs), its pane stays open with a message, instead of closing or showing a shell prompt as if the agent had run. After the agent ends normally, the pane still has a shell.
 - **Remote folders:** a remote folder opened in a new window stays open after the window finishes loading, instead of the window falling back to the welcome page with the host still connected.
 - **Terminals:** a terminal opened before a folder and reattached later is titled with its shell name again instead of "-1".
 - **Changes:** staging or unstaging a single hunk passes it straight to Git instead of writing a patch file in the temp folder.
