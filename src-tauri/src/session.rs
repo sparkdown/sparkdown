@@ -310,6 +310,13 @@ impl Stored {
     ) {
         let incoming = prefs_of(cfg);
         for (k, v) in &incoming {
+            // The recent folders are edited only through remember_recent, in
+            // one step on the shared list. A window's copy can be older than
+            // that list (another window added a folder since), so writing it
+            // back here would drop the other window's folder.
+            if k == "recent_folders" {
+                continue;
+            }
             let changed = match base {
                 Some(b) => b.get(k) != Some(v),
                 None => true,
@@ -1373,6 +1380,25 @@ mod tests {
     }
 
     #[test]
+    fn a_window_saving_its_older_recents_copy_keeps_the_other_windows_folder() {
+        let d = tmpdir("recents-older-copy");
+        let store = ConfigStore::open(d.join("config.json"));
+        let mut a = store.load_for("w-a");
+        let _b = store.load_for("w-b");
+        // A opens its folder and keeps the list it got back; B opens another
+        // one after that; then A saves (a theme change, say) with its copy.
+        a.recent_folders = store.remember_recent("/tmp/httprepo", &[]);
+        store.remember_recent("/tmp/pullrepo", &[]);
+        a.theme = crate::config::ThemeMode::Dark;
+        store.save_from("w-a", &a, None).unwrap();
+        let recents: Vec<String> =
+            serde_json::from_value(store.lock().stored.prefs["recent_folders"].clone()).unwrap();
+        assert_eq!(recents, vec!["/tmp/pullrepo", "/tmp/httprepo"]);
+        assert_eq!(store.lock().stored.prefs["theme"], "dark");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_folder_one_window_opens_stays_in_recents_when_another_window_saves() {
         let d = tmpdir("recents-two-windows");
         let store = ConfigStore::open(d.join("config.json"));
@@ -1900,10 +1926,10 @@ mod tests {
             d.join("images").to_string_lossy().into_owned(),
         );
         let store = ConfigStore::open(path.clone());
-        let cfg = AppConfig {
-            recent_folders: vec![ip.clone(), gp.clone(), "ssh://host/srv".into()],
-            ..Default::default()
-        };
+        for f in ["ssh://host/srv", gp.as_str(), ip.as_str()] {
+            store.remember_recent(f, &[]);
+        }
+        let cfg = AppConfig::default();
         store
             .save_from(
                 &windows::label_for_folder(&good),
