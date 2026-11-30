@@ -1246,6 +1246,28 @@ pub(crate) fn login_shell_command(script: &str) -> String {
     )
 }
 
+/// Tests: `args` with each [`login_shell_command`] decoded back to the
+/// script it carries, so assertions can read the script text.
+#[cfg(test)]
+pub(crate) fn decoded_args(args: &[std::ffi::OsString]) -> Vec<String> {
+    args.iter()
+        .map(|a| {
+            let a = a.to_string_lossy().into_owned();
+            decode_login_shell_command(&a).unwrap_or(a)
+        })
+        .collect()
+}
+
+/// Tests: the script inside a [`login_shell_command`] string, or None when
+/// `s` isn't one.
+#[cfg(test)]
+pub(crate) fn decode_login_shell_command(s: &str) -> Option<String> {
+    use base64::Engine as _;
+    let b64 = s.strip_prefix("exec /bin/sh -c 'b=")?.split(';').next()?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
 fn ssh_exec(host: &str, remote_cmd: &str, stdin: Option<&[u8]>) -> Result<SshResult, String> {
     let dest = destination_args(host)?;
     // Single choke point: hand the script to `/bin/sh`, never the user's login

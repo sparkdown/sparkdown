@@ -1783,7 +1783,11 @@ pub fn terminal_command(
         }
         None => remote,
     };
-    cmd.arg(remote);
+    // The login shell may be fish or csh/tcsh: hand it the same fixed
+    // base64 command as every other remote call (see
+    // `ssh::login_shell_command`), and /bin/sh runs the script. The terminal
+    // keeps its TTY: `exec` and `eval` don't touch stdin.
+    cmd.arg(ssh::login_shell_command(&remote));
     Some((cmd, mode))
 }
 
@@ -4022,9 +4026,94 @@ Host *.example.com
         assert!(dir.starts_with("/local/home/u/.cache/sparkdown/"), "{dir}");
         // The PTY command exports the same dir before cd/exec.
         let (cmd, _mode) = terminal_command(Some("/local/home/u/proj"), None, None).unwrap();
-        let argv = format!("{:?}", cmd.get_argv());
+        let argv = format!("{:?}", ssh::decoded_args(cmd.get_argv()));
         assert!(argv.contains("export SPARKDOWN_CONTEXT="), "{argv}");
         assert!(argv.contains(".cache/sparkdown/"), "{argv}");
+        disconnect_now();
+    }
+
+    /// The terminal's remote command reaches the login shell as the fixed
+    /// base64 command: no quote, backslash, `!` or newline in its
+    /// single-quoted part, whatever the folder name or the agent command.
+    #[test]
+    fn remote_terminal_command_holds_no_shell_specific_characters() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let hosts = parse_ssh_config("Host dev\n  IdentityFile ~/.ssh/id\n");
+        disconnect_now();
+        connect_with(&hosts, "dev", "~/proj", |_h, _c| {
+            Ok("/local/home/u/proj\n/local/home/u\n".into())
+        })
+        .unwrap();
+        let dir = r#"/proj/a'(echo x)'\b!c"#;
+        for (session, launch) in [
+            (None, None),
+            (None, Some("claude --flag 'x'")),
+            (Some("sd-x-1"), None),
+            (Some("sd-x-1"), Some("claude --flag 'x'")),
+        ] {
+            let (cmd, _) = terminal_command(Some(dir), session, launch).unwrap();
+            let outer = cmd
+                .get_argv()
+                .last()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let inner = outer
+                .strip_prefix("exec /bin/sh -c '")
+                .and_then(|s| s.strip_suffix('\''))
+                .unwrap_or_else(|| panic!("fixed wrapper: {outer}"));
+            assert!(!inner.contains(['\'', '\\', '!', '\n']), "{outer}");
+            assert!(!outer.contains("echo x"), "{outer}");
+            let script = ssh::decode_login_shell_command(&outer).unwrap();
+            assert!(script.contains(&shell_quote(dir)), "{script}");
+        }
+        disconnect_now();
+    }
+
+    /// Run through a POSIX shell, the wrapped terminal command runs the
+    /// same script: it changes to the folder and starts `$SHELL -l` there.
+    #[cfg(unix)]
+    #[test]
+    fn remote_terminal_command_runs_the_script() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let hosts = parse_ssh_config("Host dev\n  IdentityFile ~/.ssh/id\n");
+        disconnect_now();
+        connect_with(&hosts, "dev", "~/proj", |_h, _c| {
+            Ok("/local/home/u/proj\n/local/home/u\n".into())
+        })
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("it's a \\ dir");
+        std::fs::create_dir(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let fake_shell = tmp.path().join("fake-shell");
+        std::fs::write(
+            &fake_shell,
+            "#!/bin/sh\nprintf '%s|%s' \"$1\" \"$(pwd -P)\"\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (cmd, mode) = terminal_command(Some(dir.to_str().unwrap()), None, None).unwrap();
+        assert_eq!(mode, "shell");
+        let outer = cmd
+            .get_argv()
+            .last()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let out = crate::proc::command("sh")
+            .arg("-c")
+            .arg(&outer)
+            .env("SHELL", &fake_shell)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("-l|{}", dir.display())
+        );
         disconnect_now();
     }
 
@@ -4041,7 +4130,7 @@ Host *.example.com
         // shell that evals it (no typed keystrokes).
         let (cmd, mode) = terminal_command(Some("/proj"), None, Some("claude")).unwrap();
         assert_eq!(mode, "shell");
-        let argv = format!("{:?}", cmd.get_argv());
+        let argv = format!("{:?}", ssh::decoded_args(cmd.get_argv()));
         assert!(argv.contains("export SPARKDOWN_LAUNCH="), "{argv}");
         assert!(argv.contains("-lic"), "{argv}");
         assert!(argv.contains("eval \\\"$SPARKDOWN_LAUNCH\\\""), "{argv}");
@@ -4050,7 +4139,7 @@ Host *.example.com
         let (cmd, mode) =
             terminal_command(Some("/proj"), Some("sd-x-claude"), Some("claude")).unwrap();
         assert_eq!(mode, "tmux");
-        let argv = format!("{:?}", cmd.get_argv());
+        let argv = format!("{:?}", ssh::decoded_args(cmd.get_argv()));
         assert!(!argv.contains("-e SPARKDOWN_LAUNCH="), "{argv}");
         assert!(argv.contains("export SPARKDOWN_LAUNCH="), "{argv}");
         assert!(argv.contains("tmux new-session -A -s"), "{argv}");
@@ -4063,7 +4152,7 @@ Host *.example.com
         assert!(argv.contains("set-option -t ='sd-x-claude':"), "{argv}");
         // Without an agent launch the pane still gets the env.
         let (cmd, _) = terminal_command(Some("/proj"), Some("sd-x-zsh"), None).unwrap();
-        let argv = format!("{:?}", cmd.get_argv());
+        let argv = format!("{:?}", ssh::decoded_args(cmd.get_argv()));
         let pane_cmd = argv.split("new-session").nth(1).unwrap_or_default();
         assert!(pane_cmd.contains("export SPARKDOWN_CONTEXT="), "{argv}");
         disconnect_now();
@@ -4081,7 +4170,7 @@ Host *.example.com
         for launch in [Some("claude"), None] {
             let (cmd, mode) = terminal_command(Some("/proj"), Some("sdtest-x-1"), launch).unwrap();
             assert_eq!(mode, "tmux");
-            let argv = format!("{:?}", cmd.get_argv());
+            let argv = format!("{:?}", ssh::decoded_args(cmd.get_argv()));
             assert!(
                 argv.contains("\\\\; set-option -t ='sdtest-x-1': status off ||"),
                 "{argv}"
@@ -4266,12 +4355,12 @@ Host *.example.com
         })
         .unwrap();
         let (cmd, _) = terminal_command(Some("/proj"), None, None).unwrap();
-        let argv = format!("{:?}", cmd.get_argv());
+        let argv = format!("{:?}", ssh::decoded_args(cmd.get_argv()));
         assert!(!argv.contains("SPARKDOWN_MCP"), "{argv}");
 
         remote_mcp_slot().set(Some("/local/home/u/.cache/sparkdown/mcp.sock".into()));
         let (cmd, _) = terminal_command(Some("/proj"), None, Some("claude")).unwrap();
-        let argv = format!("{:?}", cmd.get_argv());
+        let argv = format!("{:?}", ssh::decoded_args(cmd.get_argv()));
         assert!(
             argv.contains("export SPARKDOWN_MCP='/local/home/u/.cache/sparkdown/mcp.sock'"),
             "{argv}"
@@ -4300,7 +4389,7 @@ Host *.example.com
             // clears the shared cache.
             hostkey::seed_stored_key_types("dev", &["ssh-rsa", "ssh-ed25519"]);
             let (cmd, _) = terminal_command(Some("/proj"), session, None).unwrap();
-            let argv = format!("{:?}", cmd.get_argv());
+            let argv = format!("{:?}", ssh::decoded_args(cmd.get_argv()));
             assert!(
                 argv.contains("HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256,ssh-rsa,ssh-ed25519"),
                 "{session:?}: {argv}"
@@ -4334,7 +4423,7 @@ Host *.example.com
         hostkey::seed_stored_key_types("dev", &[]);
         crate::mcp::set_window_token_for_test(&label, None);
         let (cmd, _) = terminal_command(Some("/proj"), None, None).unwrap();
-        let argv = format!("{:?}", cmd.get_argv());
+        let argv = format!("{:?}", ssh::decoded_args(cmd.get_argv()));
         assert!(!argv.contains("HostKeyAlgorithms"), "{argv}");
         assert!(!argv.contains("SPARKDOWN_MCP_WINDOW_TOKEN"), "{argv}");
         hostkey::invalidate_stored_key_types_cache();
