@@ -690,18 +690,57 @@ pub fn read_file(path: &str, folder_only: bool) -> Result<String, AppError> {
     // One round trip: a status line, then (only on OK) the contents. The
     // old shape was two ssh calls (size probe, then cat) — every file open
     // paid the connection latency twice.
-    let cmd = format!(
-        "if [ -d {p} ]; then echo __SD_DIR__; \
-         elif [ ! -f {p} ]; then echo __SD_NF__; \
-         else s=$(wc -c < {p}); if [ \"$s\" -gt {max} ]; then echo __SD_BIG__ \"$s\"; \
-         else echo __SD_OK__; cat -- {p}; fi; fi",
-        p = shell_quote(path),
-        max = MAX_REMOTE_FILE_BYTES
-    );
+    let cmd = remote_read_file_script(&session.path, path, folder_only);
     // Bytes, not lossy text: a lossy decode would swap invalid bytes for
     // U+FFFD and the next save would silently corrupt the file.
     let raw = ssh_run_bytes(&session.host, &cmd, None).map_err(AppError::Other)?;
     parse_read_payload(&raw, path)
+}
+
+/// POSIX sh script behind [`read_file`]. When `folder_only` is set the host
+/// resolves the target through symlinks (`readlink -f`; without it, the
+/// physical parent folder plus the name, and a final symlink is not read)
+/// and answers `__SD_OUT__` when the result is not inside the folder, the
+/// same way as `remote_image_script`. The lexical `remote_deletable` check
+/// in `read_file` stays as a quick first filter.
+///
+/// When `folder_only` is false the script reads the path as given and
+/// follows symlinks, as for paths the user picked.
+pub(crate) fn remote_read_file_script(root: &str, path: &str, folder_only: bool) -> String {
+    if folder_only {
+        let p = shell_quote(path);
+        let r = shell_quote(root.trim_end_matches('/'));
+        format!(
+            "root={r}; rt=$(CDPATH= cd -- \"$root\" 2>/dev/null && pwd -P); \
+             r=$(readlink -f -- {p} 2>/dev/null); \
+             if [ -z \"$r\" ]; then \
+               d=$(CDPATH= cd -- \"$(dirname -- {p})\" 2>/dev/null && pwd -P); \
+               if [ -n \"$d\" ]; then r=\"$d/$(basename -- {p})\"; [ -L \"$r\" ] && r=; fi; \
+             fi; \
+             ok=; \
+             if [ -n \"$r\" ]; then \
+               case \"$r\" in \"$root\"/*) ok=1;; esac; \
+               if [ -n \"$rt\" ]; then case \"$r\" in \"$rt\"/*) ok=1;; esac; fi; \
+             fi; \
+             [ -n \"$ok\" ] || {{ echo __SD_OUT__; exit 0; }}; \
+             if [ -d \"$r\" ]; then echo __SD_DIR__; \
+             elif [ ! -f \"$r\" ]; then echo __SD_NF__; \
+             else s=$(wc -c < \"$r\"); if [ \"$s\" -gt {max} ]; then echo __SD_BIG__ \"$s\"; \
+             else echo __SD_OK__; cat -- \"$r\"; fi; fi",
+            r = r,
+            p = p,
+            max = MAX_REMOTE_FILE_BYTES
+        )
+    } else {
+        format!(
+            "if [ -d {p} ]; then echo __SD_DIR__; \
+             elif [ ! -f {p} ]; then echo __SD_NF__; \
+             else s=$(wc -c < {p}); if [ \"$s\" -gt {max} ]; then echo __SD_BIG__ \"$s\"; \
+             else echo __SD_OK__; cat -- {p}; fi; fi",
+            p = shell_quote(path),
+            max = MAX_REMOTE_FILE_BYTES
+        )
+    }
 }
 
 /// Split a read_file payload into its status line + contents. Contents must
@@ -725,6 +764,11 @@ fn parse_read_payload(raw: &[u8], path: &str) -> Result<String, AppError> {
     if status == "__SD_DIR__" {
         return Err(AppError::InvalidPath(format!(
             "Path is a directory: {path}"
+        )));
+    }
+    if status == "__SD_OUT__" {
+        return Err(AppError::InvalidPath(format!(
+            "{path} is not inside this window's folder"
         )));
     }
     if let Some(size) = status.strip_prefix("__SD_BIG__") {
@@ -4863,6 +4907,51 @@ mod image_tests {
             parse_image_payload(&run(&in_link), "x").unwrap(),
             vec![0u8, 1, 2, 255]
         );
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // `read_file(path, folder_only=true)` reads a symlink inside the folder
+    // only when it resolves to a file inside the folder too.
+    #[cfg(unix)]
+    #[test]
+    fn remote_read_file_script_stays_inside_the_folder() {
+        let dir = std::env::temp_dir().join("sparkdown_test_remote_read_file_script");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inside = dir.join("note.md");
+        std::fs::write(&inside, b"hello\n").unwrap();
+        let outside_dir = std::env::temp_dir().join("sparkdown_test_remote_read_file_outside");
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let elsewhere = outside_dir.join("other.md");
+        std::fs::write(&elsewhere, b"other\n").unwrap();
+        let escape = dir.join("k");
+        let _ = std::fs::remove_file(&escape);
+        std::os::unix::fs::symlink(&elsewhere, &escape).unwrap();
+        let in_link = dir.join("alias.md");
+        let _ = std::fs::remove_file(&in_link);
+        std::os::unix::fs::symlink(&inside, &in_link).unwrap();
+        let dir_s = dir.to_str().unwrap().to_string();
+        let run = |p: &std::path::Path| {
+            crate::proc::command("sh")
+                .arg("-c")
+                .arg(remote_read_file_script(&dir_s, p.to_str().unwrap(), true))
+                .output()
+                .unwrap()
+                .stdout
+        };
+        // A symlink inside the folder that points outside it is refused.
+        match parse_read_payload(&run(&escape), "outside") {
+            Err(AppError::InvalidPath(m)) => {
+                assert!(m.contains("not inside this window's folder"), "{m}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // A file inside the folder reads, and so does a symlink inside the
+        // folder that points to another file inside it.
+        assert_eq!(parse_read_payload(&run(&inside), "x").unwrap(), "hello\n");
+        assert_eq!(parse_read_payload(&run(&in_link), "x").unwrap(), "hello\n");
         let _ = std::fs::remove_dir_all(&outside_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
