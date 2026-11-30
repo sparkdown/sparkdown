@@ -21,6 +21,11 @@ requests.
 - **Quick Open and the file watcher** no longer slow down on a `.gitignore` line with many `**` parts.
 - **Folder names with a backslash** on Linux, macOS and remote hosts (for example `it's a \ dir`) are shown in full in the window title, the sidebar, the welcome page and Recent Folders, instead of only the part after the backslash.
 - **Links to files outside the folder:** clicking one (in Preview, terminal output, or from an agent) now shows a message saying the file is not inside this window's folder, instead of doing nothing.
+- **Preview links** to a file that doesn't exist now say it was not found, instead of doing nothing.
+- **Terminals:** a terminal that reattaches to its tmux session while the panel is still being laid out no longer starts at a tiny size, which could make the shell clear the screen and the history.
+- **Remote folders** on a host whose login shell is fish: agent chips appear for agent CLIs installed there, and new terminal tabs are named after the host's login shell instead of the local one.
+- **Recent Folders:** a folder opened in one window is no longer dropped from the list when another window saves its session.
+- **Remote folders:** a remote folder opened in a new window stays open after the window finishes loading, instead of the window falling back to the welcome page with the host still connected.
 - **Terminals:** a terminal opened before a folder and reattached later is titled with its shell name again instead of "-1".
 - **Changes:** staging or unstaging a single hunk passes it straight to Git instead of writing a patch file in the temp folder.
 - **Changes:** after Commit, Pull or Push, an open diff is drawn again, so a committed hunk no longer stays under Staged until the file is reopened.
