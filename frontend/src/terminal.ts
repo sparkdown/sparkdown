@@ -912,6 +912,18 @@ export function agentLaunchCommand(bin: string, ctx: LaunchContext): string {
   return `${bin}${extra} '${AGENT_TEACH_PROMPT}'`;
 }
 
+/**
+ * The "shell-N[-a-agent]" part of a tmux session name. A window also
+ * reattaches sessions it started under another prefix (#108), e.g.
+ * `sd-none-bash-1` from before a folder was open; cutting those at this
+ * workspace's prefix length named the pane "-1".
+ */
+export function sessionTail(session: string, prefix: string): string {
+  if (session.startsWith(prefix)) return session.slice(prefix.length);
+  const m = /^sd-[^-]+-(.*)$/.exec(session);
+  return m ? m[1] : session;
+}
+
 /** Single-quote `s` for the POSIX shell that evals the launch command
  *  (`$SPARKDOWN_LAUNCH`): wrap in '…' and turn each embedded ' into '\''. */
 function shq(s: string): string {
@@ -1465,7 +1477,7 @@ export class TerminalManager {
   /** Recover shell, number and agent from a surviving session's encoded id,
    *  and advance the counter so later panes don't reuse the number. */
   private metaForSession(session: string): PaneMeta {
-    const tail = session.slice(this.sessionPrefix.length); // "zsh-3[-a-claude]"
+    const tail = sessionTail(session, this.sessionPrefix); // "zsh-3[-a-claude]"
     const m = tail.match(/^(.+?)-(\d+)(?:-a-([\w-]+))?$/);
     const shell = m ? m[1] : tail || 'shell';
     const num = m ? Number(m[2]) : this.nextNumber(shell);
