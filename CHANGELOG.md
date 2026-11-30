@@ -19,6 +19,7 @@ requests.
 
 - **Remote folders** on a host whose login shell is fish, csh or tcsh: names with quotes or backslashes now work the same as with sh or bash, including when a terminal opens.
 - **Quick Open and the file watcher** no longer slow down on a `.gitignore` line with many `**` parts.
+- **Folder names with a backslash** on Linux, macOS and remote hosts (for example `it's a \ dir`) are shown in full in the window title, the sidebar, the welcome page and Recent Folders, instead of only the part after the backslash.
 - **Changes:** staging or unstaging a single hunk passes it straight to Git instead of writing a patch file in the temp folder.
 - **Changes:** after Commit, Pull or Push, an open diff is drawn again, so a committed hunk no longer stays under Staged until the file is reopened.
 - **Changes:** a Git config include that never finishes reading no longer stalls the Changes view: the Git call stops after 20 seconds with an error. A filter or diff driver name that is not UTF-8 is reported as an error instead of being missed.
