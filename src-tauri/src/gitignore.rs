@@ -71,6 +71,10 @@ impl Pattern {
             .filter(|seg| !seg.is_empty())
             .map(|seg| seg.chars().collect())
             .collect();
+        // Collapse consecutive `**` segments: `**/**` is the same as `**`,
+        // and keeping each copy would cost `match_segments` an extra split
+        // dimension for no change in meaning.
+        segments.dedup_by(|a, b| is_double_star(a) && is_double_star(b));
         if segments.is_empty() {
             return None;
         }
@@ -110,20 +114,94 @@ fn is_double_star(seg: &[char]) -> bool {
 }
 
 fn match_segments(pat: &[Vec<char>], path: &[Vec<char>]) -> bool {
-    let Some((first, rest)) = pat.split_first() else {
-        return path.is_empty();
-    };
-    if is_double_star(first) {
-        if rest.is_empty() {
-            // A trailing `/**` matches what is inside, not the folder itself.
-            return !path.is_empty();
+    // Iterative matcher with memoization on (pattern-index, path-index).
+    // Each state is explored at most once, so matching is O(|pat|*|path|)
+    // whatever mix of `**` segments a `.gitignore` line holds.
+    let plen = pat.len();
+    let slen = path.len();
+    // `memo[pi * (slen + 1) + si]` is the cached result for the suffix
+    // `pat[pi..]` against `path[si..]`: 0 unseen, 1 false, 2 true.
+    let mut memo: Vec<u8> = vec![0; (plen + 1) * (slen + 1)];
+    // Stack of (pi, si) states still to resolve. For a state to be resolved,
+    // all its direct successors must already be known; otherwise we push the
+    // state back and queue its successors.
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(plen + slen + 4);
+    stack.push((0, 0));
+    while let Some(&(pi, si)) = stack.last() {
+        let idx = pi * (slen + 1) + si;
+        if memo[idx] != 0 {
+            stack.pop();
+            continue;
         }
-        return (0..=path.len()).any(|i| match_segments(rest, &path[i..]));
+        if pi == plen {
+            memo[idx] = if si == slen { 2 } else { 1 };
+            stack.pop();
+            continue;
+        }
+        let first = &pat[pi];
+        if is_double_star(first) {
+            if pi + 1 == plen {
+                // A trailing `**` matches any non-empty remaining path.
+                memo[idx] = if si < slen { 2 } else { 1 };
+                stack.pop();
+                continue;
+            }
+            // `**` either consumes nothing and defers to `rest` at `si`,
+            // or consumes one path segment and tries `**` again at `si+1`.
+            let skip = memo[(pi + 1) * (slen + 1) + si];
+            if skip == 2 {
+                memo[idx] = 2;
+                stack.pop();
+                continue;
+            }
+            if si < slen {
+                let consume = memo[pi * (slen + 1) + (si + 1)];
+                if consume == 2 {
+                    memo[idx] = 2;
+                    stack.pop();
+                    continue;
+                }
+                if skip == 1 && consume == 1 {
+                    memo[idx] = 1;
+                    stack.pop();
+                    continue;
+                }
+                if skip == 0 {
+                    stack.push((pi + 1, si));
+                }
+                if consume == 0 {
+                    stack.push((pi, si + 1));
+                }
+            } else {
+                // Out of path: only the skip branch can still succeed.
+                if skip == 1 {
+                    memo[idx] = 1;
+                    stack.pop();
+                    continue;
+                }
+                stack.push((pi + 1, si));
+            }
+            continue;
+        }
+        if si == slen {
+            memo[idx] = 1;
+            stack.pop();
+            continue;
+        }
+        if !glob(first, &path[si]) {
+            memo[idx] = 1;
+            stack.pop();
+            continue;
+        }
+        let next = memo[(pi + 1) * (slen + 1) + (si + 1)];
+        if next != 0 {
+            memo[idx] = next;
+            stack.pop();
+        } else {
+            stack.push((pi + 1, si + 1));
+        }
     }
-    match path.split_first() {
-        Some((seg, path_rest)) => glob(first, seg) && match_segments(rest, path_rest),
-        None => false,
-    }
+    memo[0] == 2
 }
 
 fn same_char(a: char, b: char) -> bool {
@@ -455,6 +533,39 @@ mod tests {
         assert!(pat_matches("\\!bang", "!bang", false));
         assert!(pat_matches("trail   ", "trail", false));
         assert!(Pattern::parse("!keep.log").unwrap().negated);
+    }
+
+    #[test]
+    fn many_double_stars_do_not_backtrack() {
+        // A line with many `**/` segments followed by a name that never
+        // matches resolves quickly on paths of realistic depth.
+        let pattern = "**/".repeat(30) + "zz";
+        let p = Pattern::parse(&pattern).expect("pattern");
+        let path: Vec<Vec<char>> = (0..8).map(|_| vec!['a']).collect();
+        let start = std::time::Instant::now();
+        assert!(!p.matches(&path, true));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "match_segments took too long: {:?}",
+            start.elapsed()
+        );
+        // Non-adjacent `**` segments cannot combine into one, so dedup
+        // alone is not enough: memoization must also cap the state count.
+        let non_adjacent = "**/a/".repeat(20) + "zz";
+        let p2 = Pattern::parse(&non_adjacent).expect("pattern");
+        let deep: Vec<Vec<char>> = (0..20).map(|_| vec!['a']).collect();
+        let start = std::time::Instant::now();
+        assert!(!p2.matches(&deep, true));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "non-adjacent `**` took too long: {:?}",
+            start.elapsed()
+        );
+        // Consecutive `**/**/**` behaves the same as a single `**` and
+        // still matches legitimate inputs.
+        assert!(pat_matches("**/**/**/gen", "a/b/c/gen", true));
+        assert!(pat_matches("**/**/**/gen", "gen", true));
+        assert!(pat_matches("a/**/**/b", "a/x/y/b", false));
     }
 
     fn tree(name: &str) -> PathBuf {
