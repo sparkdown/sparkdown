@@ -5,6 +5,25 @@ All notable user-visible changes to SparkDown. The format follows
 [Semantic Versioning](https://semver.org/). Numbers in parentheses are pull
 requests.
 
+## [Unreleased]
+
+### Changed
+
+- **Remote folders (SSH):** a folder on a host reached through a ProxyJump or ProxyCommand no longer asks for your key's passphrase in SparkDown; add that key to ssh-agent instead. Direct connections still ask as before.
+- **Remote folders:** a file opened from a document link, terminal output or an agent is looked up on the host through its symbolic links. A link in the folder that leads outside it is refused with "not inside this window's folder", as in local folders. Files you pick yourself open as before.
+- **Git:** when a repository's own config sets `http.proxy`, `http.sslVerify`, `http.sslCAInfo`, `http.sslCAPath`, `http.curloptResolve`, `http.cookieFile` or `http.extraHeader` (also per URL), or `remote.<name>.proxy`, the background fetch skips that repository, and Pull and Push list the settings and ask before running. The same settings in your global Git config change nothing.
+- **Saving** through a symbolic link whose target doesn't exist fails with a message instead of creating the missing file. Links to existing files save as before, and the link is kept.
+- **Claude Code on Windows:** its session config file is kept in a per-launch folder under the temp folder that only your account can open, and the folder is removed on quit.
+
+### Fixed
+
+- **Remote folders** on a host whose login shell is fish, csh or tcsh: names with quotes or backslashes now work the same as with sh or bash.
+- **Quick Open and the file watcher** no longer slow down on a `.gitignore` line with many `**` parts.
+- **Changes:** staging or unstaging a single hunk passes it straight to Git instead of writing a patch file in the temp folder.
+- **Changes:** a Git config include that never finishes reading no longer stalls the Changes view: the Git call stops after 20 seconds with an error. A filter or diff driver name that is not UTF-8 is reported as an error instead of being missed.
+- **Agents (MCP):** a request line longer than 8 MiB ends that agent connection with an error instead of using more and more memory.
+- **Updates:** a check no longer records the version that the update server announces as already seen. Only the running version and a downloaded update whose signature checked out count, so a later release is always offered.
+
 ## [0.4.7] — 2026-11-26
 
 ### Added
