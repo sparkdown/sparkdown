@@ -2572,6 +2572,7 @@ Host *.example.com
 
     /// The probe as `/bin/sh` runs it on the host, with `$SHELL` set to
     /// a stand-in that prints the loop it was handed.
+    #[cfg(unix)]
     fn probe_with_shell(shell_name: &str) -> String {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join(shell_name);
