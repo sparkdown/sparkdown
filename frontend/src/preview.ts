@@ -192,6 +192,8 @@ const BLOCK_MARKER = '<!--sd-block-->';
 export type PreviewLinkAction =
   | { kind: 'anchor'; id: string }
   | { kind: 'file'; path: string }
+  /** A text file outside the open folder: not opened, the user is told. */
+  | { kind: 'outside'; path: string }
   | { kind: 'external'; url: string }
   | { kind: 'ignore' };
 
@@ -213,8 +215,10 @@ function safeDecode(s: string): string {
  *   (relative ones resolve against `baseDir`, the current file's directory);
  *   when `workspaceRoot` is set, the resolved path must be inside it;
  * - `http:` / `https:` / `mailto:` open in the system browser;
- * - anything else (javascript:, asset:, data:, `//host`, non-text files,
- *   paths outside `workspaceRoot`) is ignored.
+ * - a text file outside `workspaceRoot` is `outside` (not opened; the
+ *   user is told why, as when the backend refuses a symbolic link);
+ * - anything else (javascript:, asset:, data:, `//host`, non-text files)
+ *   is ignored.
  *
  * `workspaceRoot` null keeps the folder-free rules (used by the standalone
  * HTML export and the plain classifier tests).
@@ -266,7 +270,7 @@ export function classifyPreviewLink(
   if (!isTextFile(path)) return { kind: 'ignore' };
   // Every branch above resolved '.'/'..' already; the remaining check is
   // that the final path lies inside the open folder.
-  if (workspaceRoot && !isUnderRoot(path, workspaceRoot)) return { kind: 'ignore' };
+  if (workspaceRoot && !isUnderRoot(path, workspaceRoot)) return { kind: 'outside', path };
   return { kind: 'file', path };
 }
 
@@ -388,6 +392,7 @@ export class PreviewPane {
   private onFrameFind: (() => void) | null = null;
   // Opens a local file clicked in the preview (wired to App.openFile).
   private onOpenFile: ((path: string) => void) | null = null;
+  private onOutsideFolder: ((path: string) => void) | null = null;
   // Creates (then opens) the note a missing wiki link points at.
   private onCreateFile: ((path: string) => void) | null = null;
   // How a `[[target]]` renders for the current document (app/wiki-links.ts).
@@ -407,6 +412,11 @@ export class PreviewPane {
   /** Register how a clicked local-file link is opened (normally App.openFile). */
   setOpenFileHandler(handler: (path: string) => void): void {
     this.onOpenFile = handler;
+  }
+
+  /** Register how a link to a file outside the open folder is reported. */
+  setOutsideFolderHandler(handler: (path: string) => void): void {
+    this.onOutsideFolder = handler;
   }
 
   /** Register how a missing wiki link's target is created and opened. */
@@ -481,6 +491,9 @@ export class PreviewPane {
         return;
       case 'file':
         this.onOpenFile?.(action.path);
+        return;
+      case 'outside':
+        this.onOutsideFolder?.(action.path);
         return;
       case 'external':
         api.openExternal(action.url).catch((err) => {

@@ -57,20 +57,41 @@ export interface OpenFileOptions {
    *  from a document link, terminal output or an agent, not for paths the
    *  user picked. */
   folderOnly?: boolean;
+  /** Say so when the file isn't there (a clicked Preview link). */
+  reportMissing?: boolean;
 }
 
 /** The backend's refusal of a path outside the window's folder (local and
  *  remote `read_file` with `folderOnly`). */
 const OUTSIDE_FOLDER = "is not inside this window's folder";
 
-/**
- * What to tell the user when a link, terminal path or agent request named a
- * file outside the window's folder, or null for any other error (exported
- * for tests). Before, the refusal only reached the console.
- */
-export function outsideFolderMessage(path: string, err: unknown): string | null {
-  if (!String(err).includes(OUTSIDE_FOLDER)) return null;
+/** The backend's answer for a path with nothing readable at it (local
+ *  `validate_path` and the remote read alike). */
+const NOT_FOUND = 'Invalid or inaccessible path';
+
+/** The message for a link to a file outside the window's folder. Preview
+ *  shows it before asking the backend; the backend's refusal shows it too. */
+export function outsideFolderText(path: string): string {
   return `${basename(path) || path} is not inside this window's folder, so it was not opened.`;
+}
+
+/**
+ * What to tell the user when an open failed, or null to stay quiet
+ * (exported for tests). Before, these failures only reached the console:
+ * - `folderOnly` and the file is outside the window's folder;
+ * - `reportMissing` and nothing readable is at the path.
+ */
+export function openFailureMessage(
+  path: string,
+  err: unknown,
+  options: OpenFileOptions,
+): string | null {
+  const text = String(err);
+  if (options.folderOnly && text.includes(OUTSIDE_FOLDER)) return outsideFolderText(path);
+  if (options.reportMissing && text.includes(NOT_FOUND)) {
+    return `${basename(path) || path} was not found, so it was not opened.`;
+  }
+  return null;
 }
 
 export class DocumentController {
@@ -150,7 +171,7 @@ export class DocumentController {
       this.ctx.tabs.openTab(path, content);
     } catch (err) {
       console.error('Failed to open file:', err);
-      const text = options.folderOnly ? outsideFolderMessage(path, err) : null;
+      const text = openFailureMessage(path, err, options);
       if (text) void message(text, { title: 'Open', kind: 'warning' }).catch(() => {});
     }
   }

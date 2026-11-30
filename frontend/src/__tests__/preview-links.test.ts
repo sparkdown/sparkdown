@@ -67,6 +67,16 @@ describe('preview link interception', () => {
     expect(openExternalCalls()).toEqual([]);
   });
 
+  it('reports a link to a text file outside the open folder instead of opening it', async () => {
+    const { pane, container, opened } = await setup('[x](/etc/notes.md)');
+    const outside: string[] = [];
+    pane.setOutsideFolderHandler((p) => outside.push(p));
+    const ev = clickLink(container);
+    expect(ev.defaultPrevented).toBe(true);
+    expect(opened).toEqual([]);
+    expect(outside).toEqual(['/etc/notes.md']);
+  });
+
   it('opens http(s) and mailto links through the open_external command', async () => {
     const { container, opened } = await setup('[x](https://example.com/a?b=1)');
     const ev = clickLink(container);
@@ -212,43 +222,47 @@ describe('classifyPreviewLink', () => {
       });
     });
 
-    it('ignores an absolute path outside the workspace', () => {
+    it('reports, never opens, an absolute path outside the workspace', () => {
       expect(classifyPreviewLink('/Users/v/.docker/config.json', '/ws/docs', '/ws')).toEqual({
-        kind: 'ignore',
+        kind: 'outside',
+        path: '/Users/v/.docker/config.json',
       });
     });
 
-    it("ignores '../'-escaping relative paths that leave the workspace", () => {
+    it("reports '../'-escaping relative paths that leave the workspace", () => {
       expect(
         classifyPreviewLink('../../../../etc/hosts.conf', '/ws/docs', '/ws'),
-      ).toEqual({ kind: 'ignore' });
+      ).toEqual({ kind: 'outside', path: '/etc/hosts.conf' });
     });
 
-    it("ignores an absolute path that textually starts with the root but '..'-escapes it", () => {
+    it("reports an absolute path that textually starts with the root but '..'-escapes it", () => {
       // A plain string-prefix check would accept this path because it starts with '/ws/', but after collapsing
       // '..' segments it resolves to /etc/hosts.conf, outside the workspace.
       expect(
         classifyPreviewLink('/ws/docs/../../../etc/hosts.conf', '/ws/docs', '/ws'),
-      ).toEqual({ kind: 'ignore' });
+      ).toEqual({ kind: 'outside', path: '/etc/hosts.conf' });
       expect(
         classifyPreviewLink('/ws/../.config/gh/hosts.yml', '/ws/docs', '/ws'),
-      ).toEqual({ kind: 'ignore' });
+      ).toEqual({ kind: 'outside', path: '/.config/gh/hosts.yml' });
     });
 
-    it("ignores a file:// URL whose percent-decoded path '..'-escapes the workspace", () => {
+    it("reports a file:// URL whose percent-decoded path '..'-escapes the workspace", () => {
       expect(
         classifyPreviewLink('file:///ws/..%2fetc/hosts.conf', '/ws/docs', '/ws'),
-      ).toEqual({ kind: 'ignore' });
+      ).toEqual({ kind: 'outside', path: '/etc/hosts.conf' });
     });
 
-    it('opens a file:// URL inside the folder and ignores one outside it', () => {
+    it('opens a file:// URL inside the folder and reports one outside it', () => {
       expect(classifyPreviewLink('file:///ws/docs/notes.txt', '/ws/docs', '/ws')).toEqual({
         kind: 'file',
         path: '/ws/docs/notes.txt',
       });
       expect(classifyPreviewLink('file:///etc/hosts.yml', '/ws/docs', '/ws')).toEqual({
-        kind: 'ignore',
+        kind: 'outside',
+        path: '/etc/hosts.yml',
       });
+      // Not a text file: ignored, inside the folder or not.
+      expect(classifyPreviewLink('/etc/hostname', '/ws/docs', '/ws')).toEqual({ kind: 'ignore' });
     });
 
     it('allows an absolute path that is inside the workspace', () => {

@@ -569,6 +569,7 @@ export class PreviewPaneStub {
   setDiagramsEnabled(): void {}
   setFrameCallbacks(): void {}
   setOpenFileHandler(): void {}
+  setOutsideFolderHandler(): void {}
   setCreateFileHandler(): void {}
   setWikiResolver(): void {}
   refreshWikiLinks(): void {}

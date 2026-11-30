@@ -7,7 +7,7 @@ import { EVENTS } from '../event-names';
 import type { ViewMode } from '../view-mode';
 import { isMarkdownFile, isPreviewable, buildScrollMap, mapLineToY } from '../utils';
 import type { AppContext } from './context';
-import type { OpenFileOptions } from './documents';
+import { outsideFolderText, type OpenFileOptions } from './documents';
 import { syncEditorInput } from './editor-gate';
 
 /** What the pane controller needs from its siblings. */
@@ -235,7 +235,13 @@ export class PaneController {
       );
       // With a folder open, the backend checks the path is inside it too.
       p.setOpenFileHandler((path) => {
-        void this.deps.openFile(path, { folderOnly: this.ctx.workspaceRoot !== null });
+        void this.deps.openFile(path, {
+          folderOnly: this.ctx.workspaceRoot !== null,
+          reportMissing: true,
+        });
+      });
+      p.setOutsideFolderHandler((path) => {
+        void message(outsideFolderText(path), { title: 'Open', kind: 'warning' }).catch(() => {});
       });
       p.setCreateFileHandler((path) => this.deps.createWikiNote(path));
       p.setWikiResolver((target) => this.deps.resolveWikiLink(target));
