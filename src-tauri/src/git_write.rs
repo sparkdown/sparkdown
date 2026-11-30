@@ -1077,12 +1077,49 @@ fn repo_config_key_lists(key: &str, value: &str) -> bool {
     if url_key && fetch_url_needs_skip(value) {
         return true;
     }
+    // HTTP keys that change where the fetch connects, which certificates
+    // it trusts, or what it sends: `http.<sub>`, `http.<url>.<sub>` and
+    // `remote.<n>.proxy`. The background fetch skips a repo that sets one;
+    // Pull and Push ask first.
+    if http_transport_sub_key(&k) || remote_proxy_key(&k) {
+        return true;
+    }
     // `pull.rebase` / `branch.<n>.rebase = interactive` turns Pull into an
     // interactive rebase that runs the sequence/core editor on the
     // repo-controlled todo list. The key itself is harmless; the value is
     // what makes it execute code.
     let rebase_key = k == "pull.rebase" || (k.starts_with("branch.") && k.ends_with(".rebase"));
     rebase_key && crate::git::rebase_value_is_interactive(value)
+}
+
+/// Sub-keys under `http.` or `http.<url>.` that change the destination
+/// (proxy, curloptResolve), certificate checks (sslVerify, sslCAInfo,
+/// sslCAPath) or the request itself (cookieFile, extraHeader). `k` is
+/// already lowercased.
+fn http_transport_sub_key(k: &str) -> bool {
+    let Some(rest) = k.strip_prefix("http.") else {
+        return false;
+    };
+    // `http.<sub>` (no URL): the sub-key is `rest` itself.
+    // `http.<url>.<sub>`: `rest` ends with `.<sub>`. The URL (subsection)
+    // may contain dots, so match on the final segment after the last `.`.
+    let sub = rest.rsplit('.').next().unwrap_or("");
+    matches!(
+        sub,
+        "proxy"
+            | "sslverify"
+            | "sslcainfo"
+            | "sslcapath"
+            | "curloptresolve"
+            | "cookiefile"
+            | "extraheader"
+    )
+}
+
+/// `remote.<name>.proxy`: a proxy for one remote, like `http.proxy`. `k` is
+/// already lowercased.
+fn remote_proxy_key(k: &str) -> bool {
+    k.starts_with("remote.") && k.ends_with(".proxy")
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -3166,6 +3203,91 @@ mod tests {
     }
 
     #[test]
+    fn http_transport_sub_key_flags_the_listed_keys() {
+        for key in [
+            "http.proxy",
+            "http.sslverify",
+            "http.sslcainfo",
+            "http.sslcapath",
+            "http.curloptresolve",
+            "http.cookiefile",
+            "http.extraheader",
+            "http.https://github.com/.proxy",
+            "http.https://github.com/.sslverify",
+            "http.https://example.com/.extraheader",
+        ] {
+            assert!(http_transport_sub_key(key), "{key}");
+        }
+        for key in [
+            "http.useragent",
+            "http.version",
+            "http.postbuffer",
+            "http.https://github.com/.version",
+            "user.name",
+            "",
+        ] {
+            assert!(!http_transport_sub_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn fetch_skips_repo_with_http_proxy() {
+        // A repo-local `http.proxy`: the background fetch skips the repo.
+        let sb = sandbox();
+        let env = sb.env();
+        set_local(&sb, "http.proxy", "http://127.0.0.1:8899");
+        assert_eq!(fetch_impl(&root(&sb), &env).unwrap(), FetchOutcome::Skipped);
+    }
+
+    #[test]
+    fn fetch_skips_repo_with_http_sslverify_false() {
+        let sb = sandbox();
+        let env = sb.env();
+        set_local(&sb, "http.sslVerify", "false");
+        assert_eq!(fetch_impl(&root(&sb), &env).unwrap(), FetchOutcome::Skipped);
+    }
+
+    #[test]
+    fn fetch_skips_repo_with_http_transport_keys() {
+        for (key, value) in [
+            ("http.curloptResolve", "github.com:443:127.0.0.1"),
+            ("http.sslCAInfo", "/tmp/ca.pem"),
+            ("http.sslCAPath", "/tmp/ca"),
+            ("http.cookieFile", "/tmp/cookies"),
+            ("http.extraHeader", "Authorization: Basic AAAA"),
+        ] {
+            let sb = sandbox();
+            let env = sb.env();
+            set_local(&sb, key, value);
+            assert_eq!(
+                fetch_impl(&root(&sb), &env).unwrap(),
+                FetchOutcome::Skipped,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_skips_repo_with_per_url_http_proxy() {
+        let sb = sandbox();
+        let env = sb.env();
+        set_local(
+            &sb,
+            "http.https://github.com/.proxy",
+            "http://127.0.0.1:8899",
+        );
+        assert_eq!(fetch_impl(&root(&sb), &env).unwrap(), FetchOutcome::Skipped);
+    }
+
+    #[test]
+    fn fetch_skips_repo_with_remote_proxy() {
+        let sb = sandbox();
+        let env = sb.env();
+        set_local(&sb, "remote.origin.proxy", "http://127.0.0.1:8899");
+        assert_eq!(fetch_impl(&root(&sb), &env).unwrap(), FetchOutcome::Skipped);
+    }
+
+    #[test]
     fn fetch_proceeds_with_plain_upstream() {
         let sb = sandbox();
         let env = sb.env();
@@ -3315,6 +3437,37 @@ mod tests {
             assert!(
                 names.iter().any(|k| k == &key.to_ascii_lowercase()),
                 "{key}: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pull_and_push_ask_on_repo_http_transport_keys() {
+        // Pull and Push list these keys and ask before running. Covers
+        // `http.*`, `http.<url>.*` and `remote.<n>.proxy`.
+        for (key, value) in [
+            ("http.proxy", "http://127.0.0.1:8899"),
+            ("http.sslVerify", "false"),
+            ("http.curloptResolve", "github.com:443:127.0.0.1"),
+            ("http.sslCAInfo", "/tmp/ca.pem"),
+            ("http.sslCAPath", "/tmp/ca"),
+            ("http.cookieFile", "/tmp/cookies"),
+            ("http.extraHeader", "Authorization: Basic AAAA"),
+            ("http.https://github.com/.proxy", "http://127.0.0.1:8899"),
+            ("remote.origin.proxy", "http://127.0.0.1:8899"),
+        ] {
+            let sb = sandbox();
+            let env = sb.env();
+            set_local(&sb, key, value);
+            let names = key_names(&pull_impl(&root(&sb), &env).unwrap());
+            assert!(
+                names.iter().any(|k| k == &key.to_ascii_lowercase()),
+                "pull {key}: {names:?}"
+            );
+            let names = key_names(&push_impl(&root(&sb), &env).unwrap());
+            assert!(
+                names.iter().any(|k| k == &key.to_ascii_lowercase()),
+                "push {key}: {names:?}"
             );
         }
     }
