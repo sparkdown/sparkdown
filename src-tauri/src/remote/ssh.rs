@@ -677,120 +677,70 @@ pub(crate) fn identity_files(ssh_g: &str, home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Identity files ssh may ask a passphrase for when connecting to `dest`:
-/// the `identityfile` entries of `ssh -G` that exist locally, for the
-/// destination and for every ProxyJump hop (a hop's own ssh asks for its
-/// key through the same askpass ticket). Each askpass ticket is bound to
-/// this list; a prompt naming another key is declined. The result is kept
-/// for [`IDENTITY_CACHE_TTL`] so a burst of remote calls runs `ssh -G` once.
-pub(crate) fn identity_files_for_dest(dest: &[String]) -> Vec<PathBuf> {
+/// What `ssh -G` says about one destination, for the askpass broker.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DestKeys {
+    /// Identity files ssh may ask a passphrase for: the `identityfile`
+    /// entries that exist locally.
+    pub files: Vec<PathBuf>,
+    /// The destination connects through a ProxyJump or ProxyCommand.
+    pub via_proxy: bool,
+}
+
+/// [`DestKeys`] for `dest`. Each askpass ticket is bound to `files`; a prompt
+/// naming another key is declined. The result is kept for
+/// [`IDENTITY_CACHE_TTL`] so a burst of remote calls runs `ssh -G` once.
+pub(crate) fn dest_keys(dest: &[String]) -> DestKeys {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    type Cache = Mutex<HashMap<Vec<String>, (Instant, Vec<PathBuf>)>>;
+    type Cache = Mutex<HashMap<Vec<String>, (Instant, DestKeys)>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     if let Ok(g) = cache.lock() {
-        if let Some((at, files)) = g.get(dest) {
+        if let Some((at, keys)) = g.get(dest) {
             if at.elapsed() < IDENTITY_CACHE_TTL {
-                return files.clone();
+                return keys.clone();
             }
         }
     }
-    let home = home_dir();
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut seen_hops = BTreeSet::new();
-    let mut queue = vec![dest.to_vec()];
-    while let Some(args) = queue.pop() {
-        let Ok(out) = crate::proc::command("ssh")
-            .arg("-G")
-            .args(&args)
-            .stdin(Stdio::null())
-            .output()
-        else {
-            continue;
-        };
+    let mut keys = DestKeys::default();
+    if let Ok(out) = crate::proc::command("ssh")
+        .arg("-G")
+        .args(dest)
+        .stdin(Stdio::null())
+        .output()
+    {
         let text = String::from_utf8_lossy(&out.stdout);
-        for key in identity_files(&text, &home) {
-            if key.is_file() && !files.contains(&key) {
-                files.push(key);
-            }
-        }
-        for hop in proxy_jump_hops(&text) {
-            if seen_hops.len() < MAX_JUMP_HOPS && seen_hops.insert(hop.clone()) {
-                queue.push(hop);
+        keys.via_proxy = ssh_config_has_proxy(&text);
+        for key in identity_files(&text, &home_dir()) {
+            if key.is_file() && !keys.files.contains(&key) {
+                keys.files.push(key);
             }
         }
     }
     if let Ok(mut g) = cache.lock() {
         g.retain(|_, (at, _)| at.elapsed() < IDENTITY_CACHE_TTL);
-        g.insert(dest.to_vec(), (Instant::now(), files.clone()));
+        g.insert(dest.to_vec(), (Instant::now(), keys.clone()));
     }
-    files
+    keys
 }
 
-/// How long [`identity_files_for_dest`] reuses its `ssh -G` answer.
+/// Whether an `ssh -G` output sets a ProxyJump or a ProxyCommand (a value
+/// other than `none` or empty).
+pub(crate) fn ssh_config_has_proxy(ssh_g: &str) -> bool {
+    ssh_g.lines().any(|line| {
+        let Some((k, v)) = line.trim().split_once(' ') else {
+            return false;
+        };
+        let v = v.trim();
+        (k.eq_ignore_ascii_case("proxyjump") || k.eq_ignore_ascii_case("proxycommand"))
+            && !v.is_empty()
+            && !v.eq_ignore_ascii_case("none")
+    })
+}
+
+/// How long [`dest_keys`] reuses its `ssh -G` answer.
 const IDENTITY_CACHE_TTL: Duration = Duration::from_secs(30);
-/// At most this many ProxyJump hosts are looked up for one destination.
-const MAX_JUMP_HOPS: usize = 8;
-
-/// The `ssh -G` arguments for each host in the `proxyjump` line of an
-/// `ssh -G` output (`[user@]host[:port]` or `ssh://[user@]host[:port]`,
-/// comma separated). Empty for `none` or no line.
-pub(crate) fn proxy_jump_hops(ssh_g: &str) -> Vec<Vec<String>> {
-    let Some(value) = ssh_g.lines().find_map(|l| {
-        let (k, v) = l.trim().split_once(' ')?;
-        k.eq_ignore_ascii_case("proxyjump").then(|| v.trim())
-    }) else {
-        return Vec::new();
-    };
-    if value.eq_ignore_ascii_case("none") {
-        return Vec::new();
-    }
-    value
-        .split(',')
-        .filter_map(|hop| {
-            let hop = hop.trim();
-            let hop = hop.strip_prefix("ssh://").unwrap_or(hop);
-            let (user, host_port) = match hop.rsplit_once('@') {
-                Some((u, h)) => (Some(u), h),
-                None => (None, hop),
-            };
-            // `[v6]:port`, `host:port` or a bare host.
-            let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
-                let (h, tail) = rest.split_once(']')?;
-                (h, tail.strip_prefix(':'))
-            } else {
-                match host_port.rsplit_once(':') {
-                    Some((h, p)) if !h.contains(':') => (h, Some(p)),
-                    _ => (host_port, None),
-                }
-            };
-            // Only plain names reach ssh's argv (no option-looking hosts).
-            let plain = |s: &str| {
-                !s.is_empty()
-                    && !s.starts_with('-')
-                    && s.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "._-:%".contains(c))
-            };
-            if !plain(host) || user.is_some_and(|u| !plain(u)) {
-                return None;
-            }
-            let mut args = Vec::new();
-            if let Some(p) = port {
-                if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
-                    return None;
-                }
-                args.extend(["-p".to_string(), p.to_string()]);
-            }
-            if let Some(u) = user {
-                args.extend(["-l".to_string(), u.to_string()]);
-            }
-            args.push("--".to_string());
-            args.push(host.to_string());
-            Some(args)
-        })
-        .collect()
-}
 
 /// `SHA256:…` of a `.pub` file's key.
 pub(crate) fn pub_fingerprint(pub_text: &str) -> Option<String> {
@@ -1236,15 +1186,19 @@ fn ssh_exec_command(dest: &[String], sh_arg: &str) -> std::process::Command {
     // passphrase (BatchMode=no is required for askpass), and can never ask
     // for the server password: password and keyboard-interactive auth are
     // off and only publickey is tried. Without a broker, BatchMode as before.
-    match crate::askpass::current() {
-        Some(broker) => {
+    // A destination reached through a ProxyJump or ProxyCommand also runs
+    // in BatchMode without the broker: the hop's own ssh would inherit the
+    // askpass env but not the `-o` options below, so keys for such hosts
+    // come from ssh-agent.
+    let broker = crate::askpass::current()
+        .map(|b| (b, dest_keys(dest)))
+        .filter(|(_, keys)| !keys.via_proxy);
+    match broker {
+        Some((broker, keys)) => {
             // Bind the ticket to the identity files ssh would try for this
-            // destination and its ProxyJump hops (`ssh -G`, files that exist
-            // locally). The broker declines a prompt that names another key:
-            // a ProxyJump / ProxyCommand ssh inherits this env but not the
-            // `-o` options below, and its prompt text can come from a server.
-            let allowed = identity_files_for_dest(dest);
-            cmd.envs(broker.ssh_env(&allowed));
+            // destination (`ssh -G`, files that exist locally). The broker
+            // declines a prompt that names another key.
+            cmd.envs(broker.ssh_env(&keys.files));
             cmd.args([
                 "-o",
                 "BatchMode=no",
@@ -1639,30 +1593,6 @@ pub fn classify_remote_watch_delta(prev: &str, next: &str) -> Option<&'static st
 mod exec_tests {
     use super::*;
 
-    #[test]
-    fn proxy_jump_hops_become_ssh_g_arguments() {
-        assert!(proxy_jump_hops("hostname h\nproxyjump none\n").is_empty());
-        assert!(proxy_jump_hops("hostname h\n").is_empty());
-        assert_eq!(
-            proxy_jump_hops("hostname h\nproxyjump bastion\n"),
-            vec![vec!["--".to_string(), "bastion".to_string()]]
-        );
-        assert_eq!(
-            proxy_jump_hops("proxyjump ssh://ops@jump1:2222,jump2,[fe80::1]:22\n"),
-            vec![
-                ["-p", "2222", "-l", "ops", "--", "jump1"]
-                    .map(String::from)
-                    .to_vec(),
-                ["--", "jump2"].map(String::from).to_vec(),
-                ["-p", "22", "--", "fe80::1"].map(String::from).to_vec(),
-            ]
-        );
-        // Option-looking or odd hosts are left out rather than passed on.
-        assert!(proxy_jump_hops("proxyjump -oProxyCommand=x\n").is_empty());
-        assert!(proxy_jump_hops("proxyjump a b\n").is_empty());
-        assert!(proxy_jump_hops("proxyjump host:12x\n").is_empty());
-    }
-
     /// A child that never reads stdin (a half-open link) with a payload far
     /// larger than any pipe/channel buffer: the deadline must still fire.
     #[test]
@@ -1709,6 +1639,84 @@ mod exec_tests {
             map_ssh_failure("h", &result("", "").failure_text()),
             "SSH to 'h' failed."
         );
+    }
+
+    #[test]
+    fn ssh_config_has_proxy_reads_proxyjump_and_proxycommand() {
+        assert!(ssh_config_has_proxy("hostname h\nproxyjump bastion\n"));
+        assert!(ssh_config_has_proxy("proxyjump jump1,jump2\n"));
+        assert!(ssh_config_has_proxy(
+            "proxycommand /usr/bin/nc -X connect -x proxy:3128 %h %p\n"
+        ));
+        assert!(!ssh_config_has_proxy("hostname h\n"));
+        assert!(!ssh_config_has_proxy("hostname h\nproxyjump none\n"));
+        assert!(!ssh_config_has_proxy("hostname h\nproxycommand none\n"));
+        assert!(!ssh_config_has_proxy("hostname h\nproxycommand \n"));
+    }
+
+    /// With a broker for the window, a direct destination gets the askpass
+    /// environment and BatchMode=no; one behind a ProxyJump gets neither and
+    /// runs in BatchMode.
+    #[cfg(unix)]
+    #[test]
+    fn exec_command_uses_the_broker_only_for_direct_destinations() {
+        if crate::proc::command("ssh").arg("-V").output().is_err() {
+            return;
+        }
+        let _scope = crate::windows::enter("ssh-exec-broker-test");
+        let dir = tempfile::tempdir().unwrap();
+        let proxied_cfg = dir.path().join("proxied_config");
+        std::fs::write(
+            &proxied_cfg,
+            "Host target\n  HostName example.invalid\n  ProxyJump jump.example.invalid\n",
+        )
+        .unwrap();
+        let direct_cfg = dir.path().join("direct_config");
+        std::fs::write(&direct_cfg, "Host target\n  HostName example.invalid\n").unwrap();
+        let provider: crate::askpass::Provider = std::sync::Arc::new(|_k: &str, _r: bool| None);
+        let broker =
+            crate::askpass::Broker::start(provider, PathBuf::from("/nonexistent-helper")).unwrap();
+        crate::askpass::set_current(Some(broker));
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                crate::askpass::set_current(None);
+            }
+        }
+        let _clear = Clear;
+        let dest = |cfg: &Path| {
+            vec![
+                "-F".to_string(),
+                cfg.to_string_lossy().into_owned(),
+                "target".to_string(),
+            ]
+        };
+        let args_and_envs = |cmd: &std::process::Command| {
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let envs: Vec<String> = cmd
+                .get_envs()
+                .filter_map(|(k, _)| k.to_str().map(str::to_string))
+                .collect();
+            (args, envs)
+        };
+
+        let (args, envs) = args_and_envs(&ssh_exec_command(&dest(&proxied_cfg), "true"));
+        assert!(args.iter().any(|a| a == "BatchMode=yes"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "BatchMode=no"), "{args:?}");
+        for name in ["SSH_ASKPASS", "SSH_ASKPASS_REQUIRE"] {
+            assert!(!envs.iter().any(|e| e == name), "{name}: {envs:?}");
+        }
+
+        let (args, envs) = args_and_envs(&ssh_exec_command(&dest(&direct_cfg), "true"));
+        assert!(args.iter().any(|a| a == "BatchMode=no"), "{args:?}");
+        assert!(
+            args.iter().any(|a| a == "KbdInteractiveAuthentication=no"),
+            "{args:?}"
+        );
+        assert!(envs.iter().any(|e| e == "SSH_ASKPASS"), "{envs:?}");
     }
 
     #[test]

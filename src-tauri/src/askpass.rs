@@ -633,10 +633,9 @@ impl Broker {
     /// broker's accept-set. The ticket is valid for one session with a
     /// small attempt cap, and is bound to `allowed_keys` — the local
     /// identity files ssh would try for this destination (the list the app
-    /// builds with `identity_files_for_dest`). A request whose prompt names
-    /// any other path is declined: an ssh started by ProxyJump/ProxyCommand
-    /// inherits the ticket but not SparkDown's `-o` options, and its prompt
-    /// text can come from a server.
+    /// builds with `dest_keys`). A request whose prompt names any other path
+    /// is declined. Destinations behind a ProxyJump or ProxyCommand never get
+    /// this environment (see `ssh_exec_command`).
     pub fn ssh_env(&self, allowed_keys: &[PathBuf]) -> Vec<(&'static str, std::ffi::OsString)> {
         let ticket = self.mint_ticket(allowed_keys);
         let mut env = vec![
