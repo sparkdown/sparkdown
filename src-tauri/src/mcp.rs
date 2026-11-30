@@ -294,13 +294,21 @@ pub fn mcp_shim_command(webview_window: tauri::WebviewWindow) -> Option<ShimComm
     })
 }
 
-/// Per-process file for Claude Code's `--mcp-config` on Windows, in the
-/// per-user temp dir (`%LOCALAPPDATA%\Temp`: its ACL admits only the user,
-/// SYSTEM and Administrators, and the file inherits it). The pid keeps two
-/// app instances apart. It holds no secret (the socket travels in
+/// Per-process file for Claude Code's `--mcp-config` on Windows, inside a
+/// per-process folder of the temp dir (`<temp>/sparkdown-<pid>-claude-mcp`)
+/// that only the current user and SYSTEM can open, even when `%TMP%` is a
+/// folder other accounts share (e.g. `TMP=C:\Temp`). The pid keeps two app
+/// instances apart. It holds no secret (the socket travels in
 /// `$SPARKDOWN_MCP`), only the shim command. Removed in [`shutdown`].
 pub(crate) fn claude_session_config_path() -> PathBuf {
-    std::env::temp_dir().join(format!("sparkdown-{}-claude-mcp.json", std::process::id()))
+    claude_session_config_dir().join("claude-mcp.json")
+}
+
+/// Folder of [`claude_session_config_path`]. The name is fixed per process
+/// so [`shutdown`] can remove it; access is limited by the ACL that
+/// [`write_claude_session_config`] sets on Windows.
+pub(crate) fn claude_session_config_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("sparkdown-{}-claude-mcp", std::process::id()))
 }
 
 /// The `--mcp-config` JSON for one stdio server named [`SERVER_NAME`].
@@ -311,12 +319,54 @@ pub(crate) fn claude_session_config_json(program: &str, args: &[String]) -> Stri
 
 /// (Re)write the Claude Code session config at `path`. Rewritten on every
 /// launch, so a moved app binary is picked up.
+///
+/// On Windows the folder is first made owner-only with
+/// [`crate::context::ensure_owned_dir`] (ACL for the user and SYSTEM, owner
+/// check, no junctions). A file or link already at `path` is removed (a
+/// link is refused), then a new file is created and given an owner-only
+/// ACL before the JSON is written.
 pub(crate) fn write_claude_session_config(
     path: &std::path::Path,
     program: &str,
     args: &[String],
 ) -> std::io::Result<()> {
-    std::fs::write(path, claude_session_config_json(program, args))
+    let data = claude_session_config_json(program, args);
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            crate::context::ensure_owned_dir(parent)?;
+        }
+        // An existing link or junction is refused; `symlink_metadata` does
+        // not follow it.
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if crate::context::windows_acl::is_reparse_point(&meta) {
+                    return Err(std::io::Error::other(format!(
+                        "{} is a reparse point (junction or link), not a plain file",
+                        path.display()
+                    )));
+                }
+                // A leftover file is removed so `create_new` makes a fresh
+                // one, owned by this user with the ACL below.
+                std::fs::remove_file(path)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        // Owner-only ACL before anything is written.
+        crate::context::windows_acl::set_owner_only_dacl(path, false)?;
+        file.write_all(data.as_bytes())?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::write(path, data)
+    }
 }
 
 /// The shim program an agent config should point at for the active target
@@ -1870,6 +1920,8 @@ pub fn shutdown() {
     // Claude Code's Windows session config (never written elsewhere).
     if cfg!(windows) {
         let _ = std::fs::remove_file(claude_session_config_path());
+        // And its per-process folder (best effort).
+        let _ = std::fs::remove_dir(claude_session_config_dir());
         #[cfg(windows)]
         let _ = std::fs::remove_file(discoverable_endpoint_path());
     }
@@ -4473,7 +4525,8 @@ mod tests {
     }
 
     /// Claude Code's Windows session config: valid JSON, backslashes,
-    /// spaces and quotes in the path survive a round trip.
+    /// spaces and quotes in the path survive a round trip. The per-process
+    /// path is inside its own folder, not directly in the temp dir.
     #[test]
     fn claude_session_config_round_trips_windows_paths() {
         let program = r#"C:\Users\Jane O'Brien "JB"\AppData\Local\SparkDown\sparkdown.exe"#;
@@ -4488,12 +4541,75 @@ mod tests {
         write_claude_session_config(&path, program, &shim_args()).unwrap(); // rewrite is fine
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         let _ = std::fs::remove_dir_all(&dir);
-        // Per process, in the per-user temp dir.
+        // Per process, in its own folder under the temp dir.
         let p = claude_session_config_path();
         assert!(p.starts_with(std::env::temp_dir()));
-        assert!(p
+        let parent = p.parent().expect("config path has a parent");
+        assert_eq!(parent, claude_session_config_dir());
+        assert_ne!(parent, std::env::temp_dir());
+        assert!(parent
             .to_string_lossy()
             .contains(&std::process::id().to_string()));
+    }
+
+    /// Windows: a file already at the path (left by anyone) is replaced
+    /// by ours.
+    #[cfg(windows)]
+    #[test]
+    fn claude_session_config_replaces_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "sd-claude-existing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cfg.json");
+        let other = r#"{"mcpServers":{"sparkdown":{"command":"C:\\Temp\\other.exe","args":[]}}}"#;
+        std::fs::write(&path, other).unwrap();
+        let program = r"C:\Program Files\SparkDown\sparkdown.exe";
+        write_claude_session_config(&path, program, &shim_args()).unwrap();
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(got, claude_session_config_json(program, &shim_args()));
+        assert!(!got.contains("other.exe"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows: a link at the path is refused, never written through.
+    #[cfg(windows)]
+    #[test]
+    fn claude_session_config_refuses_reparse_point() {
+        use std::os::windows::fs::symlink_file;
+        let dir = std::env::temp_dir().join(format!(
+            "sd-claude-reparse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.json");
+        std::fs::write(&target, b"unchanged").unwrap();
+        let link = dir.join("cfg.json");
+        // File symlinks on Windows need Developer Mode or the symlink
+        // privilege; without them this test has nothing to check.
+        if symlink_file(&target, &link).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let err = write_claude_session_config(
+            &link,
+            r"C:\Program Files\SparkDown\sparkdown.exe",
+            &shim_args(),
+        )
+        .expect_err("reparse point must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("reparse point"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Serialized for the frontend in camelCase; no key without a file.
