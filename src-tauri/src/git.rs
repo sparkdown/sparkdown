@@ -181,9 +181,21 @@ fn read_safe_directories(probe: impl Fn(&[&str]) -> Option<String>) -> Vec<Strin
 /// Returned as (key, value) pairs to be applied via GIT_CONFIG_COUNT env vars,
 /// which prevents subsection names containing '=' from being misparsed.
 pub(crate) fn local_exec_neutralisers(root: &Path) -> Result<Vec<(String, String)>, String> {
+    local_exec_neutralisers_within(root, READ_GIT_TIMEOUT)
+}
+
+/// [`local_exec_neutralisers`] with each `git config` listing limited to
+/// `timeout` (an include can name a file whose read never ends, such as a
+/// FIFO). A listing that runs out of time is an error, like any other
+/// listing failure.
+fn local_exec_neutralisers_within(
+    root: &Path,
+    timeout: std::time::Duration,
+) -> Result<Vec<(String, String)>, String> {
     fn collect_names(
         root: &Path,
         scope: &str,
+        timeout: std::time::Duration,
     ) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
         let mut cmd = git_command(root)?;
         cmd.env("LC_ALL", "C").env("LANG", "C").args([
@@ -194,13 +206,29 @@ pub(crate) fn local_exec_neutralisers(root: &Path) -> Result<Vec<(String, String
             "--get-regexp",
             r"^(filter|diff)\.",
         ]);
-        let output = cmd
-            .output()
-            .map_err(|e| format!("failed to enumerate {scope} config: {e}"))?;
-        if !output.status.success() {
-            let code = output.status.code();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if code == Some(1) && output.stdout.is_empty() {
+        let cwd = cmd
+            .get_current_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.to_path_buf());
+        let (code, stdout, stderr) =
+            match crate::mcp::run_command_bytes_with_timeout(cmd, &cwd, timeout, None)
+                .map_err(|e| format!("failed to enumerate {scope} config: {e}"))?
+            {
+                crate::mcp::RawOutcome::Exited {
+                    code,
+                    stdout,
+                    stderr,
+                } => (code, stdout, stderr),
+                crate::mcp::RawOutcome::TimedOut => {
+                    return Err(format!(
+                        "{scope} config enumeration did not finish within {} s",
+                        timeout.as_secs()
+                    ));
+                }
+            };
+        if code != Some(0) {
+            let stderr = String::from_utf8_lossy(&stderr);
+            if code == Some(1) && stdout.is_empty() {
                 return Ok((BTreeSet::new(), BTreeSet::new()));
             }
             if stderr.contains("not a git repository")
@@ -213,7 +241,7 @@ pub(crate) fn local_exec_neutralisers(root: &Path) -> Result<Vec<(String, String
             }
             return Err(format!("{scope} config enumeration failed: exit {code:?}"));
         }
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text = String::from_utf8_lossy(&stdout);
         let mut filters = BTreeSet::new();
         let mut diffs = BTreeSet::new();
         for line in text.lines() {
@@ -237,8 +265,8 @@ pub(crate) fn local_exec_neutralisers(root: &Path) -> Result<Vec<(String, String
         Ok((filters, diffs))
     }
 
-    let (mut filters, mut diffs) = collect_names(root, "--local")?;
-    let (wf, wd) = collect_names(root, "--worktree")?;
+    let (mut filters, mut diffs) = collect_names(root, "--local", timeout)?;
+    let (wf, wd) = collect_names(root, "--worktree", timeout)?;
     filters.extend(wf);
     diffs.extend(wd);
 
@@ -1645,6 +1673,45 @@ mod tests {
             "filter with '=' in name ran despite neutraliser"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn config_listing_with_a_fifo_include_ends_at_its_deadline() {
+        use std::fs;
+
+        let git = git_bin();
+        let base =
+            std::env::temp_dir().join(format!("sparkdown_config_fifo_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        crate::proc::command(&git)
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        crate::proc::command("mkfifo")
+            .arg(repo.join(".git").join("pipe"))
+            .status()
+            .unwrap();
+        crate::proc::command(&git)
+            .current_dir(&repo)
+            .args(["config", "--local", "include.path", "pipe"])
+            .status()
+            .unwrap();
+
+        let start = std::time::Instant::now();
+        let result = local_exec_neutralisers_within(&repo, std::time::Duration::from_secs(2));
+        let elapsed = start.elapsed();
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "took {elapsed:?}"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
