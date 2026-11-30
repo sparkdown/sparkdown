@@ -18,13 +18,17 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Follow `path` while it is a symlink, so the rename replaces the link's
-/// target and not the link itself. Works for dangling links too (where
-/// `canonicalize` fails): the result is the path the link points at.
-fn resolve_symlinks(path: &Path) -> io::Result<PathBuf> {
+/// target and not the link itself. Returns the resolved path and whether
+/// any symlink was followed along the way. For a dangling link the resolved
+/// path is the (nonexistent) target the link points at; [`write_atomic`]
+/// does not create it.
+fn resolve_symlinks(path: &Path) -> io::Result<(PathBuf, bool)> {
     let mut current = path.to_path_buf();
+    let mut followed = false;
     for _ in 0..MAX_SYMLINK_HOPS {
         match fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
+                followed = true;
                 let link = fs::read_link(&current)?;
                 current = if link.is_absolute() {
                     link
@@ -32,7 +36,7 @@ fn resolve_symlinks(path: &Path) -> io::Result<PathBuf> {
                     current.parent().map(|p| p.join(&link)).unwrap_or(link)
                 };
             }
-            _ => return Ok(current),
+            _ => return Ok((current, followed)),
         }
     }
     Err(io::Error::other(format!(
@@ -75,6 +79,9 @@ fn create_temp(dir: &Path, name: &std::ffi::OsStr, mode: u32) -> io::Result<(Pat
 /// Atomically replace `path` with `data`.
 ///
 /// - Symlinks are resolved first; the link itself is kept.
+/// - A **dangling** symlink is refused rather than creating the file it
+///   names, which can be anywhere (outside the open folder too). The error
+///   kind is `NotFound`.
 /// - An existing file's permissions are copied to the new file. New files
 ///   get the default mode (0666 minus umask), same as `fs::write`.
 /// - The temp file is removed on any error.
@@ -85,7 +92,16 @@ fn create_temp(dir: &Path, name: &std::ffi::OsStr, mode: u32) -> io::Result<(Pat
 /// Known limits: ownership is not copied (the new file is owned by the
 /// current user) and hard links to the old file are split off.
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    let target = resolve_symlinks(path)?;
+    let (target, followed_symlink) = resolve_symlinks(path)?;
+    if followed_symlink && !target.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{} is a link to a file that doesn't exist, so it wasn't saved",
+                path.display()
+            ),
+        ));
+    }
     let dir = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
@@ -264,15 +280,17 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(fs::read(&real).unwrap(), b"via link");
-        // A dangling link creates its target instead of replacing the link.
+        // A dangling link is refused and its target is NOT created.
         let dangling = dir.join("dangling.md");
-        std::os::unix::fs::symlink(dir.join("missing.md"), &dangling).unwrap();
-        write_atomic(&dangling, b"created").unwrap();
+        let dangling_target = dir.join("missing.md");
+        std::os::unix::fs::symlink(&dangling_target, &dangling).unwrap();
+        let err = write_atomic(&dangling, b"created").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!dangling_target.exists());
         assert!(fs::symlink_metadata(&dangling)
             .unwrap()
             .file_type()
             .is_symlink());
-        assert_eq!(fs::read(dir.join("missing.md")).unwrap(), b"created");
         assert!(temp_leftovers(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
