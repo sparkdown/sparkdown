@@ -1,6 +1,6 @@
 import { startDrag } from '@crabnebula/tauri-plugin-drag';
 import { EventBus } from './events';
-import { debounce, parentDir, basename, isUnderRoot, normalizePathForCompare, isMacOS, isLinux, neutralizeUnicodeControls, hasUnicodeControls } from './utils';
+import { debounce, parentDir, basename, stripTrailingSeps, isUnderRoot, normalizePathForCompare, isMacOS, isLinux, neutralizeUnicodeControls, hasUnicodeControls } from './utils';
 import { TIMING, LAYOUT } from './constants';
 import { isTextFile } from './file-types';
 import { api, type FileEntry } from './api';
@@ -547,7 +547,7 @@ export class FileTree {
   private updateTitle(): void {
     if (!this.titleEl) return;
     const root = this.rootPath;
-    this.titleEl.textContent = root ? basename(root.replace(/[/\\]+$/, '')) || root : 'Files';
+    this.titleEl.textContent = root ? basename(stripTrailingSeps(root)) || root : 'Files';
     if (root) this.titleEl.title = root;
     else this.titleEl.removeAttribute('title');
   }

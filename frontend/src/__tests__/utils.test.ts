@@ -8,6 +8,7 @@ import {
   dirname,
   basename,
   parentDir,
+  stripTrailingSeps,
   escapeHtml,
   escapeAttr,
   neutralizeUnicodeControls,
@@ -107,6 +108,31 @@ describe('dirname', () => {
   it('returns empty string when there is no parent above root', () => {
     expect(dirname('file.md')).toBe('');
     expect(dirname('/file.md')).toBe(''); // separator at index 0
+  });
+});
+
+describe('backslash in a POSIX path is part of a name', () => {
+  const dir = "/tmp/uicheck048/remote-proj/it's a \\ dir";
+  it('basename, dirname and parentDir split on "/" only', () => {
+    expect(basename(dir)).toBe("it's a \\ dir");
+    expect(basename(`${dir}/`.replace(/\/$/, ''))).toBe("it's a \\ dir");
+    expect(dirname(dir)).toBe('/tmp/uicheck048/remote-proj');
+    expect(parentDir(`${dir}/`)).toBe('/tmp/uicheck048/remote-proj');
+    expect(basename('/srv/a\\')).toBe('a\\');
+    expect(stripTrailingSeps('/srv/a\\/')).toBe('/srv/a\\');
+  });
+  it('joins and compares without turning it into "/"', () => {
+    expect(joinPath('/r', "it's a \\ dir/inner.md")).toBe("/r/it's a \\ dir/inner.md");
+    expect(toRelativePath("/r/it's a \\ dir/inner.md", '/r')).toBe("it's a \\ dir/inner.md");
+    expect(normalizePathForCompare('/r/a\\b')).not.toBe(normalizePathForCompare('/r/a/b'));
+  });
+  it('Windows paths still split on backslashes', () => {
+    expect(basename('C:\\Users\\u\\docs')).toBe('docs');
+    expect(dirname('C:\\Users\\u\\docs')).toBe('C:\\Users\\u');
+    expect(parentDir('C:\\Users\\u\\docs\\')).toBe('C:\\Users\\u');
+    expect(stripTrailingSeps('C:\\a\\')).toBe('C:\\a');
+    expect(joinPath('C:\\r', 'x/y.md')).toBe('C:\\r\\x\\y.md');
+    expect(normalizePathForCompare('C:\\R\\a.md')).toBe('c:/R/a.md');
   });
 });
 

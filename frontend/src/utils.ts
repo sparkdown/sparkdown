@@ -58,13 +58,29 @@ export function slugifyHeading(text: string): string {
   return text.toLowerCase().replace(/[^\w]+/g, '-');
 }
 
+/**
+ * Index of the last separator in `path`. A POSIX path (starting with "/",
+ * which every local Linux/macOS path and every remote path is) has only "/":
+ * a backslash there is part of a name, as in `it's a \ dir`. Windows drive
+ * and UNC paths, and relative ones, also split on "\\".
+ */
+function lastSep(path: string): number {
+  if (path.startsWith('/')) return path.lastIndexOf('/');
+  return Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+}
+
+/** `path` without trailing separators (see `lastSep` for which count). */
+export function stripTrailingSeps(path: string): string {
+  return path.replace(path.startsWith('/') ? /\/+$/ : /[/\\]+$/, '');
+}
+
 export function dirname(path: string): string {
-  const idx = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  const idx = lastSep(path);
   return idx <= 0 ? '' : path.slice(0, idx);
 }
 
 export function basename(path: string): string {
-  const idx = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  const idx = lastSep(path);
   return idx < 0 ? path : path.slice(idx + 1);
 }
 
@@ -74,8 +90,8 @@ export function basename(path: string): string {
  * "/" rather than "", and "/" itself has no parent.
  */
 export function parentDir(path: string): string | null {
-  const norm = path.replace(/[/\\]+$/, ''); // strip trailing slashes
-  const idx = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
+  const norm = stripTrailingSeps(path);
+  const idx = lastSep(norm);
   if (idx < 0) return null; // no separator — relative single segment
   if (idx === 0) return norm === '' ? null : '/'; // child of root
   return norm.slice(0, idx);
@@ -100,7 +116,8 @@ export function isAbsolutePath(path: string): boolean {
  * case-folded segment; the rest keeps its case.
  */
 export function normalizePathForCompare(path: string): string {
-  let p = path.replace(/\\/g, '/').replace(/\/+/g, '/');
+  // A POSIX path keeps its backslashes: they are part of names there.
+  let p = (path.startsWith('/') ? path : path.replace(/\\/g, '/')).replace(/\/+/g, '/');
   p = p.replace(/^([a-zA-Z]):/, (_m, d: string) => `${d.toLowerCase()}:`);
   if (p.length > 1) p = p.replace(/\/$/, '');
   return p;
@@ -129,6 +146,12 @@ export function toRelativePath(abs: string | null, root: string): string | null 
  */
 export function joinPath(root: string, rel: string): string {
   if (isAbsolutePath(rel)) return rel;
+  if (root.startsWith('/')) {
+    // POSIX: "/" only; a backslash in `rel` is part of a name.
+    const cleanRel = rel.replace(/^\/+/, '');
+    const base = stripTrailingSeps(root);
+    return cleanRel ? `${base}/${cleanRel}` : base;
+  }
   const sep = root.includes('\\') ? '\\' : root.includes('/') ? '/' : '\\';
   const base = root.replace(/[/\\]+$/, '');
   const cleanRel = rel.replace(/^[/\\]+/, '').replace(sep === '\\' ? /\//g : /\\/g, sep);

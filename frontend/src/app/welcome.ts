@@ -3,6 +3,7 @@ import { ACTIONS } from '../event-names';
 import { shortcutFor } from '../shortcuts';
 import type { AppContext } from './context';
 import { syncEditorInput } from './editor-gate';
+import { basename, stripTrailingSeps } from '../utils';
 import { markRecents, newWindowClickLabel, openInWindowText, wantsNewWindow } from './recent-folders';
 
 /** What the welcome screen's buttons and state changes reach. */
@@ -98,7 +99,7 @@ export class WelcomeController {
     const title = document.getElementById('welcome-workspace-title');
     const remote = parseRemoteRecent(root);
     const path = remote?.path ?? root;
-    if (title) title.textContent = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+    if (title) title.textContent = basename(stripTrailingSeps(path)) || path;
     const key = document.getElementById('welcome-workspace-key');
     if (key) key.textContent = shortcutFor(ACTIONS.QUICK_OPEN);
   }

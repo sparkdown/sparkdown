@@ -37,9 +37,16 @@ pub const NEW_WINDOW_ID: &str = "new-window";
 /// The window title for a folder: `name — SparkDown`, remote
 /// `name (host) — SparkDown`, no folder `SparkDown`.
 pub fn title_for(folder: Option<&FolderId>, display: Option<&str>) -> String {
+    // A POSIX path (local Linux/macOS, every remote) has only `/`: a
+    // backslash there is part of the name. Windows paths also split on `\`.
     let name = |p: &str| {
-        let t = p.trim_end_matches(['/', '\\']);
-        t.rsplit(['/', '\\'])
+        let seps: &[char] = if p.starts_with('/') {
+            &['/']
+        } else {
+            &['/', '\\']
+        };
+        let t = p.trim_end_matches(seps);
+        t.rsplit(seps)
             .next()
             .filter(|s| !s.is_empty())
             .unwrap_or(if t.is_empty() { "/" } else { t })
@@ -931,6 +938,21 @@ mod tests {
             path: r"C:\Users\u\docs".into(),
         };
         assert_eq!(title_for(Some(&win), None), "docs — SparkDown");
+        // A backslash in a Linux/macOS or remote folder name is not a separator.
+        let odd = FolderId::Local {
+            path: "/tmp/it's a \\ dir".into(),
+        };
+        assert_eq!(title_for(Some(&odd), None), "it's a \\ dir — SparkDown");
+        let odd_remote = FolderId::Remote {
+            user: "u".into(),
+            hostname: "10.0.0.2".into(),
+            port: 22,
+            path: "/srv/a\\b/".into(),
+        };
+        assert_eq!(
+            title_for(Some(&odd_remote), Some("box:/srv/a\\b/")),
+            "a\\b (box) — SparkDown"
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@
 import { api } from '../api';
 import type { Command, CommandRegistry } from '../commands';
 import { parseRemoteRecent } from '../remote';
-import { isMacOS } from '../utils';
+import { basename, isMacOS, stripTrailingSeps } from '../utils';
 
 export interface RecentMark {
   spec: string;
@@ -39,7 +39,7 @@ export function openInWindowText(n: number): string {
 export function recentName(spec: string): string {
   const remote = parseRemoteRecent(spec);
   const path = remote?.path ?? spec;
-  const name = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+  const name = basename(stripTrailingSeps(path)) || path;
   return remote ? `${name} (${remote.host})` : name;
 }
 
