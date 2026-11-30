@@ -145,6 +145,12 @@ function openTerminalUrl(url: string): void {
 /** Window events after which every pane draws again (see redrawOnWebviewChanges). */
 const REDRAW_WINDOW_EVENTS = ['afterprint', 'focus', 'blur', 'pageshow'] as const;
 
+/** An agent pane whose shell ends sooner than this after starting is kept
+ *  open with AGENT_QUICK_EXIT_TEXT instead of closing silently. */
+const AGENT_QUICK_EXIT_MS = 5000;
+const AGENT_QUICK_EXIT_TEXT =
+  'The agent exited right after it started, so it may not be installed or could not run here. Run it in a plain terminal to see why, then close this pane.';
+
 /**
  * One embedded terminal pane: an xterm.js view over a
  * backend pty keyed by `id`. Up to four run side by side in the
@@ -169,6 +175,8 @@ export class TerminalPane {
    *  open so the error text stays readable — unlike a normal exit, where
    *  the manager closes the tab automatically. */
   private startFailed = false;
+  /** When the shell was started (ms), for the agent quick-exit message. */
+  private startedAt = 0;
   private resizeObserver: ResizeObserver | null = null;
   /** Holds output briefly while the pane is out of view (see terminal-offscreen). */
   private output = new OffscreenOutput(
@@ -468,7 +476,15 @@ export class TerminalPane {
     const exitUn = await listen<{ id: string }>('terminal://exit', (e) => {
       if (e.payload.id !== this.id) return;
       // No parting message: the manager closes this tab right away (a
-      // dead shell has no further use), so nobody would read it.
+      // dead shell has no further use), so nobody would read it. Except an
+      // agent pane that ends right after it started: the agent could not
+      // run (not found, a shell error), and closing silently would look
+      // like the chip did nothing. Keep the pane, say so, and log it.
+      if (launch !== null && this.startedAt > 0 && Date.now() - this.startedAt < AGENT_QUICK_EXIT_MS) {
+        console.warn(`terminal ${this.id}: agent exited right after it started`, { launch });
+        this.term.write(`\r\n\x1b[31m${AGENT_QUICK_EXIT_TEXT}\x1b[0m\r\n`);
+        this.startFailed = true;
+      }
       this.started = false;
       this.exited = true;
       this.onExit?.();
@@ -481,6 +497,7 @@ export class TerminalPane {
     const [startCols, startRows] = ptySizeUsable(this.term.cols, this.term.rows)
       ? [this.term.cols, this.term.rows]
       : [80, 24];
+    this.startedAt = Date.now();
     try {
       this.mode = await api.terminalStart(
         this.id,
