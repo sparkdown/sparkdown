@@ -98,7 +98,7 @@ tauri-build = { version = "2", features = [] }
 # Tests only: sign fake update artifacts with a throwaway key made in-test.
 minisign = "0.10"
 ts-rs = "12"
-serial_test = "3"
+serial_test = "4"
 tempfile = "3"
 # Tests only: the reference the search pattern rewrite is checked against.
 regex = "1"
