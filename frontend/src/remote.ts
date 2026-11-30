@@ -49,7 +49,7 @@ export interface RemoteApp {
 }
 
 /** Thrown when the user cancels the unsaved-changes prompt of a switch. */
-export class OriginSwitchCancelled extends Error {
+class OriginSwitchCancelled extends Error {
   constructor() {
     super('Cancelled: unsaved changes were kept.');
     this.name = 'OriginSwitchCancelled';
@@ -58,7 +58,7 @@ export class OriginSwitchCancelled extends Error {
 
 /** Recent-folders encoding for remote workspaces. Keeps AppConfig as
  *  `string[]` while carrying host + absolute path. Form: `ssh://host/abs/path`. */
-export const REMOTE_RECENT_PREFIX = 'ssh://';
+const REMOTE_RECENT_PREFIX = 'ssh://';
 
 export type RemoteRecent = { host: string; path: string };
 
@@ -655,7 +655,7 @@ export function installRemoteSessions(app: RemoteApp): RemoteSessions {
  * Show the scanned host key(s) inside the remote dialog and wait for the
  * user's decision (#24). Never resolves true without a click on "Trust".
  */
-export function confirmHostKey(dialog: HTMLElement, scan: HostKeyScan): Promise<boolean> {
+function confirmHostKey(dialog: HTMLElement, scan: HostKeyScan): Promise<boolean> {
   return new Promise((resolve) => {
     const panel = document.createElement('div');
     panel.className = 'remote-hostkey';

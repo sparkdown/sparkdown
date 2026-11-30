@@ -22,13 +22,13 @@ export function terminalPathTarget(token: string, root: string | null): string |
 
 /** Path-like tokens: optional ./ or leading /, a slashed path with an
  *  extension, or a bare dotted filename. Conservative so ordinary prose stays unlinkable. */
-export const PATH_RE =
+const PATH_RE =
   /(?:\.\/|\/)?(?:[\w.-]+\/)+[\w.-]+\.[A-Za-z0-9]+|(?:\.\/)?[\w.-]+\.[A-Za-z0-9]{1,8}/g;
 
 /** http/https URLs. Trailing punctuation is stripped after the match. */
-export const URL_RE = /https?:\/\/[^\s<>"{}|\\^`[\]]+/gi;
+const URL_RE = /https?:\/\/[^\s<>"{}|\\^`[\]]+/gi;
 
-export type TerminalLinkKind = 'url' | 'path';
+type TerminalLinkKind = 'url' | 'path';
 
 export interface TerminalLinkMatch {
   kind: TerminalLinkKind;
@@ -150,7 +150,7 @@ export interface LinkBuffer {
 }
 
 /** Cap on rows joined for one logical line, so a huge wrapped blob stays cheap. */
-export const MAX_WRAP_ROWS = 32;
+const MAX_WRAP_ROWS = 32;
 
 /**
  * Links touching buffer row `y0` (0-based), matched across the soft-wrapped

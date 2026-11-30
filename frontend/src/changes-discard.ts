@@ -28,7 +28,7 @@ export const REMOTE_DISCARD_REASON =
 
 /** What the dialog says about recovery when a file goes to the Trash (no
  *  paths: the OS decides where its Trash lives). */
-export const TRASH_NOTE =
+const TRASH_NOTE =
   'Files marked “to Trash” go to the system Trash (the Recycle Bin on Windows) and stay ' +
   'there until it is emptied, so you can restore them from there.';
 
@@ -82,7 +82,7 @@ function isGitActionError(e: unknown): e is GitActionError {
 }
 
 /** Every repo-relative path a discard touches (renames include the source). */
-export function touchedPaths(items: DiscardItem[]): string[] {
+function touchedPaths(items: DiscardItem[]): string[] {
   const out: string[] = [];
   for (const it of items) {
     out.push(it.path);

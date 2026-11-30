@@ -15,9 +15,6 @@ import { api } from './api';
  * SSH (`remote_read_image`) and shown as `data:` URLs. Never `asset://`.
  */
 
-/** Image extensions the backend accepts (keep in sync with commands.rs). */
-export const PREVIEW_IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'avif', 'bmp', 'ico'];
-
 const MIME: Record<string, string> = {
   png: 'image/png',
   jpg: 'image/jpeg',
@@ -62,12 +59,12 @@ function safeDecode(s: string): string {
 }
 
 /** Srcs the preview leaves alone: already-loadable URLs and fragments. */
-export function isPassthroughSrc(src: string): boolean {
+function isPassthroughSrc(src: string): boolean {
   return /^(?:data:|blob:|https?:|asset:|mailto:|#|\/\/)/i.test(src) || src.startsWith('https://asset.localhost');
 }
 
 /** Lowercase extension of `path`, or null. */
-export function imageExt(path: string): string | null {
+function imageExt(path: string): string | null {
   const m = /\.([a-z0-9]+)$/i.exec(path);
   return m ? m[1].toLowerCase() : null;
 }

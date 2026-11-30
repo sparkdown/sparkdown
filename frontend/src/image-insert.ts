@@ -3,7 +3,7 @@ import { isMarkdownFile } from './utils';
 
 /** Image files that can be dropped into a markdown document. SVG is left
  *  out: it is a document, not a picture, and opens as a text tab. */
-export const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
 
 /** Same cap as the core (images.rs MAX_IMAGE_BYTES). */
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -54,12 +54,12 @@ export function clipboardImageFiles(data: DataTransfer | null): File[] {
 
 /** True when a paste carries text (or a link list) for the editor's own
  *  text paste. */
-export function pasteHasText(data: DataTransfer): boolean {
+function pasteHasText(data: DataTransfer): boolean {
   return data.getData('text/plain').trim() !== '' || data.getData('text/uri-list').trim() !== '';
 }
 
 /** The base64 payload of a blob (no `data:` prefix). */
-export function blobToBase64(blob: Blob): Promise<string> {
+function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(reader.error ?? new Error('read failed'));

@@ -22,7 +22,7 @@ export interface ReviewPersistence {
   save(workspace: string, entries: Record<string, string>): Promise<void>;
 }
 
-export const tauriReviewPersistence: ReviewPersistence = {
+const tauriReviewPersistence: ReviewPersistence = {
   load: (workspace) => api.reviewStateLoad(workspace),
   save: (workspace, entries) => api.reviewStateSave(workspace, entries),
 };

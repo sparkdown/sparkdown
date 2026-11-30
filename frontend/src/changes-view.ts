@@ -869,7 +869,7 @@ export function parseDiffLayout(value: unknown): DiffLayout {
 }
 
 /** One side of a side-by-side row. */
-export interface SplitSide {
+interface SplitSide {
   /** Unified-diff line including its marker, or null when this side is empty. */
   line: string | null;
   /** 1-based line number on this side, or null. */

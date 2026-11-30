@@ -7,12 +7,11 @@
 import { api, type RunOutcome, type SaveHook, type UserCommand, type UserRunView } from './api';
 import type { CommandRegistry } from './commands';
 import { LOCAL_ORIGIN } from './tabs';
-import { joinCommandLine, splitCommandLine, trySplitCommandLine } from './user-run-argv';
+import { joinCommandLine } from './user-run-argv';
 import { type UserRunOutputLog, type RunLogEntry } from './user-run-output';
 import { parseUserRunView } from './user-run-view';
 
 export type { RunOutcome, SaveHook, UserCommand, UserRunView };
-export { joinCommandLine, splitCommandLine, trySplitCommandLine };
 
 export interface UserRunDeps {
   registry: CommandRegistry;

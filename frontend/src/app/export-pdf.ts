@@ -8,9 +8,9 @@
  */
 
 /** Class on the element whose content prints. */
-export const PRINT_TARGET = 'print-target';
+const PRINT_TARGET = 'print-target';
 /** Class on each ancestor of the target, `<html>` included. */
-export const PRINT_PATH = 'print-path';
+const PRINT_PATH = 'print-path';
 
 /** Longest wait for one image to finish loading before printing anyway. */
 const IMAGE_WAIT_MS = 10_000;

@@ -16,8 +16,8 @@
  * right away when the pane is shown again.
  */
 
-export const OFFSCREEN_MAX_BYTES = 512 * 1024;
-export const OFFSCREEN_MAX_DELAY_MS = 250;
+const OFFSCREEN_MAX_BYTES = 512 * 1024;
+const OFFSCREEN_MAX_DELAY_MS = 250;
 
 /** Writes bytes to xterm; `done` runs once xterm has parsed them. */
 export type WriteBytes = (bytes: Uint8Array, done: () => void) => void;

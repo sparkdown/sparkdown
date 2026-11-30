@@ -17,7 +17,7 @@
 import { api, type FileEntry } from './api';
 import { trapFocus, type ModalHandle } from './modal';
 
-export type RemotePickerMode = 'open' | 'save';
+type RemotePickerMode = 'open' | 'save';
 
 export interface PickerFilter {
   name: string;

@@ -8,7 +8,7 @@ export interface ContextMenuItem {
 let openMenu: HTMLElement | null = null;
 
 /** Dismiss any open context menu. */
-export function closeContextMenu(): void {
+function closeContextMenu(): void {
   if (openMenu) {
     openMenu.remove();
     openMenu = null;

@@ -5,7 +5,7 @@
 
 import { escapeHtml, escapeReviewText } from './utils';
 
-export type RunLogState = 'running' | 'ok' | 'error';
+type RunLogState = 'running' | 'ok' | 'error';
 
 export interface RunLogEntry {
   id: number;

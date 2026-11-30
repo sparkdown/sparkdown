@@ -42,7 +42,7 @@ export function countPanes(node: LayoutNode | null): number {
   return paneIds(node).length;
 }
 
-export function hasPane(node: LayoutNode | null, id: string): boolean {
+function hasPane(node: LayoutNode | null, id: string): boolean {
   return paneIds(node).includes(id);
 }
 

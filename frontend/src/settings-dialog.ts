@@ -25,7 +25,7 @@ export interface SettingsHost {
   userRun?: UserRunSettings;
 }
 
-export interface UserRunSettings {
+interface UserRunSettings {
   view(): UserRunView;
   saveCommands(commands: UserCommand[]): Promise<void>;
   saveHooks(hooks: SaveHook[]): Promise<void>;
@@ -683,7 +683,7 @@ function scrollbackRow(spec: { value: number; onChange: (value: number) => void 
  * notice with "Open user-run.json" stands in, so the rest of Settings (and
  * the way to fix the file) still opens.
  */
-export function buildUserRunArea(userRun: UserRunSettings): HTMLElement {
+function buildUserRunArea(userRun: UserRunSettings): HTMLElement {
   const area = document.createElement('div');
   area.dataset.userRun = '';
   try {

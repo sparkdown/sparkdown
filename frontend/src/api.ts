@@ -491,7 +491,7 @@ export const api = {
 
 /** One open tab as seen by the MCP server. `content` is the live editor
  *  text (unsaved included). */
-export interface McpTab {
+interface McpTab {
   path: string | null;
   title: string;
   dirty: boolean;
@@ -563,10 +563,6 @@ export interface GitChange {
   /** A folder, not a file: an untracked nested git repo (`?? proj/`).
    *  Shown as a folder row, never opened as a tab (#47). */
   is_dir?: boolean;
-}
-
-export function changeIsUnstaged(c: GitChange): boolean {
-  return c.unstaged ?? !c.staged;
 }
 
 /** Staged (index vs HEAD) and unstaged (worktree vs index) diffs for one path. */

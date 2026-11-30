@@ -5,7 +5,7 @@ import { html as htmlLang } from '@codemirror/lang-html';
 import { css as cssLang } from '@codemirror/lang-css';
 import { json as jsonLang } from '@codemirror/lang-json';
 
-export const TEXT_EXTS = [
+const TEXT_EXTS = [
   'md', 'markdown', 'mkd',
   'txt', 'log', 'csv', 'tsv',
   'json', 'yml', 'yaml', 'toml', 'toon',
@@ -14,7 +14,7 @@ export const TEXT_EXTS = [
   'html', 'css', 'svg', 'xml',
 ] as const;
 
-export const TEXT_EXT_RE = new RegExp(`\\.(${TEXT_EXTS.join('|')})$`, 'i');
+const TEXT_EXT_RE = new RegExp(`\\.(${TEXT_EXTS.join('|')})$`, 'i');
 
 export function isTextFile(path: string): boolean {
   return TEXT_EXT_RE.test(path);

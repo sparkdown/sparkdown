@@ -99,7 +99,7 @@ export async function pasteOrCtrlV(
 export const REFIT_DEBOUNCE_MS = 40;
 
 /** Most matches the find bar highlights (and counts exactly) per search. */
-export const TERMINAL_SEARCH_HIGHLIGHT_LIMIT = 1000;
+const TERMINAL_SEARCH_HIGHLIGHT_LIMIT = 1000;
 
 /** Find-match colours; the addon requires #RRGGBB backgrounds. */
 const SEARCH_DECORATIONS = {
@@ -796,7 +796,7 @@ export class TerminalPane {
  * (unless dismissed for that agent). Keep in sync with mcp.rs
  * `agent_mcp_commands` / `json_file_agent`.
  */
-export const PROMPT_INSTALL_BINS: ReadonlySet<string> = new Set([
+const PROMPT_INSTALL_BINS: ReadonlySet<string> = new Set([
   'gemini',
   'grok',
   'kiro-cli',
@@ -806,7 +806,7 @@ export const PROMPT_INSTALL_BINS: ReadonlySet<string> = new Set([
 
 /** Agents that get our server injected per launched session (no install, no
  *  prompt): see agentLaunchCommand case 2. */
-export const SESSION_INJECT_BINS: ReadonlySet<string> = new Set(['claude', 'codex', 'opencode']);
+const SESSION_INJECT_BINS: ReadonlySet<string> = new Set(['claude', 'codex', 'opencode']);
 
 /** Where the "Don't ask again" choice per agent lives (AppConfig). */
 export interface McpPromptStore {
@@ -914,7 +914,7 @@ export function agentLaunchCommand(bin: string, ctx: LaunchContext): string {
 
 /** Single-quote `s` for the POSIX shell that evals the launch command
  *  (`$SPARKDOWN_LAUNCH`): wrap in '…' and turn each embedded ' into '\''. */
-export function shq(s: string): string {
+function shq(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
