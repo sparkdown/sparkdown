@@ -24,7 +24,7 @@ use crate::context::{truncate_at_char_boundary, MAX_BUFFER_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -3007,12 +3007,77 @@ impl From<Option<Value>> for HandlerAction {
     }
 }
 
+/// Cap on one newline-delimited JSON-RPC line read by [`serve_lines`].
+/// Buffers are capped at [`MAX_BUFFER_BYTES`]; a request carrying one such
+/// buffer, with its envelope and JSON escaping, fits well under four times
+/// that. A longer line ends the connection instead of being buffered. The
+/// cap is in bytes because the read is byte-oriented.
+pub(crate) const MAX_LINE_BYTES: usize = 4 * MAX_BUFFER_BYTES;
+
+/// Read one newline-terminated line (or up to EOF) into `out`, capped at
+/// `max` bytes. Returns `(overflow, eof)`:
+/// - `overflow=true` when the peer sent more than `max` bytes without a
+///   newline. `out` holds the first `max` bytes; the caller is expected to
+///   fail the connection and stop reading.
+/// - `eof=true` when `fill_buf` returned no bytes on the current read.
+///   If `out` is empty, the stream ended cleanly; if not, `out` holds the
+///   final line without a trailing newline.
+///
+/// The trailing `\n` is kept in `out` when present; [`serve_lines`] trims
+/// it like `BufReader::lines()` did.
+fn read_bounded_line<R: std::io::BufRead>(
+    r: &mut R,
+    out: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<(bool, bool)> {
+    loop {
+        let available = r.fill_buf()?;
+        if available.is_empty() {
+            return Ok((false, true));
+        }
+        // Search for a newline in the buffered slice.
+        if let Some(i) = available.iter().position(|&b| b == b'\n') {
+            // Include the newline.
+            let take = i + 1;
+            if out.len().saturating_add(take) > max {
+                // The line, including the newline we just found, exceeds
+                // the cap. Treat as overflow: fill `out` to the cap and
+                // stop.
+                let room = max.saturating_sub(out.len());
+                out.extend_from_slice(&available[..room]);
+                r.consume(room);
+                return Ok((true, false));
+            }
+            out.extend_from_slice(&available[..take]);
+            r.consume(take);
+            return Ok((false, false));
+        }
+        // No newline in this chunk.
+        if out.len().saturating_add(available.len()) > max {
+            let room = max.saturating_sub(out.len());
+            out.extend_from_slice(&available[..room]);
+            r.consume(room);
+            return Ok((true, false));
+        }
+        let n = available.len();
+        out.extend_from_slice(available);
+        r.consume(n);
+    }
+}
+
 /// Transport-agnostic line loop: read newline-delimited JSON-RPC from
 /// `reader`, write one line per response to `writer`. Notifications produce
 /// no reply. Shared by the socket server and the stdio shim. Returns when
 /// the peer hangs up, a write fails, or the handler sets `close` on the
 /// `HandlerAction` it returns (so a failed handshake can drop the peer
 /// instead of waiting for them to hang up).
+///
+/// Each line is capped at [`MAX_LINE_BYTES`]. If the peer streams more than
+/// that without a newline the loop answers with a JSON-RPC parse error and
+/// returns: the connection is dropped instead of buffering the rest of the
+/// stream. This holds on every transport (core Unix socket, per-window
+/// reverse-forwarded socket, Windows pipes) and before the per-window
+/// `sparkdown_hello` token check, which only runs on a fully parsed line.
 pub fn serve_lines<R, W, F, A>(reader: R, mut writer: W, mut handle: F)
 where
     R: std::io::Read,
@@ -3020,13 +3085,37 @@ where
     F: FnMut(&Value) -> A,
     A: Into<HandlerAction>,
 {
-    let buf = BufReader::new(reader);
-    for line in buf.lines() {
-        let Ok(line) = line else { break };
+    // `BufReader` so each read batches syscalls. Lines are read through
+    // `fill_buf`/`consume` with a running length check
+    // (`read_bounded_line`), so `bytes` never grows past `MAX_LINE_BYTES`.
+    let mut buf = BufReader::new(reader);
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        bytes.clear();
+        let (overflow, eof) = match read_bounded_line(&mut buf, &mut bytes, MAX_LINE_BYTES) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        if overflow {
+            let _ = writeln!(
+                writer,
+                "{}",
+                rpc_error(Value::Null, -32700, "Parse error: line too long")
+            )
+            .and_then(|_| writer.flush());
+            break;
+        }
+        if bytes.is_empty() && eof {
+            break;
+        }
+        let line = match std::str::from_utf8(&bytes) {
+            Ok(s) => s,
+            Err(_) => break,
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let action: HandlerAction = match serde_json::from_str::<Value>(&line) {
+        let action: HandlerAction = match serde_json::from_str::<Value>(line) {
             Ok(msg) => handle(&msg).into(),
             Err(_) => HandlerAction {
                 reply: Some(rpc_error(Value::Null, -32700, "Parse error")),
@@ -4272,6 +4361,56 @@ mod tests {
         let r1: Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(r1["id"], 2);
         assert!(r1["result"]["tools"].as_array().unwrap().len() >= 5);
+    }
+
+    #[test]
+    fn serve_lines_ends_the_connection_on_an_overlong_line() {
+        // A peer sends MAX_LINE_BYTES + 1 bytes with no newline: one
+        // JSON-RPC parse error, the connection ends, and the handler never
+        // runs (no complete line was formed).
+        let payload = vec![b'A'; MAX_LINE_BYTES + 1];
+        let mut out: Vec<u8> = Vec::new();
+        let mut handler_hits = 0usize;
+        serve_lines(payload.as_slice(), &mut out, |_msg| {
+            handler_hits += 1;
+            None::<Value>
+        });
+        assert_eq!(
+            handler_hits, 0,
+            "handler must not run on an overflowing line"
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "exactly one error line: {text:?}");
+        let r: Value = serde_json::from_str(lines[0]).expect("json");
+        assert_eq!(r["jsonrpc"], "2.0");
+        assert!(r["id"].is_null());
+        assert_eq!(r["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn serve_lines_accepts_a_line_at_the_cap() {
+        // A line of exactly MAX_LINE_BYTES (its '\n' included) is still
+        // parsed and dispatched. The padding is a JSON string param.
+        let id = 7;
+        let mut req = String::from(r#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{"pad":""#);
+        let tail = r#""}}"#;
+        let pad_len = MAX_LINE_BYTES - req.len() - tail.len() - 1; // -1 for '\n'
+        req.push_str(&"a".repeat(pad_len));
+        req.push_str(tail);
+        req.push('\n');
+        assert_eq!(req.len(), MAX_LINE_BYTES);
+        let mut out: Vec<u8> = Vec::new();
+        serve_lines(req.as_bytes(), &mut out, |msg| {
+            let got = msg.get("id").cloned()?;
+            Some(rpc_result(got, json!({})))
+        });
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "one response for one request");
+        let r: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(r["id"], id);
+        assert!(r["result"].is_object());
     }
 
     #[cfg(unix)]
