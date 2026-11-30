@@ -1230,14 +1230,30 @@ fn ssh_exec_command(dest: &[String], sh_arg: &str) -> std::process::Command {
     cmd
 }
 
+/// The command string ssh hands to the remote login shell for `script`:
+/// `/bin/sh` decodes the script from base64 and runs it. The login shell may
+/// be fish or csh/tcsh, which read `\` (and csh `!`) inside single quotes
+/// differently from POSIX sh, so the single-quoted text here holds none of
+/// `'`, `\`, `!` or a newline: only the base64 alphabet and a fixed command
+/// that every shell reads the same way. `base64 -d` is GNU, BusyBox and
+/// current macOS; older macOS has `-D`. `exec` replaces the login shell so
+/// the exit status and stdin still belong to the script.
+pub(crate) fn login_shell_command(script: &str) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+    format!(
+        "exec /bin/sh -c 'b={b64}; s=$(printf %s \"$b\" | base64 -d 2>/dev/null) || s=$(printf %s \"$b\" | base64 -D) || exit 127; eval \"$s\"'"
+    )
+}
+
 fn ssh_exec(host: &str, remote_cmd: &str, stdin: Option<&[u8]>) -> Result<SshResult, String> {
     let dest = destination_args(host)?;
     // Single choke point: hand the script to `/bin/sh`, never the user's login
     // shell. ssh passes the command string to the remote login shell, which
     // may be fish/csh/tcsh and would choke on the POSIX `( … )`, `$?`,
-    // `${VAR:-x}` constructs every remote command uses. `exec` replaces the
-    // login shell so exit status still propagates.
-    let sh_arg = format!("exec /bin/sh -c {}", shell_quote(&wrap_marked(remote_cmd)));
+    // `${VAR:-x}` constructs every remote command uses (see
+    // [`login_shell_command`]).
+    let sh_arg = login_shell_command(&wrap_marked(remote_cmd));
     // The key-passphrase broker answers only while this call runs.
     let _ask_window = crate::askpass::current().map(|b| b.pending_guard());
     let cmd = ssh_exec_command(&dest, &sh_arg);
@@ -1717,6 +1733,42 @@ mod exec_tests {
             "{args:?}"
         );
         assert!(envs.iter().any(|e| e == "SSH_ASKPASS"), "{envs:?}");
+    }
+
+    /// The login shell sees only base64 and a fixed command: no quote,
+    /// backslash, `!` or newline in the single-quoted part, whatever the
+    /// script holds.
+    #[test]
+    fn login_shell_command_holds_no_shell_specific_characters() {
+        let path = r#"/home/u/proj/a'(echo x)'\b!c.md"#;
+        let script = wrap_marked(&format!("cat -- {}\n", shell_quote(path)));
+        let outer = login_shell_command(&script);
+        let inner = outer
+            .strip_prefix("exec /bin/sh -c '")
+            .and_then(|s| s.strip_suffix('\''))
+            .expect("fixed wrapper");
+        assert!(!inner.contains(['\'', '\\', '!', '\n']), "{outer}");
+        assert!(!outer.contains("echo x"), "{outer}");
+    }
+
+    /// Run through a POSIX shell, the wrapper runs the script unchanged:
+    /// output, exit status and stdin.
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_command_runs_the_script() {
+        use std::io::Write;
+        let script = "printf '%s|' \"it's\" 'a \\ b'; cat; exit 3";
+        let mut child = crate::proc::command("sh")
+            .arg("-c")
+            .arg(login_shell_command(script))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"in").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "it's|a \\ b|in");
+        assert_eq!(out.status.code(), Some(3));
     }
 
     #[test]
