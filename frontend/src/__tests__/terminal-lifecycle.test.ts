@@ -26,6 +26,9 @@ const api = vi.hoisted(() => ({
   copyText: vi.fn(async () => {}),
 }));
 
+// Size the mocked xterm reports after a fit.
+const fitSize = vi.hoisted(() => ({ cols: 80, rows: 24 }));
+
 // Records tauri event listeners so we can assert none leak.
 const listeners = vi.hoisted(() => ({ active: 0, total: 0 }));
 
@@ -50,8 +53,8 @@ vi.mock('@xterm/addon-fit', () => ({
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
     options: Record<string, unknown> = {};
-    cols = 80;
-    rows = 24;
+    cols = fitSize.cols;
+    rows = fitSize.rows;
     element: HTMLElement | null = null;
     buffer = { active: { getLine: () => null } };
     parser = { registerOscHandler: () => false };
@@ -97,6 +100,36 @@ beforeEach(() => {
   listeners.total = 0;
   for (const fn of Object.values(api)) fn.mockClear();
   api.terminalStart.mockImplementation(async () => 'shell');
+  fitSize.cols = 80;
+  fitSize.rows = 24;
+});
+
+describe('TerminalPane size before layout', () => {
+  it("never hands the shell xterm's 2-column fit from a container with no width", async () => {
+    fitSize.cols = 2;
+    fitSize.rows = 1;
+    const pane = new TerminalPane('t9', () => {});
+    await pane.init(document.createElement('div'), '/cwd', 'sd-ab-bash-1', null);
+    const start = api.terminalStart.mock.calls[0] as unknown[];
+    expect(start.slice(2, 4)).toEqual([80, 24]);
+    pane.refitSoon();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(api.terminalResize).not.toHaveBeenCalled();
+    pane.destroy();
+  });
+
+  it('starts at the fitted size once laid out', async () => {
+    fitSize.cols = 58;
+    fitSize.rows = 8;
+    const pane = new TerminalPane('t10', () => {});
+    await pane.init(document.createElement('div'), '/cwd', 'sd-ab-bash-1', null);
+    const start = api.terminalStart.mock.calls[0] as unknown[];
+    expect(start.slice(2, 4)).toEqual([58, 8]);
+    pane.refitSoon();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(api.terminalResize).toHaveBeenCalledWith('t10', 58, 8);
+    pane.destroy();
+  });
 });
 
 describe('TerminalPane lifecycle', () => {

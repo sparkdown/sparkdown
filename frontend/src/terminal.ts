@@ -476,12 +476,17 @@ export class TerminalPane {
     if (this.disposed) return void exitUn();
     this.unlisteners.push(exitUn);
 
+    // Fitted while the container had no width yet: start at the usual
+    // 80x24, and the first real fit resizes it (see ptySizeUsable).
+    const [startCols, startRows] = ptySizeUsable(this.term.cols, this.term.rows)
+      ? [this.term.cols, this.term.rows]
+      : [80, 24];
     try {
       this.mode = await api.terminalStart(
         this.id,
         cwd,
-        this.term.cols,
-        this.term.rows,
+        startCols,
+        startRows,
         this.session,
         launch,
         (bytes) => this.onOutput(bytes),
@@ -573,7 +578,9 @@ export class TerminalPane {
     if (this.disposed) return;
     try {
       this.fit.fit();
-      if (this.started) void api.terminalResize(this.id, this.term.cols, this.term.rows);
+      if (this.started && ptySizeUsable(this.term.cols, this.term.rows)) {
+        void api.terminalResize(this.id, this.term.cols, this.term.rows);
+      }
     } catch {
       // container momentarily 0-sized (hidden pane); ignore.
     }
@@ -910,6 +917,17 @@ export function agentLaunchCommand(bin: string, ctx: LaunchContext): string {
 
   // 3. Fallback: teach the file bridge (works with any agent, and remote).
   return `${bin}${extra} '${AGENT_TEACH_PROMPT}'`;
+}
+
+/**
+ * Whether a fitted size is a real layout. A container with no width yet
+ * (window still laying out, panel opening) fits to xterm's minimum of
+ * 2 columns. Passing that to the shell makes it redraw a wrapped prompt
+ * over the whole screen, which erased a reattached tmux pane's text.
+ * Such sizes are not sent; the next real fit is.
+ */
+export function ptySizeUsable(cols: number, rows: number): boolean {
+  return cols >= 20 && rows >= 2;
 }
 
 /**
