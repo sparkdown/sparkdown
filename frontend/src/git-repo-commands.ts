@@ -1,7 +1,7 @@
 /**
  * Pull / Push / Commit / Discard confirmation when a repository's own Git
- * settings will run commands. Cancel is the default; "Run anyway" is
- * remembered per repo until those settings change.
+ * settings will run commands or change how Git connects. Cancel is the
+ * default; "Run anyway" is remembered per repo until those settings change.
  */
 import { trapFocus } from './modal';
 import { escapeHtml, escapeReviewText, hasUnicodeControls } from './utils';
@@ -10,7 +10,20 @@ import type { RepoCommandConfirm, RepoCommandKey } from './api';
 export const REPO_COMMANDS_TITLE = 'This repository runs its own commands';
 export const REPO_COMMANDS_BODY =
   'Its Git settings will run these commands when you Pull, Push, Commit or Discard:';
+export const REPO_NETWORK_TITLE = 'This repository has its own network settings';
+export const REPO_NETWORK_BODY =
+  'Its Git settings set the proxy, certificates or request headers Git uses when you Pull or Push:';
+export const REPO_COMMANDS_AND_NETWORK_BODY =
+  'Its Git settings will run these commands, or change how Git connects, when you Pull, Push, Commit or Discard:';
 export const REPO_COMMANDS_CANCEL = 'Cancel';
+
+/** Title and body for the listed keys: commands keep the commands wording. */
+function repoCommandsWording(keys: RepoCommandKey[]): { title: string; body: string } {
+  const network = keys.filter((k) => k.network).length;
+  if (network === 0) return { title: REPO_COMMANDS_TITLE, body: REPO_COMMANDS_BODY };
+  if (network === keys.length) return { title: REPO_NETWORK_TITLE, body: REPO_NETWORK_BODY };
+  return { title: REPO_COMMANDS_TITLE, body: REPO_COMMANDS_AND_NETWORK_BODY };
+}
 export const REPO_COMMANDS_RUN = 'Run anyway';
 
 /** The dialog's HTML body (exported for tests). */
@@ -28,9 +41,10 @@ export function repoCommandsDialogHtml(keys: RepoCommandKey[]): string {
       );
     })
     .join('');
+  const { title, body } = repoCommandsWording(keys);
   return (
-    `<h2 class="repo-cmd-title">${escapeHtml(REPO_COMMANDS_TITLE)}</h2>` +
-    `<p class="repo-cmd-body">${escapeHtml(REPO_COMMANDS_BODY)}</p>` +
+    `<h2 class="repo-cmd-title">${escapeHtml(title)}</h2>` +
+    `<p class="repo-cmd-body">${escapeHtml(body)}</p>` +
     `<ul class="repo-cmd-list">${rows}</ul>` +
     `<div class="repo-cmd-buttons">` +
     `<button type="button" class="repo-cmd-cancel">${escapeHtml(REPO_COMMANDS_CANCEL)}</button>` +

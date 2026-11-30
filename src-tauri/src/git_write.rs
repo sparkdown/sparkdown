@@ -124,11 +124,15 @@ pub struct GitActionResult {
 }
 
 /// One repository-local Git setting that would run a command during Pull, Push,
-/// Commit or Discard.
+/// Commit or Discard, or change how Pull and Push connect.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RepoCommandKey {
     pub key: String,
     pub value: String,
+    /// A network setting (`http.*` proxy, certificate or header keys,
+    /// `remote.<n>.proxy`) rather than a command; the dialog words its
+    /// reason by this. Not part of the fingerprint.
+    pub network: bool,
 }
 
 /// The list the frontend shows, plus a fingerprint used to remember "Run anyway".
@@ -1058,6 +1062,7 @@ fn repo_config_exec_entries(root: &Path, extra: ExtraEnv) -> Result<Vec<RepoComm
         let entry = RepoCommandKey {
             key: key.to_string(),
             value: value.to_string(),
+            network: repo_config_key_is_network(key),
         };
         if seen.insert((entry.key.clone(), entry.value.clone())) {
             keys.push(entry);
@@ -1090,6 +1095,16 @@ fn repo_config_key_lists(key: &str, value: &str) -> bool {
     // what makes it execute code.
     let rebase_key = k == "pull.rebase" || (k.starts_with("branch.") && k.ends_with(".rebase"));
     rebase_key && crate::git::rebase_value_is_interactive(value)
+}
+
+/// Whether a listed key is listed for how Git connects (proxy, certificates,
+/// request headers) rather than for a command it runs.
+fn repo_config_key_is_network(key: &str) -> bool {
+    if crate::git::repo_config_key_runs_commands(key) {
+        return false;
+    }
+    let k = key.to_ascii_lowercase();
+    http_transport_sub_key(&k) || remote_proxy_key(&k)
 }
 
 /// Sub-keys under `http.` or `http.<url>.` that change the destination
@@ -3470,6 +3485,32 @@ mod tests {
                 "push {key}: {names:?}"
             );
         }
+    }
+
+    #[test]
+    fn listed_keys_say_whether_they_are_network_settings() {
+        // Proxy, certificate and header keys are network settings; a command
+        // transport URL or a command key is not.
+        let sb = sandbox();
+        let env = sb.env();
+        set_local(&sb, "http.proxy", "http://127.0.0.1:8899");
+        set_local(&sb, "remote.origin.proxy", "http://127.0.0.1:8899");
+        set_local(&sb, "http.https://github.com/.sslVerify", "false");
+        set_local(&sb, "remote.origin.pushurl", "ext::git %s /dev/null");
+        set_local(&sb, "core.sshCommand", "ssh -v");
+        let r = push_impl(&root(&sb), &env).unwrap();
+        let keys = &asked(&r).keys;
+        let network = |name: &str| {
+            keys.iter()
+                .find(|k| k.key.eq_ignore_ascii_case(name))
+                .unwrap_or_else(|| panic!("{name} listed: {keys:?}"))
+                .network
+        };
+        assert!(network("http.proxy"));
+        assert!(network("remote.origin.proxy"));
+        assert!(network("http.https://github.com/.sslverify"));
+        assert!(!network("remote.origin.pushurl"));
+        assert!(!network("core.sshcommand"));
     }
 
     #[test]

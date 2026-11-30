@@ -1,17 +1,25 @@
 // @vitest-environment jsdom
 import { describe, it, expect, afterEach } from 'vitest';
 import {
+  REPO_COMMANDS_AND_NETWORK_BODY,
   REPO_COMMANDS_BODY,
   REPO_COMMANDS_CANCEL,
   REPO_COMMANDS_RUN,
   REPO_COMMANDS_TITLE,
+  REPO_NETWORK_BODY,
+  REPO_NETWORK_TITLE,
   repoCommandsDialogHtml,
   showRepoCommandsDialog,
 } from '../git-repo-commands';
 
 const keys = [
-  { key: 'core.fsmonitor', value: 'touch /tmp/x' },
-  { key: 'filter.lfs.clean', value: 'git-lfs clean -- %f' },
+  { key: 'core.fsmonitor', value: 'touch /tmp/x', network: false },
+  { key: 'filter.lfs.clean', value: 'git-lfs clean -- %f', network: false },
+];
+
+const networkKeys = [
+  { key: 'http.proxy', value: 'http://127.0.0.1:9', network: true },
+  { key: 'remote.origin.proxy', value: 'http://127.0.0.1:9', network: true },
 ];
 
 afterEach(() => {
@@ -29,6 +37,25 @@ describe('repo commands dialog', () => {
     expect(html).toContain('git-lfs clean -- %f');
     expect(html).toContain(REPO_COMMANDS_CANCEL);
     expect(html).toContain(REPO_COMMANDS_RUN);
+    expect(html).not.toContain(REPO_NETWORK_TITLE);
+  });
+
+  it('names network settings as the reason when only those are listed', () => {
+    const html = repoCommandsDialogHtml(networkKeys);
+    expect(html).toContain(REPO_NETWORK_TITLE);
+    expect(html).toContain(REPO_NETWORK_BODY);
+    expect(html).not.toContain(REPO_COMMANDS_TITLE);
+    expect(html).toContain('http.proxy');
+    expect(html).toContain('remote.origin.proxy');
+    expect(html).toContain('http://127.0.0.1:9');
+  });
+
+  it('keeps the commands title and names both reasons for a mixed list', () => {
+    const html = repoCommandsDialogHtml([...keys, ...networkKeys]);
+    expect(html).toContain(REPO_COMMANDS_TITLE);
+    expect(html).toContain(REPO_COMMANDS_AND_NETWORK_BODY);
+    expect(html).not.toContain(REPO_NETWORK_TITLE);
+    expect(html).not.toContain(REPO_COMMANDS_BODY);
   });
 
   it('focuses Cancel by default, and Run anyway resolves true', async () => {

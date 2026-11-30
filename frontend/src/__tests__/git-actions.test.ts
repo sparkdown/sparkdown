@@ -357,8 +357,8 @@ describe('GitActions: diverged pull and background fetch (#174, #175)', () => {
 describe('GitActions: Pull/Push ask before running repo commands', () => {
   const confirm = {
     keys: [
-      { key: 'core.fsmonitor', value: 'touch /tmp/x' },
-      { key: 'filter.lfs.clean', value: 'git-lfs clean -- %f' },
+      { key: 'core.fsmonitor', value: 'touch /tmp/x', network: false },
+      { key: 'filter.lfs.clean', value: 'git-lfs clean -- %f', network: false },
     ],
     fingerprint: 'fp-1',
   };
@@ -447,7 +447,7 @@ describe('GitActions: Pull/Push ask before running repo commands', () => {
 
 describe('GitActions: Commit asks before running repo commands', () => {
   const confirm = {
-    keys: [{ key: 'filter.lfs.clean', value: 'git-lfs clean -- %f' }],
+    keys: [{ key: 'filter.lfs.clean', value: 'git-lfs clean -- %f', network: false }],
     fingerprint: 'fp-c1',
   };
   const ask = { summary: '', output: '', commits: null, target: null, needs_confirmation: confirm };

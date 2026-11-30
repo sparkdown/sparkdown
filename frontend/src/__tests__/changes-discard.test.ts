@@ -356,7 +356,7 @@ describe('discard dialog', () => {
 });
 
 describe('runDiscard: asks before running repo commands', () => {
-  const keys = [{ key: 'filter.lfs.smudge', value: 'git-lfs smudge -- %f' }];
+  const keys = [{ key: 'filter.lfs.smudge', value: 'git-lfs smudge -- %f', network: false }];
   const ask = { discarded: [], trashed: [], failed: [], output: '', needs_confirmation: { keys, fingerprint: 'fp-d1' } };
 
   /** A harness whose core asks on the first call, then runs. */

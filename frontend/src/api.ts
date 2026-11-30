@@ -613,6 +613,8 @@ export interface GitActionError {
 export interface RepoCommandKey {
   key: string;
   value: string;
+  /** A network setting (proxy, certificates, request headers), not a command. */
+  network: boolean;
 }
 
 export interface RepoCommandConfirm {
@@ -702,7 +704,7 @@ export interface AcceptConflictResult {
   operation: string;
   deleted: boolean;
   trashed: boolean;
-  needs_confirmation?: { fingerprint: string; keys: Array<{ key: string; value: string }> };
+  needs_confirmation?: RepoCommandConfirm;
   output: string;
 }
 
