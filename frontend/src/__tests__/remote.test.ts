@@ -228,6 +228,43 @@ describe('remote sessions UI', () => {
     expect(remembered[remembered.length - 1]).toBe('ssh://dev/home/u/proj');
   });
 
+  it('a window opened for ssh://host/path keeps its folder when the UI attaches', async () => {
+    // App registers the handler before init() and attaches it only after the
+    // routed open (app.ts init): the connect happens first.
+    let session: { host: string; path: string } | null = null;
+    invoke.mockImplementation(async (...args: unknown[]) => {
+      const cmd = args[0] as string;
+      const extra = args[1] as Record<string, unknown> | undefined;
+      if (cmd === 'remote_connect') {
+        session = { host: String(extra?.host), path: '/home/u/proj' };
+        return session;
+      }
+      if (cmd === 'remote_session') return session;
+      if (cmd === 'window_set_remote_folder') return null;
+      throw new Error(cmd);
+    });
+    app.setRemoteHandler = (h: RemoteHandler) => { handler = h; };
+    installRemoteSessions(app);
+    await app.openFolder('ssh://dev/home/u/proj');
+    expect(opened).toEqual(['/home/u/proj']);
+    const before = switches.length;
+    handler!.attach();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(switches.slice(before)).toEqual([]);
+    expect(document.getElementById('status-remote')?.textContent).toContain('ssh dev');
+  });
+
+  it('a session that outlived a reload still switches the restored tabs', async () => {
+    invoke.mockImplementation(async (...args: unknown[]) => {
+      const cmd = args[0] as string;
+      if (cmd === 'remote_session') return { host: 'dev', path: '/home/u/proj' };
+      throw new Error(cmd);
+    });
+    installRemoteSessions(app);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(switches).toEqual(['commit:dev']);
+  });
+
   it('reuses an existing session for the same host+path without reconnecting', async () => {
     const session = { host: 'dev', path: '/home/u/proj' };
     invoke.mockImplementation(async (...args: unknown[]) => {

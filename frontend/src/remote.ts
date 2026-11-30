@@ -154,6 +154,9 @@ interface OpenDialog {
  */
 export class RemoteSessions {
   private statusEl: HTMLElement | null = null;
+  /** This page connected (or reused) the session itself, so attach() must
+   *  not treat it as one that outlived a reload. */
+  private openedHere = false;
   /** The open "Open Remote Folder" dialog, if any. */
   private dialog: OpenDialog | null = null;
 
@@ -241,7 +244,10 @@ export class RemoteSessions {
         this.app.setRemotePathBase(s?.path ?? null);
         // A session that outlived a webview reload: tabs restored as local
         // were read over SSH, so drop them and stamp new tabs with the host.
-        if (s) this.app.commitOriginSwitch(s.host);
+        // Not one this page opened itself (a window created for an
+        // ssh://host/path folder connects before attach): that switch is
+        // done, and doing it again would close the folder it just opened.
+        if (s && !this.openedHere) this.app.commitOriginSwitch(s.host);
       })
       .catch(() => undefined);
   }
@@ -335,6 +341,7 @@ export class RemoteSessions {
   ): Promise<RemoteSession> {
     const current = await api.remoteSession().catch(() => null);
     if (current && current.host === host && current.path === path) {
+      this.openedHere = true;
       this.renderStatusChip(current);
       this.app.setRemotePathBase(current.path);
       await openFolder(current.path);
@@ -359,6 +366,7 @@ export class RemoteSessions {
       this.app.cancelOriginSwitch();
       throw e;
     }
+    this.openedHere = true;
     this.app.commitOriginSwitch(session.host);
     this.renderStatusChip(session);
     // Set the base before opening the folder, so the first status-bar render
