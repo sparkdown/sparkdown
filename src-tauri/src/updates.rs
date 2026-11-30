@@ -1216,11 +1216,10 @@ fn fetch_manifest() -> Result<String, String> {
     })
 }
 
-/// The highest update version this install has seen, after a check that
-/// returned `manifest` while running `current`. Err when `manifest` is below
-/// `floor` (an older release offered again). An empty or unparseable floor
-/// accepts anything.
-fn next_version_floor(floor: &str, current: &str, manifest: &str) -> Result<String, String> {
+/// Err when `manifest` is below `floor`, the highest version this install
+/// has run or downloaded with a valid signature (an older release offered
+/// again). An empty or unparseable floor accepts anything.
+fn check_version_floor(floor: &str, manifest: &str) -> Result<(), String> {
     if let (Some(m), Some(f)) = (Version::parse(manifest), Version::parse(floor)) {
         if m < f {
             return Err(format!(
@@ -1228,15 +1227,31 @@ fn next_version_floor(floor: &str, current: &str, manifest: &str) -> Result<Stri
             ));
         }
     }
-    let mut best = floor.to_string();
-    for cand in [current, manifest] {
-        match (Version::parse(cand), Version::parse(&best)) {
-            (Some(c), Some(b)) if c > b => best = cand.to_string(),
-            (Some(_), None) => best = cand.to_string(),
-            _ => {}
+    Ok(())
+}
+
+/// The highest of `floor` and `seen`. `seen` is a version this install runs
+/// or one whose signature was just checked, never a version read only from
+/// the manifest. An unparseable floor is replaced.
+fn raise_version_floor(floor: &str, seen: &str) -> String {
+    match (Version::parse(seen), Version::parse(floor)) {
+        (Some(s), Some(f)) if s > f => seen.to_string(),
+        (Some(_), None) => seen.to_string(),
+        _ => floor.to_string(),
+    }
+}
+
+/// Raise the stored version floor to `seen` (see [`raise_version_floor`]).
+fn save_version_floor(store: &crate::session::ConfigStore, seen: &str) {
+    let floor = store
+        .pref_string("highest_update_version_seen")
+        .unwrap_or_default();
+    let new_floor = raise_version_floor(&floor, seen);
+    if new_floor != floor {
+        if let Err(e) = store.set_pref_string("highest_update_version_seen", &new_floor) {
+            eprintln!("warning: could not save the update version floor: {e}");
         }
     }
-    Ok(best)
 }
 
 /// Fetch latest.json; `None` when this version is current. When the Settings
@@ -1260,18 +1275,16 @@ pub async fn update_check(
         let manifest = parse_manifest(&json)?;
         let current = app.package_info().version.to_string();
         // Version floor: refuse a manifest below the highest version this
-        // install has seen, so an older (still validly signed) manifest is
-        // not offered again, even after a downgraded install.
+        // install has run or downloaded, so an older (still validly signed)
+        // manifest is not offered again, even after a downgraded install.
+        // The manifest itself carries no signature, so its version raises
+        // the floor only once `update_download` has checked the package.
         let store = app.state::<crate::session::ConfigStore>();
+        save_version_floor(&store, &current);
         let floor = store
             .pref_string("highest_update_version_seen")
             .unwrap_or_default();
-        let new_floor = next_version_floor(&floor, &current, &manifest.version)?;
-        if new_floor != floor {
-            if let Err(e) = store.set_pref_string("highest_update_version_seen", &new_floor) {
-                eprintln!("warning: could not save the update version floor: {e}");
-            }
-        }
+        check_version_floor(&floor, &manifest.version)?;
         if !is_newer(&manifest.version, &current) {
             return Ok(None);
         }
@@ -1343,6 +1356,10 @@ pub async fn update_download(app: AppHandle) -> Result<(), String> {
             });
         let mut inner = state.0.lock().map_err(|e| e.to_string())?;
         inner.busy = false;
+        if result.is_ok() {
+            // `stage_update` checked the signature, which names this version.
+            save_version_floor(&app.state::<crate::session::ConfigStore>(), &version);
+        }
         // Remember the digest of the file that was just verified, so the
         // install step can tell it is still the same file.
         let staged = result.and_then(|(dir, file)| {
@@ -2998,30 +3015,33 @@ mod tests {
     }
 
     #[test]
-    fn version_floor_refuses_an_older_manifest_and_only_moves_up() {
-        // Floor 0.5.0 (seen before): an older manifest is refused.
-        assert!(next_version_floor("0.5.0", "0.4.5", "0.3.0").is_err());
-        // At or above the floor passes; the floor rises to the highest of
-        // floor, running version and manifest.
-        assert_eq!(
-            next_version_floor("0.5.0", "0.4.5", "0.5.0").unwrap(),
-            "0.5.0"
-        );
-        assert_eq!(
-            next_version_floor("0.5.0", "0.4.5", "0.6.0").unwrap(),
-            "0.6.0"
-        );
-        assert_eq!(
-            next_version_floor("0.5.0", "0.7.0", "0.6.0").unwrap(),
-            "0.7.0"
-        );
-        // Fresh install (empty floor): anything is accepted.
-        assert_eq!(next_version_floor("", "0.4.5", "0.0.1").unwrap(), "0.4.5");
-        assert_eq!(next_version_floor("", "0.4.5", "0.4.6").unwrap(), "0.4.6");
-        // An unparseable stored floor is replaced, not used to refuse.
-        assert_eq!(
-            next_version_floor("junk", "0.4.5", "0.4.6").unwrap(),
-            "0.4.6"
-        );
+    fn version_floor_refuses_an_older_manifest() {
+        assert!(check_version_floor("0.5.0", "0.3.0").is_err());
+        check_version_floor("0.5.0", "0.5.0").unwrap();
+        check_version_floor("0.5.0", "0.6.0").unwrap();
+        // Fresh install (empty floor) or an unparseable one: anything goes.
+        check_version_floor("", "0.0.1").unwrap();
+        check_version_floor("junk", "9999.0.0").unwrap();
+    }
+
+    #[test]
+    fn version_floor_only_moves_up() {
+        assert_eq!(raise_version_floor("0.5.0", "0.4.5"), "0.5.0");
+        assert_eq!(raise_version_floor("0.5.0", "0.5.0"), "0.5.0");
+        assert_eq!(raise_version_floor("0.5.0", "0.6.0"), "0.6.0");
+        assert_eq!(raise_version_floor("", "0.4.5"), "0.4.5");
+        // An unparseable stored floor is replaced, not kept.
+        assert_eq!(raise_version_floor("junk", "0.4.6"), "0.4.6");
+        assert_eq!(raise_version_floor("0.4.6", "junk"), "0.4.6");
+    }
+
+    /// A check only reads the manifest's version: a manifest naming a much
+    /// higher version doesn't move the floor, so the real next release is
+    /// still offered.
+    #[test]
+    fn a_manifest_version_alone_does_not_raise_the_floor() {
+        let floor = raise_version_floor("", "0.5.0");
+        check_version_floor(&floor, "9999.0.0").unwrap();
+        check_version_floor(&floor, "0.5.1").unwrap();
     }
 }
