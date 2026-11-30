@@ -201,6 +201,7 @@ fn local_exec_neutralisers_within(
         cmd.env("LC_ALL", "C").env("LANG", "C").args([
             "config",
             scope,
+            "-z",
             "--includes",
             "--name-only",
             "--get-regexp",
@@ -241,10 +242,16 @@ fn local_exec_neutralisers_within(
             }
             return Err(format!("{scope} config enumeration failed: exit {code:?}"));
         }
-        let text = String::from_utf8_lossy(&stdout);
+        // `-z`: one NUL-terminated name per key, read byte for byte. A name
+        // that is not UTF-8 can't be written back as an override that git
+        // matches (a lossy decode would name another driver), so it is an
+        // error and the git call does not run.
         let mut filters = BTreeSet::new();
         let mut diffs = BTreeSet::new();
-        for line in text.lines() {
+        for record in stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let line = std::str::from_utf8(record).map_err(|_| {
+                format!("{scope} config has a filter or diff name that is not UTF-8")
+            })?;
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("filter.") {
                 if let Some((name, sub)) = rest.rsplit_once('.') {
@@ -1753,6 +1760,88 @@ mod tests {
             "diff should return before timeout"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A filter name that is not UTF-8 makes the listing an error, so the
+    /// git call does not run and the filter's command never starts.
+    #[test]
+    #[cfg(unix)]
+    fn filter_name_that_is_not_utf8_stops_the_git_call() {
+        use std::fs;
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let git = git_bin();
+        let base =
+            std::env::temp_dir().join(format!("sparkdown_filter_bytes_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "test"],
+            &["config", "user.email", "test@example.com"],
+        ] {
+            crate::proc::command(&git)
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+        }
+        let marker = base.join("marker");
+        let script = base.join("filter.sh");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(".git").join("config"))
+            .unwrap();
+        cfg.write_all(b"[filter \"\xff\"]\n\tclean = ").unwrap();
+        cfg.write_all(script.to_str().unwrap().as_bytes()).unwrap();
+        cfg.write_all(b"\n").unwrap();
+        drop(cfg);
+        fs::write(repo.join(".gitattributes"), b"* filter=\xff\n").unwrap();
+        fs::write(repo.join("a.txt"), "modified\n").unwrap();
+
+        let err = local_exec_neutralisers(&repo).unwrap_err();
+        assert!(err.contains("not UTF-8"), "{err}");
+        assert!(run_git(&repo, &["diff", "--", "a.txt"]).is_err());
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// With `-z`, ordinary names are still found and blanked.
+    #[test]
+    #[cfg(unix)]
+    fn config_listing_finds_filter_and_diff_names() {
+        use std::fs;
+        let git = git_bin();
+        let base =
+            std::env::temp_dir().join(format!("sparkdown_filter_names_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "filter.lfs.clean", "x"],
+            &["config", "diff.my.name.textconv", "y"],
+        ] {
+            crate::proc::command(&git)
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+        }
+        let pairs = local_exec_neutralisers(&repo).unwrap();
+        assert!(pairs.contains(&("filter.lfs.clean".to_string(), String::new())));
+        assert!(pairs.contains(&("filter.lfs.required".to_string(), "false".to_string())));
+        assert!(pairs.contains(&("diff.my.name.textconv".to_string(), String::new())));
         let _ = fs::remove_dir_all(&base);
     }
 
