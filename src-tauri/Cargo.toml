@@ -123,6 +123,7 @@ path = "src/bin/sparkdown_shim.rs"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+nix = { version = "0.28", default-features = false, features = ["term"] }
 
 [[bench]]
 name = "terminal_throughput"

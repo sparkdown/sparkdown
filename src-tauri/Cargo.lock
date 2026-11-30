@@ -3875,6 +3875,7 @@ dependencies = [
  "libc",
  "minisign",
  "minisign-verify",
+ "nix",
  "notify",
  "objc2",
  "objc2-app-kit",

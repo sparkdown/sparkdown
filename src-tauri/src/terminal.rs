@@ -839,6 +839,8 @@ pub fn terminal_start(
     let writer = controller
         .take_writer()
         .map_err(|e| format!("take writer failed: {e}"))?;
+    #[cfg(unix)]
+    let tty = controller.tty_name();
 
     // Pump pty output to the frontend. Runs until the shell exits (read → 0)
     // or the controller is dropped (frontend close / child-exit → tab close).
@@ -1032,6 +1034,11 @@ pub fn terminal_start(
                 }
                 let _ = writer.flush();
             }
+            #[cfg(unix)]
+            if let Some(tty) = tty {
+                eof_char_off(&tty);
+            }
+            drop(writer);
         });
     }
 
@@ -2107,8 +2114,64 @@ pub fn terminal_notify(
     Ok(())
 }
 
+/// portable-pty's writer sends "\n" and the pty's VEOF character (Ctrl-D)
+/// when it is dropped. At a close or a reattach the client in this pty
+/// (tmux, or ssh running tmux) can still be reading for a moment, and it
+/// passes both keys to the pane: that shell reads Enter, then Ctrl-D at an
+/// empty prompt, and exits, which ends a tmux session meant to outlive the
+/// window. With VEOF off the drop writes nothing. Called while the writer is
+/// still open, so the pty (and its name) still belongs to this terminal.
+#[cfg(unix)]
+fn eof_char_off(tty: &std::path::Path) {
+    use nix::sys::termios::{tcgetattr, tcsetattr, SetArg, SpecialCharacterIndices};
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(tty)
+    else {
+        return;
+    };
+    if let Ok(mut t) = tcgetattr(&file) {
+        t.control_chars[SpecialCharacterIndices::VEOF as usize] = 0;
+        let _ = tcsetattr(&file, SetArg::TCSANOW, &t);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Closing a terminal must not type Enter + Ctrl-D into the client still
+    /// running in its pty (a tmux client would hand them to the pane's shell).
+    #[cfg(unix)]
+    #[test]
+    fn closing_the_writer_types_nothing_into_the_pty() {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let pair = NativePtySystem::default()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let tty = pair.master.tty_name().unwrap();
+        let mut pane_end = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+            .open(&tty)
+            .unwrap();
+        let writer = pair.master.take_writer().unwrap();
+        eof_char_off(&tty);
+        drop(writer);
+        let mut buf = [0u8; 16];
+        match pane_end.read(&mut buf) {
+            Ok(n) => assert_eq!(&buf[..n], b"", "pane side got {:?}", &buf[..n]),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+        }
+    }
+
     #[allow(unused_imports)]
     use crate::terminal::*;
 
