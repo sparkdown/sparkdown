@@ -6,8 +6,7 @@
 
 use crate::git;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 const DIFF_FLAGS: &[&str] = &[
     "diff",
@@ -221,34 +220,15 @@ pub async fn git_file_layers(
     .map_err(|e| format!("git_file_layers task failed: {e}"))?
 }
 
-static PATCH_SEQ: AtomicU64 = AtomicU64::new(1);
-
+/// Apply `patch` to the index with `git apply --cached`. The patch goes to
+/// git on stdin, so no copy of the file's lines is written to disk.
 fn apply_cached_patch(root: &Path, patch: &str, reverse: bool) -> Result<(), String> {
-    let n = PATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp: PathBuf = std::env::temp_dir().join(format!(
-        "sd-hunk-{}-{}-{n}.patch",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    std::fs::write(&tmp, patch).map_err(|e| format!("Couldn't write the patch: {e}"))?;
-    let tmp_s = tmp.to_string_lossy().into_owned();
-    let mut args = vec![
-        "apply",
-        "--cached",
-        "--unidiff-zero",
-        "--whitespace=nowarn",
-        "--",
-        tmp_s.as_str(),
-    ];
+    let mut args = vec!["apply", "--cached"];
     if reverse {
-        args.insert(2, "--reverse");
+        args.push("--reverse");
     }
-    let output = git::run_git_raw(root, &args);
-    let _ = std::fs::remove_file(&tmp);
-    let output = output?;
+    args.extend(["--unidiff-zero", "--whitespace=nowarn", "-"]);
+    let output = git::run_git_raw_with_stdin(root, &args, patch.as_bytes())?;
     if output.status.success() {
         Ok(())
     } else {
@@ -769,5 +749,41 @@ diff --git a/f b/f
         .unwrap();
         let cached = git_out(root, &["diff", "--cached", "--", "x.txt"]);
         assert!(cached.trim().is_empty(), "{cached}");
+    }
+
+    #[test]
+    fn stdin_input_reaches_git() {
+        if !git_available() {
+            return;
+        }
+        let d = repo();
+        let out =
+            git::run_git_raw_with_stdin(d.0.as_path(), &["hash-object", "--stdin"], b"hello\n")
+                .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
+    }
+
+    #[test]
+    fn reverse_patch_from_stdin_restores_the_index() {
+        if !git_available() {
+            return;
+        }
+        let d = repo();
+        let root = d.0.as_path();
+        fs::write(root.join("y.txt"), "one\ntwo\n").unwrap();
+        git(root, &["add", "y.txt"]);
+        git(root, &["commit", "-q", "-m", "base"]);
+        fs::write(root.join("y.txt"), "one\nTWO\n").unwrap();
+        let patch = git_out(root, &["diff", "--", "y.txt"]);
+        apply_cached_patch(root, &patch, false).unwrap();
+        assert!(git_out(root, &["diff", "--cached", "--", "y.txt"]).contains("+TWO"));
+        apply_cached_patch(root, &patch, true).unwrap();
+        assert!(git_out(root, &["diff", "--cached", "--", "y.txt"])
+            .trim()
+            .is_empty());
     }
 }

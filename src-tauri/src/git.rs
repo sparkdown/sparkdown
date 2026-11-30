@@ -374,6 +374,20 @@ const READ_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20)
 /// driver overrides, plus a timeout to prevent repository content from blocking
 /// forever.
 pub(crate) fn run_git_raw(root: &Path, args: &[&str]) -> Result<Output, String> {
+    run_git_raw_input(root, args, None)
+}
+
+/// [`run_git_raw`] with `input` written to git's stdin (for example a patch
+/// for `git apply --cached -`), so the payload never needs a file on disk.
+pub(crate) fn run_git_raw_with_stdin(
+    root: &Path,
+    args: &[&str],
+    input: &[u8],
+) -> Result<Output, String> {
+    run_git_raw_input(root, args, Some(input.to_vec()))
+}
+
+fn run_git_raw_input(root: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<Output, String> {
     let mut cmd = git_command(root)?;
     let neutralisers = local_exec_neutralisers(root)?;
     apply_config_env(&mut cmd, &neutralisers);
@@ -382,9 +396,9 @@ pub(crate) fn run_git_raw(root: &Path, args: &[&str]) -> Result<Output, String> 
         .get_current_dir()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| root.to_path_buf());
-    let outcome = crate::mcp::run_command_with_timeout(cmd, &cwd, READ_GIT_TIMEOUT)?;
+    let outcome = crate::mcp::run_command_bytes_with_timeout(cmd, &cwd, READ_GIT_TIMEOUT, input)?;
     match outcome {
-        crate::mcp::CliOutcome::Exited {
+        crate::mcp::RawOutcome::Exited {
             code,
             stdout,
             stderr,
@@ -402,13 +416,15 @@ pub(crate) fn run_git_raw(root: &Path, args: &[&str]) -> Result<Output, String> 
                 use std::os::windows::process::ExitStatusExt;
                 std::process::ExitStatus::from_raw(code.map(|c| c as u32).unwrap_or(1))
             };
+            // Decoded as before (invalid UTF-8 replaced), so callers see the
+            // same text they always did.
             Ok(Output {
                 status,
-                stdout: stdout.into_bytes(),
-                stderr: stderr.into_bytes(),
+                stdout: String::from_utf8_lossy(&stdout).into_owned().into_bytes(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned().into_bytes(),
             })
         }
-        _ => Err("git command failed".to_string()),
+        crate::mcp::RawOutcome::TimedOut => Err("git command failed".to_string()),
     }
 }
 

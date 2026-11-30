@@ -1041,14 +1041,58 @@ where
 /// closed, its own process group, output drained, killed with its group
 /// after `timeout`.
 pub(crate) fn run_command_with_timeout(
-    mut command: std::process::Command,
+    command: std::process::Command,
     cwd: &std::path::Path,
     timeout: Duration,
 ) -> Result<CliOutcome, String> {
+    Ok(
+        match run_command_bytes_with_timeout(command, cwd, timeout, None)? {
+            RawOutcome::Exited {
+                code,
+                stdout,
+                stderr,
+            } => CliOutcome::Exited {
+                code,
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            },
+            RawOutcome::TimedOut => CliOutcome::TimedOut,
+        },
+    )
+}
+
+/// How a [`run_command_bytes_with_timeout`] run ended, with the output as
+/// the child wrote it (no UTF-8 decoding).
+#[derive(Debug)]
+pub(crate) enum RawOutcome {
+    /// It exited: its code (None if killed by a signal), stdout, stderr.
+    Exited {
+        code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    /// It outlived the timeout and was killed (with its process group).
+    TimedOut,
+}
+
+/// [`run_command_with_timeout`] with raw output, and with `input` written
+/// to the child's stdin (closed after the write) when given, else stdin
+/// closed. The write runs on a helper thread, so a child that exits
+/// without reading it can neither block the caller nor escape the deadline.
+pub(crate) fn run_command_bytes_with_timeout(
+    mut command: std::process::Command,
+    cwd: &std::path::Path,
+    timeout: Duration,
+    input: Option<Vec<u8>>,
+) -> Result<RawOutcome, String> {
     use std::process::Stdio;
     command
         .current_dir(cwd)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Own process group, so a timeout can kill the shell AND anything it
@@ -1062,13 +1106,21 @@ pub(crate) fn run_command_with_timeout(
     let mut child = command
         .spawn()
         .map_err(|e| format!("could not run the agent CLI: {e}"))?;
-    fn drain<R: std::io::Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<String> {
+    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+        // Not joined: it ends when the write completes or the child's end
+        // of the pipe closes (exit or the kill below).
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(&bytes);
+        });
+    }
+    fn drain<R: std::io::Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut r) = r {
                 let _ = r.read_to_end(&mut buf);
             }
-            String::from_utf8_lossy(&buf).into_owned()
+            buf
         })
     }
     let out_t = drain(child.stdout.take());
@@ -1083,7 +1135,7 @@ pub(crate) fn run_command_with_timeout(
                 // Do NOT join the drain threads here: a grandchild that
                 // survived may still hold the pipes; the threads end when it
                 // exits, and we have nothing to read from a failed run.
-                return Ok(CliOutcome::TimedOut);
+                return Ok(RawOutcome::TimedOut);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => return Err(format!("could not wait for the agent CLI: {e}")),
@@ -1091,7 +1143,7 @@ pub(crate) fn run_command_with_timeout(
     };
     let stdout = out_t.join().unwrap_or_default();
     let stderr = err_t.join().unwrap_or_default();
-    Ok(CliOutcome::Exited {
+    Ok(RawOutcome::Exited {
         code: status.code(),
         stdout,
         stderr,
