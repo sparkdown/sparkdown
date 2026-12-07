@@ -28,12 +28,12 @@ export const directories = new Set<string>();
 /** Every config object the app persisted, in order. */
 export const savedConfigs: unknown[] = [];
 /** Config returned by `load_config` (null -> backend defaults). */
-export let configOnDisk: Record<string, unknown> | null = null;
+let configOnDisk: Record<string, unknown> | null = null;
 export const setConfigOnDisk = (c: Record<string, unknown> | null) => {
   configOnDisk = c;
 };
 /** Files queued via macOS "Open With" before the frontend was ready. */
-export let pendingFiles: string[] = [];
+let pendingFiles: string[] = [];
 export const setPendingFiles = (p: string[]) => {
   pendingFiles = p;
 };
@@ -55,7 +55,7 @@ export const invokeCalls: Array<{ cmd: string; args: Record<string, unknown> | u
 export const quitCalls = { count: 0 };
 /** Saved tabs per local folder (`folder_session`, session.rs folder sessions). */
 export const folderSessions = new Map<string, { open_files: string[]; active_file: string | null }>();
-export const quitGate = { busy: false };
+const quitGate = { busy: false };
 
 /** Scriptable branch answer for `git_branch_status` (the working-tree
  *  changes that feed `git_status` are the separate `gitChanges` array). */
@@ -498,7 +498,7 @@ async function mockInvoke(cmd: string, args?: Record<string, unknown>): Promise<
 
 /** Stand-in for `Channel` from @tauri-apps/api/core: tests call
  *  `onmessage` directly. */
-export class MockChannel<T> {
+class MockChannel<T> {
   constructor(public onmessage: (msg: T) => void = () => {}) {}
 }
 
