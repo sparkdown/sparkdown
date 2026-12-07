@@ -14,6 +14,8 @@ requests.
 - **Git:** when a repository's own config sets `http.proxy`, `http.sslVerify`, `http.sslCAInfo`, `http.sslCAPath`, `http.curloptResolve`, `http.cookieFile` or `http.extraHeader` (also per URL), or `remote.<name>.proxy`, the background fetch skips that repository, and Pull and Push list the settings as the repository's own network settings and ask before running. The same settings in your global Git config change nothing.
 - **Saving** through a symbolic link whose target doesn't exist fails with a message instead of creating the missing file. Links to existing files save as before, and the link is kept.
 - **Claude Code on Windows:** its session config file is kept in a per-launch folder under the temp folder that only your account can open, and the folder is removed on quit.
+- **Agents on Windows:** the file that tells external agents how to reach SparkDown is written as a new file only your account can open. An agent started from a SparkDown terminal connects only when SparkDown runs under your account, and otherwise starts without SparkDown's tools.
+- **Saving** through a symbolic link in a shared folder such as `/tmp` (sticky and writable by everyone) works only when the link is yours or the folder owner's, as Linux does for other programs. Otherwise the save fails with a message.
 
 ### Fixed
 
@@ -35,6 +37,11 @@ requests.
 - **Changes:** a Git config include that never finishes reading no longer stalls the Changes view: the Git call stops after 20 seconds with an error. A filter or diff driver name that is not UTF-8 is reported as an error instead of being missed.
 - **Agents (MCP):** a request line longer than 8 MiB ends that agent connection with an error instead of using more and more memory.
 - **Updates:** a check no longer records the version that the update server announces as already seen. Only the running version and a downloaded update whose signature checked out count, so a later release is always offered.
+- **Agents on remote hosts (MCP):** the agent bridge's Python no longer loads a `json.py`, `socket.py` or similar file from the folder the agent runs in instead of Python's own module.
+- **Preview:** class names in a document's HTML no longer pick up SparkDown's own styles (for example its full-window layers); only the classes the preview uses for code, diagrams and wiki links are kept. Clicking a link styled as a missing wiki link creates a note only for a markdown file name.
+- **Preview:** ids inside Mermaid diagrams no longer clash with SparkDown's own elements (for example the terminal panel or the status bar), and diagrams draw as before.
+- **Changes:** in a partial clone, the Discard preview and the other Git queries before an action no longer fetch missing objects, so the repository's own `core.sshCommand` does not run before you confirm.
+- **Remote folders:** on a host whose `readlink` has no `-f`, an image preview through a link to a file outside the folder is refused, as for files.
 
 ## [0.4.7] — 2026-11-26
 
