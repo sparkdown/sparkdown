@@ -50,6 +50,9 @@ Each `<img>` hides its figure if the file fails to load (`onerror`).
 
 - `index.html`: the page (inline CSS and a small inline script for the
   Reading | Full toggle)
+- `whats-new/index.html`: the What's new page, one entry per release. Date each
+  entry with the release date in America/Chicago (Central Time), as in
+  CHANGELOG.md, not the UTC date on GitHub.
 - `assets/logo.svg`: bolt mark, also the favicon
 - `assets/demo.js`, `assets/demo.css`: the two animated demos (hero view
   modes + terminal grid; the review loop). Mini app windows built from the
