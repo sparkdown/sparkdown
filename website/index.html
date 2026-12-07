@@ -242,7 +242,10 @@
       :root { --gutter: 1.7rem; }
       body { font-size: 17px; }
       .line[data-md]::before, ol.steps li::before, ul.md li::before { font-size: .66rem; }
-      .bar nav a:not(.get) { display: none; }
+      .bar nav a:not(.get):not(.keep) { display: none; }
+      .bar { gap: 12px; padding-left: 16px; padding-right: 16px; }
+      .bar nav { gap: 14px; }
+      .bar nav .keep { white-space: nowrap; font-size: 14px; }
       .brand .file { display: none; }
       .hero { padding-top: 36px; }
       section.doc { padding-top: 80px; }
@@ -251,6 +254,9 @@
       #download .brew { font-size: 14px; }
       .shot, .wide, .modes figure { padding: 0 12px; }
       .agents td:first-child { width: auto; }
+    }
+    @media (max-width: 360px) {
+      .brand .name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
     }
   </style>
   <link rel="stylesheet" href="assets/demo.css" />
@@ -264,11 +270,12 @@
   <header class="bar">
     <a class="brand" href="#" aria-label="SparkDown home">
       <img src="assets/logo.svg" alt="" width="22" height="22" />
-      SparkDown <span class="file">README.md</span>
+      <span class="name">SparkDown</span> <span class="file">README.md</span>
     </a>
     <nav aria-label="Main">
       <a href="#review">How it works</a>
       <a href="#features">Features</a>
+      <a class="keep" href="whats-new/">What's new</a>
       <a href="https://github.com/sparkdown/sparkdown" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a class="get" href="#download">Download</a>
     </nav>
@@ -413,12 +420,12 @@
           <p>An AUR package is coming.</p>
         </div>
       </div>
-      <p class="line facts">A winget package is coming later. Every build is on the <a href="https://github.com/sparkdown/sparkdown/releases/latest" target="_blank" rel="noopener noreferrer">latest release page</a>, or <a href="https://github.com/sparkdown/sparkdown#build-from-source" target="_blank" rel="noopener noreferrer">build from source</a>.</p>
+      <p class="line facts">What's new in 0.4.8 and earlier releases: <a href="whats-new/">What's new</a>. A winget package is coming later. Every build is on the <a href="https://github.com/sparkdown/sparkdown/releases/latest" target="_blank" rel="noopener noreferrer">latest release page</a>, or <a href="https://github.com/sparkdown/sparkdown#build-from-source" target="_blank" rel="noopener noreferrer">build from source</a>.</p>
     </section>
   </main>
 
   <footer class="doc">
-    <p class="line">SparkDown is MIT licensed. <a href="https://github.com/sparkdown/sparkdown" target="_blank" rel="noopener noreferrer">GitHub</a>, <a href="https://github.com/sparkdown/sparkdown/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">changelog</a>, <a href="https://github.com/sparkdown/sparkdown/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">security</a>, <a href="https://github.com/sparkdown/sparkdown/issues/new?template=feedback.yml" target="_blank" rel="noopener noreferrer">send feedback</a>.</p>
+    <p class="line">SparkDown is MIT licensed. <a href="whats-new/">What's new</a>, <a href="https://github.com/sparkdown/sparkdown" target="_blank" rel="noopener noreferrer">GitHub</a>, <a href="https://github.com/sparkdown/sparkdown/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">changelog</a>, <a href="https://github.com/sparkdown/sparkdown/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">security</a>, <a href="https://github.com/sparkdown/sparkdown/issues/new?template=feedback.yml" target="_blank" rel="noopener noreferrer">send feedback</a>.</p>
   </footer>
 
   <script>
