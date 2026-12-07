@@ -155,6 +155,13 @@ pub(crate) type ExtraEnv<'a> = &'a [(&'a str, &'a str)];
 /// filters, `core.sshCommand` and credential helpers stay those of the user.
 /// Those four ask first when the repository itself sets command keys (see
 /// [`repo_config_exec_entries`] and [`confirm_gate`]).
+///
+/// `protocol.allow=never` matches the read path in `git.rs`
+/// (`git_command_with`): a read-only query never starts a transport.
+/// With `GIT_NO_LAZY_FETCH=1` / `GIT_ALLOW_PROTOCOL=` (set by
+/// [`user_git_inner`] for these calls), a partial clone's missing object is
+/// not fetched during `git status`, so the repository's own
+/// `core.sshCommand` does not run before Discard has asked.
 const READ_GIT_OVERRIDES: &[&str] = &[
     "-c",
     "core.fsmonitor=false",
@@ -166,6 +173,8 @@ const READ_GIT_OVERRIDES: &[&str] = &[
     "diff.external=",
     "-c",
     "diff.tool=",
+    "-c",
+    "protocol.allow=never",
     "--no-optional-locks",
 ];
 
@@ -231,6 +240,17 @@ fn user_git_inner(
         cmd.env(k, v);
     }
     if sandbox_local_drivers {
+        // No transport for read / planning queries, as on the read path
+        // in `git.rs` (`git_command_with`):
+        //  * `GIT_NO_LAZY_FETCH=1`: a partial clone does not fetch a
+        //    missing object during a read (e.g. `git status` checking line
+        //    endings of an index blob that isn't local).
+        //  * `GIT_ALLOW_PROTOCOL=` (empty list) allows no transport, along
+        //    with `-c protocol.allow=never` in `READ_GIT_OVERRIDES`, for a
+        //    git that honours only one of the two.
+        // Set after `extra`, so `extra` can't change them on this path.
+        cmd.env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "");
         // Enumerate the repo's own `filter.*` / `diff.*` drivers and pass
         // blanked values through `GIT_CONFIG_*` (the same mechanism the
         // read path in git.rs and `fetch_impl` already use). Must come
@@ -2558,6 +2578,154 @@ mod tests {
     fn empty_message_is_blocked_before_git_runs() {
         let e = commit_impl("/definitely/not/here", "  \n\t", None, &[]).unwrap_err();
         assert_eq!(e.kind, GitErrorKind::EmptyMessage);
+    }
+
+    #[test]
+    fn read_git_overrides_block_every_transport() {
+        // Read / planning queries allow no transport. `with_read_git_overrides`
+        // prepends this list unchanged to every read call; the end-to-end
+        // case is the next test.
+        let mut pairs = Vec::new();
+        let mut i = 0;
+        while i < READ_GIT_OVERRIDES.len() {
+            if READ_GIT_OVERRIDES[i] == "-c" && i + 1 < READ_GIT_OVERRIDES.len() {
+                pairs.push(READ_GIT_OVERRIDES[i + 1]);
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        assert!(
+            pairs.contains(&"protocol.allow=never"),
+            "READ_GIT_OVERRIDES should allow no transport: {READ_GIT_OVERRIDES:?}"
+        );
+        // The other read overrides are unchanged.
+        for expected in [
+            "core.fsmonitor=false",
+            "core.hooksPath=/dev/null",
+            "core.pager=cat",
+            "diff.external=",
+            "diff.tool=",
+        ] {
+            assert!(
+                pairs.contains(&expected),
+                "READ_GIT_OVERRIDES should still contain {expected}: {READ_GIT_OVERRIDES:?}"
+            );
+        }
+        assert!(
+            READ_GIT_OVERRIDES.contains(&"--no-optional-locks"),
+            "READ_GIT_OVERRIDES should still include --no-optional-locks: {READ_GIT_OVERRIDES:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn discard_preview_does_not_fetch_for_a_partial_clone() {
+        // A partial clone with a missing index blob, `* text=auto`, a
+        // CRLF work-tree file of the same length, an ssh:// promisor remote
+        // and a `core.sshCommand` that creates a marker file. `git status`
+        // would fetch the blob to compare line endings; the Discard preview
+        // must not start that fetch, so the marker never appears.
+        let dir = tempdir();
+        let base = dir.path().canonicalize().unwrap();
+        let repo = base.join("pc");
+        fs::create_dir_all(&repo).unwrap();
+        let marker = base.join("ssh-ran");
+        assert!(!marker.exists());
+
+        // Set up the repository with plain git and a separate HOME /
+        // GIT_CONFIG_GLOBAL, so the developer's own config isn't used.
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let gc = home.join("gitconfig");
+        fs::write(
+            &gc,
+            "[user]\n\tname = T\n\temail = t@t\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n",
+        )
+        .unwrap();
+        let run_setup = |args: &[&str]| {
+            let mut c = crate::proc::command(crate::git::git_bin());
+            c.current_dir(&repo)
+                .env("HOME", &home)
+                .env("GIT_CONFIG_GLOBAL", &gc)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .args(args);
+            let o = c.output().expect("git setup");
+            assert!(
+                o.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            o.stdout
+        };
+        run_setup(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("c.txt"), b"aaaaaaa\nbbbbbbb\n").unwrap();
+        run_setup(&["add", "c.txt"]);
+        run_setup(&["commit", "-q", "-m", "init"]);
+        // Delete the staged blob so a CRLF check must lazy-fetch it.
+        let hash_bytes = run_setup(&["rev-parse", ":c.txt"]);
+        let hash = String::from_utf8_lossy(&hash_bytes).trim().to_string();
+        assert_eq!(hash.len(), 40);
+        let obj = repo.join(".git/objects").join(&hash[..2]).join(&hash[2..]);
+        fs::remove_file(&obj).expect("remove staged blob");
+        // CRLF work-tree file of the same length as the index entry, and
+        // `* text=auto`, so status compares line endings with the index.
+        fs::write(repo.join("c.txt"), b"aaaaaa\r\nbbbbbb\r\n").unwrap();
+        fs::write(repo.join(".gitattributes"), b"* text=auto\n").unwrap();
+        // Make it a partial clone whose own core.sshCommand creates the
+        // marker if a transport starts.
+        run_setup(&["config", "core.repositoryformatversion", "1"]);
+        run_setup(&["config", "extensions.partialClone", "origin"]);
+        run_setup(&["config", "remote.origin.promisor", "true"]);
+        run_setup(&["config", "remote.origin.url", "ssh://example.invalid/x.git"]);
+        let ssh_cmd = format!("touch {}; false", marker.to_string_lossy());
+        run_setup(&["config", "core.sshCommand", &ssh_cmd]);
+
+        // Call the real entry point: this is what `git_discard_preview`
+        // runs. Pass an isolated HOME / global config in `extra` so we
+        // stay off the developer's real git config.
+        let home_s = home.to_string_lossy().into_owned();
+        let gc_s = gc.to_string_lossy().into_owned();
+        let extra: Vec<(&str, &str)> = vec![
+            ("HOME", &home_s),
+            ("GIT_CONFIG_GLOBAL", &gc_s),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ];
+        let repo_s = repo.to_string_lossy().into_owned();
+        // Discard preview may succeed (status returns the dirty file) or
+        // report a failure classification; either way the marker must
+        // not exist.
+        let _ = discard_preview_impl(&repo_s, &["c.txt".to_string()], &extra);
+        assert!(
+            !marker.exists(),
+            "the Discard preview started a fetch for a partial clone"
+        );
+
+        // On an ordinary clean repository the same read path still works.
+        let sb = sandbox();
+        let env = sb.env();
+        let out = run_stdout_raw(
+            &sb.work,
+            &env,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "status",
+                "--porcelain",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=all",
+            ],
+            Duration::from_secs(30),
+            Action::Discard,
+        )
+        .expect("status should succeed on a normal repo under the sandboxed read runner");
+        assert!(
+            out.is_empty(),
+            "clean sandbox should have no status records, got {out:?}"
+        );
     }
 
     #[test]
