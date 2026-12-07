@@ -322,21 +322,31 @@ pub(crate) fn claude_session_config_json(program: &str, args: &[String]) -> Stri
 ///
 /// On Windows the folder is first made owner-only with
 /// [`crate::context::ensure_owned_dir`] (ACL for the user and SYSTEM, owner
-/// check, no junctions). A file or link already at `path` is removed (a
-/// link is refused), then a new file is created and given an owner-only
-/// ACL before the JSON is written.
+/// check, no junctions), then the file is written with
+/// [`write_owner_only_file`].
 pub(crate) fn write_claude_session_config(
     path: &std::path::Path,
     program: &str,
     args: &[String],
 ) -> std::io::Result<()> {
-    let data = claude_session_config_json(program, args);
     #[cfg(windows)]
     {
-        use std::io::Write;
         if let Some(parent) = path.parent() {
             crate::context::ensure_owned_dir(parent)?;
         }
+    }
+    write_owner_only_file(path, claude_session_config_json(program, args).as_bytes())
+}
+
+/// Write a file only the current user (and SYSTEM) can open. On Windows a
+/// file or link already at `path` is removed (a link or junction is
+/// refused), then a new file is created, given an owner-only ACL, and only
+/// then written, so whoever made an earlier file of that name can't read
+/// the new contents. Elsewhere a plain write.
+pub(crate) fn write_owner_only_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::io::Write;
         // An existing link or junction is refused; `symlink_metadata` does
         // not follow it.
         match std::fs::symlink_metadata(path) {
@@ -360,7 +370,7 @@ pub(crate) fn write_claude_session_config(
             .open(path)?;
         // Owner-only ACL before anything is written.
         crate::context::windows_acl::set_owner_only_dacl(path, false)?;
-        file.write_all(data.as_bytes())?;
+        file.write_all(data)?;
         Ok(())
     }
     #[cfg(not(windows))]
@@ -2207,8 +2217,9 @@ pub(crate) fn discoverable_endpoint_secret() -> &'static str {
 }
 
 /// Per-user file that publishes the external pipe name and handshake
-/// secret. In `%LOCALAPPDATA%\Temp` (same per-user ACL as
-/// [`claude_session_config_path`]), removed in [`shutdown`].
+/// secret, in the temp dir. Written with [`write_owner_only_file`], so only
+/// this user can read it even when the temp dir is shared. Removed in
+/// [`shutdown`].
 #[cfg(windows)]
 pub(crate) fn discoverable_endpoint_path() -> PathBuf {
     std::env::temp_dir().join("sparkdown-mcp-external.json")
@@ -2234,12 +2245,14 @@ pub fn start(app: AppHandle, state: Arc<McpState>) -> std::io::Result<PathBuf> {
         match create_pipe_listener(&ext) {
             Ok(l) => {
                 // Publish the pipe name (with random suffix) and secret for the
-                // shim. The user-only temp-dir ACL keeps a foreign account
-                // from reading either.
+                // shim, in a new file with an owner-only ACL: `%TMP%` can be
+                // a folder other accounts share (e.g. `TMP=C:\Temp`).
                 let endpoint = discoverable_endpoint_path();
                 let secret = discoverable_endpoint_secret();
-                if let Err(e) = std::fs::write(&endpoint, discoverable_endpoint_json(&ext, secret))
-                {
+                if let Err(e) = write_owner_only_file(
+                    &endpoint,
+                    discoverable_endpoint_json(&ext, secret).as_bytes(),
+                ) {
                     eprintln!("Warning: external-agent endpoint not published: {e}");
                 }
                 let (app, state) = (app.clone(), state.clone());
@@ -4550,6 +4563,33 @@ mod tests {
         assert!(parent
             .to_string_lossy()
             .contains(&std::process::id().to_string()));
+    }
+
+    /// The endpoint file is written as a new file: a second name (hard
+    /// link) for an earlier file at the path keeps the old bytes on
+    /// Windows, and a rewrite leaves just the new contents everywhere.
+    #[test]
+    fn owner_only_file_replaces_an_earlier_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "sd-owner-only-{}-{}",
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("endpoint.json");
+        std::fs::write(&path, b"earlier").unwrap();
+        let other_name = dir.join("other-name.json");
+        std::fs::hard_link(&path, &other_name).unwrap();
+        write_owner_only_file(&path, b"{\"pipe\":\"p\"}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"pipe\":\"p\"}");
+        #[cfg(windows)]
+        {
+            assert_eq!(std::fs::read(&other_name).unwrap(), b"earlier");
+            crate::context::windows_acl::require_owner_is_current_user(&path).unwrap();
+        }
+        write_owner_only_file(&path, b"again").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Windows: a file already at the path (left by anyone) is replaced
