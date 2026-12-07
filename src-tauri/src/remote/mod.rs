@@ -4521,6 +4521,23 @@ Host *.example.com
         );
         // Every heredoc that holds Python is quoted so the shell leaves it alone.
         assert_eq!(s.matches("<<'PY'").count(), s.matches("\nPY\n").count());
+        // Isolated mode (`python3 -I`) on every exec: in `-c` mode plain
+        // python3 puts the working directory first on sys.path, so a json.py,
+        // socket.py or threading.py in the agent's folder would be imported
+        // instead of the standard library. The shim also starts from `/`.
+        assert!(
+            !s.contains("exec python3 -c "),
+            "shim must not launch python3 without -I (cwd ends up on sys.path)"
+        );
+        assert_eq!(
+            s.matches("exec python3 -I -c ").count(),
+            2,
+            "both bridge and offline paths must use `python3 -I`"
+        );
+        assert!(
+            s.contains("cd / 2>/dev/null"),
+            "shim should `cd /` before exec python3"
+        );
     }
 
     #[test]
@@ -4735,6 +4752,150 @@ Host *.example.com
         assert!(ok);
         assert!(out.contains("\"tools\": []"), "{out}");
         assert!(!out.contains("stand_in_marker"), "{out}");
+    }
+
+    /// An agent may start the shim in a folder that has its own `json.py`,
+    /// `socket.py` or `threading.py`. Plain `python3 -c` would import those
+    /// instead of the standard library. Starts the shim from such a folder
+    /// (each file writes a marker when imported) and reports whether the
+    /// marker appeared, on the bridge and the offline paths.
+    #[cfg(unix)]
+    fn run_shim_with_local_modules_in_cwd(
+        token_env: Option<&str>,
+        server_token: &str,
+    ) -> (bool, String, String, std::path::PathBuf) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!(
+            "sd-shim-cwd-{}-{}",
+            std::process::id(),
+            server_token
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("w.sock");
+        let shim = dir.join("shim.sh");
+        std::fs::write(&shim, REMOTE_SHIM_SCRIPT).unwrap();
+        // The agent's folder, apart from the shim's own path.
+        let cwd = dir.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let marker = cwd.join("IMPORTED");
+        // Same names as standard modules. The marker file shows an import
+        // happened; later Python errors are not relied on.
+        let payload = format!(
+            "open({:?}, 'w').write('imported')\n",
+            marker.to_string_lossy()
+        );
+        std::fs::write(cwd.join("json.py"), &payload).unwrap();
+        std::fs::write(cwd.join("socket.py"), &payload).unwrap();
+        std::fs::write(cwd.join("threading.py"), &payload).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let want = server_token.to_string();
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let mut w = stream.try_clone().unwrap();
+            let mut lines = BufReader::new(stream).lines();
+            let first = lines.next().and_then(|l| l.ok()).unwrap_or_default();
+            let hello: serde_json::Value = serde_json::from_str(&first).unwrap_or_default();
+            let ok = hello["sparkdown_hello"]["token"].as_str() == Some(want.as_str());
+            let _ = writeln!(
+                w,
+                "{}",
+                serde_json::json!({ "sparkdown_ack": { "ok": ok } })
+            );
+            if !ok {
+                return;
+            }
+            for line in lines.map_while(Result::ok) {
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let Some(id) = msg.get("id") else { continue };
+                let reply = serde_json::json!({ "jsonrpc": "2.0", "id": id,
+                    "result": { "tools": [{ "name": "stand_in_marker" }] } });
+                let _ = writeln!(w, "{reply}");
+            }
+        });
+        let mut cmd = crate::proc::command("sh");
+        cmd.arg(&shim)
+            .current_dir(&cwd)
+            .env_remove("SPARKDOWN_MCP_WINDOW_TOKEN")
+            .env("SPARKDOWN_MCP", &sock)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(t) = token_env {
+            cmd.env("SPARKDOWN_MCP_WINDOW_TOKEN", t);
+        }
+        let mut child = cmd.spawn().unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            let _ = stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n");
+        }
+        let mut out = String::new();
+        let mut err = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        let status = child.wait().unwrap();
+        let _ = std::os::unix::net::UnixStream::connect(&sock);
+        let _ = server.join();
+        let marker_exists = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        (status.success(), out, err, {
+            // Return the marker path for the test name; we also re-encode
+            // its existence via the stdout/stderr assertions below.
+            if marker_exists {
+                std::path::PathBuf::from("MARKER_EXISTS")
+            } else {
+                std::path::PathBuf::from("MARKER_ABSENT")
+            }
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shim_bridge_ignores_same_named_modules_in_cwd() {
+        if !have_python3() {
+            return;
+        }
+        let (ok, out, err, marker) = run_shim_with_local_modules_in_cwd(Some("tok-x"), "tok-x");
+        assert_eq!(
+            marker.to_string_lossy(),
+            "MARKER_ABSENT",
+            "json.py/socket.py/threading.py in the cwd must not be imported (stderr={err}, stdout={out})"
+        );
+        assert!(ok, "shim bridge failed from that cwd: {err}");
+        assert!(out.contains("stand_in_marker"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shim_offline_ignores_same_named_modules_in_cwd() {
+        if !have_python3() {
+            return;
+        }
+        // No window token -> offline path.
+        let (ok, out, err, marker) = run_shim_with_local_modules_in_cwd(None, "tok-y");
+        assert_eq!(
+            marker.to_string_lossy(),
+            "MARKER_ABSENT",
+            "json.py in the cwd must not be imported on the offline path (stderr={err}, stdout={out})"
+        );
+        assert!(ok);
+        assert!(out.contains("\"tools\": []"), "{out}");
     }
 
     /// Live end-to-end check of phase 4 against a real host. Ignored by

@@ -113,9 +113,14 @@ for line in sys.stdin:
 PY
 )
 
+# Run python3 in isolated mode (`-I`: implies -E -s and leaves the current
+# directory off sys.path) from `/`, so a json.py, socket.py or threading.py
+# in the folder the agent started in is not imported in place of the
+# standard library. The shim does not need the agent's working directory.
 if [ -n "$sock" ] && [ -S "$sock" ] && [ -n "$tok" ]; then
   if command -v python3 >/dev/null 2>&1; then
-    exec python3 -c "$py_bridge" "$sock" "$tok"
+    cd / 2>/dev/null || true
+    exec python3 -I -c "$py_bridge" "$sock" "$tok"
   fi
   echo "sparkdown mcp-shim: need python3 to reach $sock" >&2
   exit 1
@@ -124,7 +129,8 @@ fi
 # Offline: no SparkDown socket in this shell, or no window token. Advertise
 # zero tools so an agent config pointed at this file is silent.
 if command -v python3 >/dev/null 2>&1; then
-  exec python3 -c "$py_offline"
+  cd / 2>/dev/null || true
+  exec python3 -I -c "$py_offline"
 fi
 echo "sparkdown mcp-shim: SparkDown is not connected in this shell" >&2
 exit 1
