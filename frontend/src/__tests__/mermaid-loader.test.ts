@@ -139,16 +139,22 @@ describe('Object.groupBy polyfill', () => {
 
 // Mock mermaid module
 vi.mock('mermaid', () => {
-  let runCalls: Array<{ nodes: HTMLElement[] }> = [];
+  let runCalls: Array<{ id: string; source: string }> = [];
   const mockModule = {
     default: {
       initialize: vi.fn(),
-      run: vi.fn(async (options: { nodes: HTMLElement[] }) => {
-        runCalls.push(options);
-        for (const node of options.nodes) {
-          const source = node.dataset.mermaidSrc || node.textContent || '';
-          node.innerHTML = `<svg data-source="${source}">rendered</svg>`;
-        }
+      render: vi.fn(async (id: string, source: string) => {
+        runCalls.push({ id, source });
+        // Like mermaid: the root svg carries the render id, its <style> is
+        // scoped by it, and a label can keep an id from the diagram source.
+        const label = source.includes('label-id') ? '<span id="status-bar">x</span>' : '';
+        return {
+          svg:
+            `<svg id="${id}" data-source="${source}"><style>#${id} .node{fill:red}</style>` +
+            `<defs><marker id="${id}_arrow"></marker></defs>` +
+            `<path marker-end="url(#${id}_arrow)"></path>` +
+            `<foreignObject>${label}</foreignObject>rendered</svg>`,
+        };
       }),
       _runCalls: () => runCalls,
       _clearRunCalls: () => { runCalls = []; },
@@ -157,7 +163,7 @@ vi.mock('mermaid', () => {
   return mockModule;
 });
 
-import { MermaidLoader } from '../mermaid-loader';
+import { MermaidLoader, prefixDiagramIds } from '../mermaid-loader';
 
 describe('MermaidLoader cache', () => {
   const CACHE_MAX = 64;
@@ -198,7 +204,7 @@ describe('MermaidLoader cache', () => {
     await loader.renderAll(container2);
     const svg2 = container2.querySelector('svg')?.outerHTML || '';
 
-    // They must have rendered separately (2 mermaid.run calls)
+    // They must have rendered separately (2 mermaid.render calls)
     expect(mermaid._runCalls().length).toBe(2);
     expect(svg1).toContain('data-source="Aa"');
     expect(svg2).toContain('data-source="BB"');
@@ -345,5 +351,61 @@ describe('MermaidLoader cache', () => {
     // setBaseDir should reset the cache
     pane.setBaseDir('/tmp/proj2');
     expect(loader.svgCache.size).toBe(0);
+  });
+});
+
+describe('diagram ids', () => {
+  it('renames ids in a drawn diagram and keeps its own references working', async () => {
+    const loader = new MermaidLoader();
+    await loader.ensureLoaded();
+    const container = document.createElement('div');
+    const node = document.createElement('div');
+    node.className = 'mermaid';
+    node.textContent = 'graph TD\nA["label-id"]';
+    container.appendChild(node);
+    document.body.appendChild(container);
+    try {
+      await loader.renderAll(container);
+      // The diagram's div is still in place and drawn.
+      expect(container.contains(node)).toBe(true);
+      expect(node.getAttribute('data-processed')).toBe('true');
+      const svg = node.querySelector('svg')!;
+      expect(svg.id.startsWith('user-content-sd-mermaid-')).toBe(true);
+      // An id from a label no longer matches an app element's id.
+      expect(node.querySelector('[id="status-bar"]')).toBeNull();
+      expect(node.querySelector('[id="user-content-status-bar"]')).not.toBeNull();
+      // The <style> selector and the marker reference follow the rename.
+      expect(node.querySelector('style')!.textContent).toBe(`#${svg.id} .node{fill:red}`);
+      const marker = node.querySelector('marker')!;
+      expect(node.querySelector('path')!.getAttribute('marker-end')).toBe(`url(#${marker.id})`);
+    } finally {
+      container.remove();
+    }
+  });
+
+  it('prefixes ids, names and in-diagram references once', () => {
+    const out = prefixDiagramIds(
+      '<svg id="d"><g id="user-content-kept" name="n"></g>' +
+        '<a href="#terminal-panel">t</a>' +
+        '<path fill="url(#grad)" style="stroke: url(\'#grad\')" aria-labelledby="t1 t2"></path>' +
+        '<style>#d .a{} #dx .b{}</style></svg>',
+    );
+    const t = document.createElement('template');
+    t.innerHTML = out;
+    const root = t.content;
+    expect(root.querySelector('svg')!.id).toBe('user-content-d');
+    expect(root.querySelector('g')!.id).toBe('user-content-kept');
+    expect(root.querySelector('g')!.getAttribute('name')).toBe('user-content-n');
+    expect(root.querySelector('a')!.getAttribute('href')).toBe('#user-content-terminal-panel');
+    const path = root.querySelector('path')!;
+    expect(path.getAttribute('fill')).toBe('url(#user-content-grad)');
+    expect(path.getAttribute('style')).toBe("stroke: url('#user-content-grad')");
+    expect(path.getAttribute('aria-labelledby')).toBe('user-content-t1 user-content-t2');
+    // Only selectors for ids that were renamed change.
+    expect(root.querySelector('style')!.textContent).toBe('#user-content-d .a{} #dx .b{}');
+  });
+
+  it('returns an empty string for an empty diagram', () => {
+    expect(prefixDiagramIds('')).toBe('');
   });
 });

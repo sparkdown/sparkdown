@@ -72,6 +72,81 @@ export function mermaidConfig(theme: 'light' | 'dark') {
 }
 
 const CACHE_MAX = 64;
+let renderSeq = 0;
+
+/**
+ * Prefix for every id and name in a drawn diagram, the same one the markdown
+ * sanitizer gives heading ids (USER_CONTENT_PREFIX in preview.ts). A diagram
+ * label can carry HTML with an id, such as `A["<span id='status-bar'>x</span>"]`,
+ * and mermaid keeps it. Without the prefix that element would come before the
+ * app's own #status-bar or #terminal-host in document order and
+ * getElementById would return it instead.
+ */
+const DIAGRAM_ID_PREFIX = 'user-content-';
+
+/** Attributes that can hold `url(#id)` references to the diagram's own ids. */
+const URL_REF_ATTRS = [
+  'fill', 'stroke', 'clip-path', 'mask', 'filter',
+  'marker-start', 'marker-mid', 'marker-end', 'style',
+];
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Give every id and name in a mermaid SVG the `user-content-` prefix and
+ * update the references to them: `url(#id)` values, `#id` hrefs, aria
+ * id lists, and `#id` selectors in the diagram's own <style>. mermaid has already cleaned the
+ * SVG (strict mode, see mermaidConfig); this only renames, so labels, styles and
+ * markers draw as before. The string is parsed into an inert <template>.
+ */
+export function prefixDiagramIds(svg: string): string {
+  if (!svg) return '';
+  const template = document.createElement('template');
+  template.innerHTML = svg;
+  const renamed = new Map<string, string>();
+  const all = Array.from(template.content.querySelectorAll('*'));
+  for (const el of all) {
+    for (const attr of ['id', 'name']) {
+      const value = el.getAttribute(attr);
+      if (value && !value.startsWith(DIAGRAM_ID_PREFIX)) {
+        const next = DIAGRAM_ID_PREFIX + value;
+        el.setAttribute(attr, next);
+        if (attr === 'id') renamed.set(value, next);
+      }
+    }
+  }
+  const prefixed = (id: string) =>
+    id.startsWith(DIAGRAM_ID_PREFIX) ? id : DIAGRAM_ID_PREFIX + id;
+  const rewriteUrl = (value: string) =>
+    value.replace(/url\(\s*(['"]?)#([^)'"\s]+)\1\s*\)/g, (_m, q, id) => `url(${q}#${prefixed(id)}${q})`);
+  for (const el of all) {
+    for (const attr of URL_REF_ATTRS) {
+      const value = el.getAttribute(attr);
+      if (value && value.includes('url(')) el.setAttribute(attr, rewriteUrl(value));
+    }
+    for (const attr of ['href', 'xlink:href']) {
+      const value = el.getAttribute(attr);
+      if (value && value.length > 1 && value[0] === '#') {
+        el.setAttribute(attr, '#' + prefixed(value.slice(1)));
+      }
+    }
+    for (const attr of ['aria-labelledby', 'aria-describedby']) {
+      const value = el.getAttribute(attr);
+      if (value) el.setAttribute(attr, value.split(/\s+/).filter(Boolean).map(prefixed).join(' '));
+    }
+  }
+  if (renamed.size > 0) {
+    const ids = Array.from(renamed.keys()).sort((a, b) => b.length - a.length);
+    const selector = new RegExp(`#(${ids.map(escapeRegExp).join('|')})(?![\\w-])`, 'g');
+    for (const style of Array.from(template.content.querySelectorAll('style'))) {
+      const css = style.textContent ?? '';
+      style.textContent = rewriteUrl(css).replace(selector, (_m, id) => '#' + renamed.get(id));
+    }
+  }
+  return template.innerHTML;
+}
 
 export class MermaidLoader {
   private svgCache = new Map<string, string>();
@@ -98,8 +173,7 @@ export class MermaidLoader {
     const nodes = container.querySelectorAll<HTMLElement>('.mermaid');
     if (nodes.length === 0) return;
 
-    const toRender: HTMLElement[] = [];
-    let idx = 0;
+    const toRender: Array<{ node: HTMLElement; source: string }> = [];
     nodes.forEach((node) => {
       if (node.getAttribute('data-processed')) return;
       const source = node.textContent ?? '';
@@ -111,28 +185,27 @@ export class MermaidLoader {
         node.setAttribute('data-processed', 'true');
         return;
       }
-      node.id = `mermaid-${Date.now()}-${idx++}`;
-      node.dataset.mermaidSrc = source;
-      toRender.push(node);
+      toRender.push({ node, source });
     });
 
-    if (toRender.length === 0) return;
-
-    try {
-      await mermaidModule.run({ nodes: toRender });
-      for (const node of toRender) {
-        const source = node.dataset.mermaidSrc ?? '';
-        if (source) {
-          this.svgCache.set(source, node.innerHTML);
-          if (this.svgCache.size > CACHE_MAX) {
-            const oldest = this.svgCache.keys().next().value;
-            if (oldest !== undefined) this.svgCache.delete(oldest);
-          }
-          delete node.dataset.mermaidSrc;
+    // mermaid.render returns the SVG as a string, so its ids are renamed
+    // before it is put in the page. The render id is not the node's id:
+    // render() first removes any element that already has that id.
+    for (const { node, source } of toRender) {
+      const renderId = `sd-mermaid-${Date.now()}-${renderSeq++}`;
+      try {
+        const result = await mermaidModule.render(renderId, source);
+        const svg = prefixDiagramIds(typeof result === 'string' ? result : (result?.svg ?? ''));
+        node.innerHTML = svg;
+        node.setAttribute('data-processed', 'true');
+        this.svgCache.set(source, svg);
+        if (this.svgCache.size > CACHE_MAX) {
+          const oldest = this.svgCache.keys().next().value;
+          if (oldest !== undefined) this.svgCache.delete(oldest);
         }
+      } catch (err) {
+        console.warn('Mermaid render error:', err);
       }
-    } catch (err) {
-      console.warn('Mermaid render error:', err);
     }
   }
 
