@@ -203,7 +203,6 @@ fn connect_external() -> Option<(std::os::unix::net::UnixStream, Option<String>)
 #[cfg(windows)]
 fn connect_external() -> Option<(interprocess::local_socket::Stream, Option<String>)> {
     use interprocess::local_socket::{prelude::*, GenericFilePath, Stream};
-    use std::os::windows::io::AsRawHandle;
 
     let raw = std::fs::read_to_string(crate::mcp::discoverable_endpoint_path()).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -221,20 +220,48 @@ fn connect_external() -> Option<(interprocess::local_socket::Stream, Option<Stri
     let sock = Stream::connect(name).ok()?;
 
     // Verify the pipe server's user SID matches ours before writing.
+    if !pipe_server_is_current_user(&sock, "external-agent") {
+        return None;
+    }
+    Some((sock, Some(secret)))
+}
+
+/// Return `true` when the connected named pipe's server end runs as the
+/// current user, and `false` on any failure (logged on a mismatch), so callers can
+/// fall through to offline mode. The `label` is used only in the refusal
+/// message to distinguish the terminal and external-agent paths.
+#[cfg(windows)]
+fn pipe_server_is_current_user(sock: &interprocess::local_socket::Stream, label: &str) -> bool {
+    use interprocess::local_socket::Stream;
+    use std::os::windows::io::AsRawHandle;
     // `Stream` has a single variant on Windows.
-    let Stream::NamedPipe(pipe) = &sock;
+    let Stream::NamedPipe(pipe) = sock;
     let handle = {
         use std::os::windows::io::AsHandle;
         pipe.as_handle().as_raw_handle()
     };
-    let server_pid = server_pid_for(handle)?;
-    let server_sid = crate::mcp::process_user_sid(server_pid).ok()?;
-    let my_sid = crate::mcp::current_user_sid().ok()?;
+    let Some(server_pid) = server_pid_for(handle) else {
+        return false;
+    };
+    let Ok(server_sid) = crate::mcp::process_user_sid(server_pid) else {
+        return false;
+    };
+    let Ok(my_sid) = crate::mcp::current_user_sid() else {
+        return false;
+    };
+    same_user_sid(&server_sid, &my_sid, label)
+}
+
+/// Comparison used by [`pipe_server_is_current_user`]: `true` when the
+/// server end's SID equals ours. Kept apart so both outcomes can be tested
+/// without a live pipe.
+#[cfg(windows)]
+fn same_user_sid(server_sid: &str, my_sid: &str, label: &str) -> bool {
     if server_sid != my_sid {
-        eprintln!("sparkdown: external-agent pipe not owned by current user; refusing");
-        return None;
+        eprintln!("sparkdown: {label} pipe not owned by current user; refusing");
+        return false;
     }
-    Some((sock, Some(secret)))
+    true
 }
 
 /// `GetNamedPipeServerProcessId` wrapper. `None` if the handle is not a
@@ -260,12 +287,20 @@ fn connect_socket() -> Option<std::os::unix::net::UnixStream> {
 }
 
 /// Windows: `$SPARKDOWN_MCP` names the per-user pipe (`\\.\pipe\…`).
+/// The pipe server's user SID must match ours before the stream is used:
+/// after SparkDown exits, the per-launch name is free and another local
+/// account could create a pipe with it. Any failure falls through to the
+/// offline, zero-tools mode, as for the external-agent path.
 #[cfg(windows)]
 fn connect_socket() -> Option<interprocess::local_socket::Stream> {
     use interprocess::local_socket::{prelude::*, GenericFilePath, Stream};
     let path = std::env::var_os(crate::mcp::SOCKET_ENV)?;
     let name = path.to_fs_name::<GenericFilePath>().ok()?;
-    Stream::connect(name).ok()
+    let sock = Stream::connect(name).ok()?;
+    if !pipe_server_is_current_user(&sock, "terminal") {
+        return None;
+    }
+    Some(sock)
 }
 
 #[cfg(unix)]
@@ -364,6 +399,30 @@ mod tests {
         assert!(is_orphaned(4242, 1)); // re-parented to init
         assert!(is_orphaned(4242, 777)); // or to a subreaper
         assert!(!is_orphaned(1, 1)); // started orphaned: nothing to watch
+    }
+
+    // The terminal path goes offline when the pipe's server runs as another
+    // account, and bridges when it is this account.
+    #[cfg(windows)]
+    #[test]
+    fn same_user_sid_accepts_only_this_account() {
+        assert!(!same_user_sid(
+            "S-1-5-21-111-111-111-1001",
+            "S-1-5-21-111-111-111-1000",
+            "terminal",
+        ));
+        assert!(same_user_sid(
+            "S-1-5-21-111-111-111-1000",
+            "S-1-5-21-111-111-111-1000",
+            "terminal",
+        ));
+    }
+
+    // A handle whose server process can't be named counts as not ours.
+    #[cfg(windows)]
+    #[test]
+    fn server_pid_for_null_handle_is_none() {
+        assert!(server_pid_for(std::ptr::null_mut()).is_none());
     }
 
     #[test]
