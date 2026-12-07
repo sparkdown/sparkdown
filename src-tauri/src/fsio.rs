@@ -17,17 +17,73 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Same limit as the kernel's ELOOP check (Linux MAXSYMLINKS).
 const MAX_SYMLINK_HOPS: usize = 40;
 
+/// Whether a symlink may be followed, by the rule Linux applies by default
+/// when it opens a path itself: a link in a sticky directory
+/// that everyone can write to (`/tmp`, `/var/tmp`, `/dev/shm`) is followed
+/// only when it belongs to the current user or to the directory's owner.
+/// [`resolve_symlinks`] and `canonicalize` read links themselves, so the
+/// kernel never applies that rule for them. `PermissionDenied` (the kernel
+/// answers EACCES) when the link is not followed.
+#[cfg(unix)]
+pub(crate) fn check_symlink_owner(link: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = match link.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let Ok(parent_meta) = fs::metadata(parent) else {
+        // Nothing to classify; reading the link reports the real error.
+        return Ok(());
+    };
+    let link_meta = fs::symlink_metadata(link)?;
+    let euid = crate::context::current_euid();
+    if symlink_owner_allowed(parent_meta.mode(), parent_meta.uid(), link_meta.uid(), euid) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} is a link in a shared folder that belongs to another user, so it wasn't followed",
+            link.display()
+        ),
+    ))
+}
+
+/// The decision behind [`check_symlink_owner`], apart so it can be tested
+/// without a second user account.
+#[cfg(unix)]
+fn symlink_owner_allowed(parent_mode: u32, parent_uid: u32, link_uid: u32, euid: u32) -> bool {
+    const S_ISVTX: u32 = 0o1000;
+    const S_IWOTH: u32 = 0o0002;
+    let shared_sticky = parent_mode & S_ISVTX != 0 && parent_mode & S_IWOTH != 0;
+    !shared_sticky || link_uid == euid || link_uid == parent_uid
+}
+
+/// No sticky directories outside Unix.
+#[cfg(not(unix))]
+pub(crate) fn check_symlink_owner(_link: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Every link on the way from `path` to its final target passes
+/// [`check_symlink_owner`]. For callers that resolve a path with
+/// `canonicalize` before writing to it.
+pub(crate) fn check_symlink_chain(path: &Path) -> io::Result<()> {
+    resolve_symlinks(path).map(|_| ())
+}
+
 /// Follow `path` while it is a symlink, so the rename replaces the link's
 /// target and not the link itself. Returns the resolved path and whether
 /// any symlink was followed along the way. For a dangling link the resolved
 /// path is the (nonexistent) target the link points at; [`write_atomic`]
-/// does not create it.
+/// does not create it. Each link must pass [`check_symlink_owner`].
 fn resolve_symlinks(path: &Path) -> io::Result<(PathBuf, bool)> {
     let mut current = path.to_path_buf();
     let mut followed = false;
     for _ in 0..MAX_SYMLINK_HOPS {
         match fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
+                check_symlink_owner(&current)?;
                 followed = true;
                 let link = fs::read_link(&current)?;
                 current = if link.is_absolute() {
@@ -441,6 +497,42 @@ mod tests {
             fs::metadata(&doc).unwrap().permissions().mode() & 0o7777,
             normal
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_owner_rule_matches_the_kernel_rule() {
+        // Not sticky, or not writable by everyone: any link is followed.
+        assert!(symlink_owner_allowed(0o0777, 0, 2000, 1000));
+        assert!(symlink_owner_allowed(0o1755, 0, 2000, 1000));
+        // Sticky and writable by everyone: the user's own link, or one of
+        // the directory owner's, is followed.
+        assert!(symlink_owner_allowed(0o1777, 0, 1000, 1000));
+        assert!(symlink_owner_allowed(0o1777, 0, 0, 1000));
+        // Another user's link there is not.
+        assert!(!symlink_owner_allowed(0o1777, 0, 2000, 1000));
+        assert!(!symlink_owner_allowed(0o1777, 1000, 2000, 3000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn own_symlink_in_a_sticky_shared_dir_still_saves() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("sticky-own-link");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        let real = dir.join("real.md");
+        fs::write(&real, "old").unwrap();
+        let link = dir.join("link.md");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        check_symlink_chain(&link).unwrap();
+        write_atomic(&link, b"via link").unwrap();
+        assert_eq!(fs::read(&real).unwrap(), b"via link");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

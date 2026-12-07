@@ -134,6 +134,13 @@ pub(crate) fn validate_path(path: &str) -> Result<PathBuf, AppError> {
 fn validate_write_path(path: &str) -> Result<PathBuf, AppError> {
     let path = Path::new(path);
 
+    // canonicalize() below reads links itself, like fsio::write_atomic, so
+    // each link on the way must pass the same owner rule as there (the one
+    // Linux applies to links in /tmp-like folders).
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        crate::fsio::check_symlink_chain(path).map_err(|e| AppError::InvalidPath(e.to_string()))?;
+    }
+
     // If file exists, canonicalize it
     if path.exists() {
         return validate_path(
