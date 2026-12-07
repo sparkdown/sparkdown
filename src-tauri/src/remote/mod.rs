@@ -5096,11 +5096,20 @@ pub(crate) fn remote_image_script(root: &str, path: &str) -> String {
         .map(|e| format!("*.{e}"))
         .collect::<Vec<_>>()
         .join("|");
+    // Without `readlink -f`, the path is the physical parent folder plus the
+    // name, and a name that is itself a symlink is not read, as in
+    // `remote_read_file_script`.
     format!(
-        "r=$(readlink -f -- {p} 2>/dev/null); [ -n \"$r\" ] || r={p}; \
+        "r=$(readlink -f -- {p} 2>/dev/null); \
+         if [ -z \"$r\" ]; then \
+           d=$(CDPATH= cd -- \"$(dirname -- {p})\" 2>/dev/null && pwd -P); \
+           if [ -n \"$d\" ]; then r=\"$d/$(basename -- {p})\"; [ -L \"$r\" ] && r=; fi; \
+         fi; \
          root={root}; rt=$(CDPATH= cd -- \"$root\" 2>/dev/null && pwd -P); ok=; \
-         case \"$r\" in \"$root\"/*) ok=1;; esac; \
-         if [ -n \"$rt\" ]; then case \"$r\" in \"$rt\"/*) ok=1;; esac; fi; \
+         if [ -n \"$r\" ]; then \
+           case \"$r\" in \"$root\"/*) ok=1;; esac; \
+           if [ -n \"$rt\" ]; then case \"$r\" in \"$rt\"/*) ok=1;; esac; fi; \
+         fi; \
          [ -n \"$ok\" ] || {{ echo __SD_OUT__; exit 0; }}; \
          case \"$(printf '%s' \"$r\" | tr '[:upper:]' '[:lower:]')\" in {exts}) ;; \
          *) echo __SD_EXT__; exit 0;; esac; \
@@ -5382,6 +5391,64 @@ mod image_tests {
         assert_eq!(parse_read_payload(&run(&in_link), "x").unwrap(), "hello\n");
         let _ = std::fs::remove_dir_all(&outside_dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // On a host whose `readlink` has no `-f`, the image and file scripts
+    // use the physical parent folder plus the name: a file inside the
+    // folder still loads, and a name that is a symlink to a file outside
+    // is refused rather than read as given.
+    #[cfg(unix)]
+    #[test]
+    fn image_and_file_scripts_without_readlink_f() {
+        let base = std::env::temp_dir().join(format!("sd-no-readlink-f-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("root");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let img = dir.join("pic.png");
+        std::fs::write(&img, [0u8, 1, 2, 255]).unwrap();
+        let note = dir.join("note.md");
+        std::fs::write(&note, b"hello\n").unwrap();
+        let out_png = outside_dir.join("out.png");
+        std::fs::write(&out_png, [9u8, 9, 9]).unwrap();
+        let out_md = outside_dir.join("out.md");
+        std::fs::write(&out_md, b"elsewhere\n").unwrap();
+        let png_link = dir.join("out-link.png");
+        std::os::unix::fs::symlink(&out_png, &png_link).unwrap();
+        let md_link = dir.join("out-link.md");
+        std::os::unix::fs::symlink(&out_md, &md_link).unwrap();
+        let dir_s = dir.to_str().unwrap().to_string();
+        // A `readlink` that knows no `-f`.
+        let run = |script: String| {
+            crate::proc::command("sh")
+                .arg("-c")
+                .arg(format!("readlink() {{ return 1; }}; {script}"))
+                .output()
+                .unwrap()
+                .stdout
+        };
+        let image = |p: &std::path::Path| run(remote_image_script(&dir_s, p.to_str().unwrap()));
+        let file =
+            |p: &std::path::Path| run(remote_read_file_script(&dir_s, p.to_str().unwrap(), true));
+        assert_eq!(
+            parse_image_payload(&image(&img), "x").unwrap(),
+            vec![0u8, 1, 2, 255]
+        );
+        let out = image(&png_link);
+        assert!(matches!(
+            parse_image_payload(&out, "x"),
+            Err(AppError::InvalidPath(_))
+        ));
+        assert!(!out.windows(3).any(|w| w == [9u8, 9, 9]), "{out:?}");
+        assert_eq!(parse_read_payload(&file(&note), "x").unwrap(), "hello\n");
+        let out = file(&md_link);
+        assert!(matches!(
+            parse_read_payload(&out, "x"),
+            Err(AppError::InvalidPath(_))
+        ));
+        assert!(!String::from_utf8_lossy(&out).contains("elsewhere"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
