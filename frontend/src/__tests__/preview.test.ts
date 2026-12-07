@@ -48,6 +48,46 @@ describe('markdown sanitizer', () => {
     expect(html).toContain('https://safe.example');
     expect(html).not.toContain('data:text/html');
   });
+
+  // Document markup must not take on the app's own classes (the settings,
+  // remote and palette layers are fixed, full-window layers). Only classes
+  // the renderer emits are kept.
+  it('drops app classes from document HTML and keeps the link text', () => {
+    const html = sanitizeMarkdownHtml(
+      '<div class="settings-overlay"><div class="settings-dialog"><h3>Title</h3>' +
+        '<p><a class="wiki-link-missing" href="a/b/notes.yml" title="Continue">Continue</a></p>' +
+        '</div></div>',
+    );
+    expect(html).not.toContain('settings-overlay');
+    expect(html).not.toContain('settings-dialog');
+    expect(html).toContain('>Continue<');
+  });
+
+  it('keeps only the class tokens the renderer emits', () => {
+    const html = sanitizeMarkdownHtml(
+      '<p class="remote-overlay palette-layer hljs mermaid other-token">x</p>' +
+        '<pre><code class="hljs language-js">y</code></pre>' +
+        '<a class="wiki-link" href="./Note.md">n</a>',
+    );
+    expect(html).not.toContain('remote-overlay');
+    expect(html).not.toContain('palette-layer');
+    expect(html).not.toContain('other-token');
+    // Renderer tokens on the same element survive.
+    expect(html).toMatch(/<p class="[^"]*\bhljs\b[^"]*"/);
+    expect(html).toMatch(/<p class="[^"]*\bmermaid\b[^"]*"/);
+    // Code fence and wiki-link classes the renderer emits are preserved.
+    expect(html).toContain('class="hljs language-js"');
+    expect(html).toContain('class="wiki-link"');
+  });
+
+  it('leaves class names alone when DOMPurify runs for something else', async () => {
+    // mermaid sanitizes its SVG with the same DOMPurify instance; its node
+    // and label styles depend on these classes.
+    const { default: DOMPurify } = await import('dompurify');
+    const svg = DOMPurify.sanitize('<span class="nodeLabel label">x</span>');
+    expect(svg).toContain('class="nodeLabel label"');
+    expect(sanitizeMarkdownHtml('<span class="nodeLabel">x</span>')).not.toContain('nodeLabel');
+  });
 });
 
   beforeEach(() => {
@@ -122,7 +162,10 @@ describe('markdown sanitizer', () => {
       // attribute cannot be terminated early, so nothing after it can become
       // live markup — it stays inert text inside the attribute value.
       const html = await renderMarkdown('```"><script>alert(1)</script>\nx\n```');
-      expect(html).toContain('<code>'); // malformed fence metadata is stripped safely
+      // Malformed fence metadata is dropped from the class; at most the
+      // renderer's own `hljs` token is left.
+      expect(html).toMatch(/<code(?: class="hljs")?>/);
+      expect(html).not.toContain('<script');
     });
 
     it('escapes code content for an unknown language', async () => {

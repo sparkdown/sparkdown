@@ -95,4 +95,17 @@ describe('preview wiki links', () => {
     });
     expect(container.querySelector('a.wiki-link')!.getAttribute('href')).toBe('./Plan.md');
   });
+
+  it('a wiki-link-missing class on a document link to a non-markdown path creates nothing', async () => {
+    const { pane, container, created } = setup(['notes/Today.md']);
+    // Raw HTML goes through the same sanitizer as the live preview.
+    await pane.renderImmediateForExport(
+      '<p><a class="wiki-link-missing" href="a/b/notes.yml" title="Continue">Continue</a></p>',
+    );
+    const anchor = container.querySelector('a[href="a/b/notes.yml"]') as HTMLAnchorElement | null;
+    expect(anchor).not.toBeNull();
+    anchor!.click();
+    expect(created).toEqual([]);
+  });
+
 });

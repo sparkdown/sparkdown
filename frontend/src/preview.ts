@@ -14,6 +14,7 @@ import {
   debounce,
   escapeHtml,
   isFramedFile,
+  isMarkdownFile,
   isSvgFile,
   isUnderRoot,
 } from './utils';
@@ -158,7 +159,47 @@ const SAFE_URL = /^(?:https?:|mailto:|tel:|asset:|data:image\/(?:gif|jpe?g|png|w
  * scrollToId() tolerates ids given with or without it.
  */
 const USER_CONTENT_PREFIX = 'user-content-';
+/**
+ * Class tokens the renderer itself emits (code, mermaid and wiki-link
+ * renderers here, and highlight.js). A `class` in the HTML is reduced to
+ * these in the uponSanitizeAttribute hook, so document markup cannot take on
+ * the app's own classes, such as `settings-overlay` or `palette-layer`
+ * (fixed, full-window layers). `wiki-link-missing` stays allowed because the
+ * wiki-link renderer emits it; its click only creates a markdown file (see
+ * the click handler).
+ */
+const ALLOWED_CLASS_TOKENS = new Set(['hljs', 'mermaid', 'wiki-link', 'wiki-link-missing']);
+// hljs-<name> for highlight.js spans, language-<fence info> for <code>
+// (any name, e.g. c++ or an empty one, but no quotes or angle brackets), and
+// highlight.js modifiers like `class_`, `function_`, `escape_`.
+const ALLOWED_CLASS_PATTERN = /^(?:hljs-[a-z0-9][a-z0-9_-]*|language-[^\s"'<>`=]*|[a-z][a-z0-9]*_)$/i;
+function filterClassAttr(raw: string): string {
+  const kept: string[] = [];
+  for (const token of raw.split(/\s+/)) {
+    if (!token) continue;
+    if (ALLOWED_CLASS_TOKENS.has(token) || ALLOWED_CLASS_PATTERN.test(token)) {
+      kept.push(token);
+    }
+  }
+  return kept.join(' ');
+}
+/**
+ * True only while `sanitizeMarkdownHtml` runs. mermaid sanitizes its own SVG
+ * with this same DOMPurify instance, and its styles need its class names, so
+ * the class filter applies to document markup only.
+ */
+let sanitizingMarkdown = false;
 DOMPurify.addHook("uponSanitizeAttribute", (_node, data) => {
+  if (data.attrName === 'class') {
+    if (!sanitizingMarkdown) return;
+    const filtered = filterClassAttr(data.attrValue);
+    if (filtered === '') {
+      data.keepAttr = false;
+    } else {
+      data.attrValue = filtered;
+    }
+    return;
+  }
   if (data.attrName !== "href" && data.attrName !== "src") return;
   const value = data.attrValue.trim();
   if (!SAFE_URL.test(value)) {
@@ -178,13 +219,18 @@ DOMPurify.addHook("uponSanitizeAttribute", (_node, data) => {
   }
 });
 export function sanitizeMarkdownHtml(html: string): string {
-  return DOMPurify.sanitize(html, {
-    ALLOWED_TAGS: MARKDOWN_TAGS,
-    ALLOWED_ATTR: MARKDOWN_ATTRS,
-    ALLOW_DATA_ATTR: false,
-    // Prefix id/name with user-content- to block DOM clobbering (see above).
-    SANITIZE_NAMED_PROPS: true,
-  });
+  sanitizingMarkdown = true;
+  try {
+    return DOMPurify.sanitize(html, {
+      ALLOWED_TAGS: MARKDOWN_TAGS,
+      ALLOWED_ATTR: MARKDOWN_ATTRS,
+      ALLOW_DATA_ATTR: false,
+      // Prefix id/name with user-content- to block DOM clobbering (see above).
+      SANITIZE_NAMED_PROPS: true,
+    });
+  } finally {
+    sanitizingMarkdown = false;
+  }
 }
 const BLOCK_MARKER = '<!--sd-block-->';
 
@@ -472,7 +518,14 @@ export class PreviewPane {
         this.currentBaseDir,
         this.currentWorkspaceRoot ?? this.currentBaseDir,
       );
-      if (action.kind === 'file' && link.classList.contains('wiki-link-missing')) {
+      if (
+        action.kind === 'file' &&
+        link.classList.contains('wiki-link-missing') &&
+        // Wiki links always name a markdown file (withMdExt in
+        // wiki-links.ts). Document HTML can carry the same class on any
+        // link, so only a markdown path is created from a click.
+        isMarkdownFile(action.path)
+      ) {
         this.onCreateFile?.(action.path);
         return;
       }
