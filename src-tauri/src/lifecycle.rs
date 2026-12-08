@@ -205,6 +205,33 @@ pub fn close_action(open_windows: usize, macos: bool) -> CloseAction {
     }
 }
 
+/// What a native exit request with no exit code does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitRequestAction {
+    /// Run the quit flow in a window (its unsaved-changes prompts first).
+    AskQuit,
+    /// Let the process end: on Windows/Linux the last window is already
+    /// gone, so there is no window left to ask and nothing left to keep.
+    Exit,
+    /// macOS with every window closed: keep running in the dock.
+    Stay,
+}
+
+/// The core asks to exit with no code when the user quits (⌘Q, dock Quit)
+/// and when the last window is destroyed. Each window resolves its own
+/// unsaved tabs before it closes, so with none left Windows and Linux quit
+/// (several windows closed at once each took the "close only this window"
+/// path, so no quit flow ran); macOS keeps its dock icon.
+pub fn exit_request_action(open_windows: usize, macos: bool) -> ExitRequestAction {
+    if open_windows > 0 {
+        ExitRequestAction::AskQuit
+    } else if macos {
+        ExitRequestAction::Stay
+    } else {
+        ExitRequestAction::Exit
+    }
+}
+
 /// Route a close request of `label` to its window's frontend.
 pub fn on_close_requested(app: &AppHandle, label: &str) {
     let Some(window) = app.get_webview_window(label) else {
@@ -798,6 +825,19 @@ mod tests {
         assert_eq!(close_action(3, true), CloseAction::Close);
         assert_eq!(close_action(2, false), CloseAction::Close);
         assert_eq!(close_action(1, false), CloseAction::Quit);
+    }
+
+    #[test]
+    fn closing_every_window_at_once_quits_except_on_macos() {
+        // Two windows closed together (a taskbar "Close all windows") each
+        // see another window open and close alone; the core then asks to
+        // exit with no window left.
+        assert_eq!(close_action(2, false), CloseAction::Close);
+        assert_eq!(exit_request_action(0, false), ExitRequestAction::Exit);
+        assert_eq!(exit_request_action(0, true), ExitRequestAction::Stay);
+        // ⌘Q / dock Quit with a window open runs the quit flow there.
+        assert_eq!(exit_request_action(1, false), ExitRequestAction::AskQuit);
+        assert_eq!(exit_request_action(2, true), ExitRequestAction::AskQuit);
     }
 
     #[test]

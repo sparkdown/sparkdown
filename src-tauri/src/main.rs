@@ -1034,10 +1034,21 @@ fn main() {
                     windows::set_quitting();
                 }
                 if code.is_none() {
-                    api.prevent_exit();
-                    // ⌘Q can also arrive via applicationShouldTerminate:;
-                    // the quit gate keeps it to one flow (#88).
-                    lifecycle::request_quit(app);
+                    match lifecycle::exit_request_action(
+                        app.webview_windows().len(),
+                        cfg!(target_os = "macos"),
+                    ) {
+                        // Windows/Linux, the last window already closed
+                        // (each resolved its own unsaved tabs): quit.
+                        lifecycle::ExitRequestAction::Exit => windows::set_quitting(),
+                        lifecycle::ExitRequestAction::Stay => api.prevent_exit(),
+                        lifecycle::ExitRequestAction::AskQuit => {
+                            api.prevent_exit();
+                            // ⌘Q can also arrive via applicationShouldTerminate:;
+                            // the quit gate keeps it to one flow (#88).
+                            lifecycle::request_quit(app);
+                        }
+                    }
                 }
                 return;
             }
