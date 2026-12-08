@@ -53,6 +53,9 @@ export const failingWrites = new Set<string>();
 
 export const invokeCalls: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
 export const quitCalls = { count: 0 };
+/** What `tmux_remote_busy` reports: programs running in the host's panes,
+ *  or an error message to throw. */
+export const remoteBusy: { commands: string[]; error: string | null } = { commands: [], error: null };
 /** What `window_close_status` reports (this window's running terminals). */
 export const windowStatus: {
   close: { busy: Array<Record<string, unknown>>; unsaved: string[] };
@@ -155,6 +158,8 @@ export function resetTauriMocks(): void {
   remoteVfs.clear();
   remote.session = null;
   windowStatus.close = { busy: [], unsaved: [] };
+  remoteBusy.commands = [];
+  remoteBusy.error = null;
   directories.clear();
   savedConfigs.length = 0;
   configOnDisk = null;
@@ -344,6 +349,9 @@ async function mockInvoke(cmd: string, args?: Record<string, unknown>): Promise<
       return windowStatus.close;
     case 'tmux_kill_local_window_sessions':
       return [];
+    case 'tmux_remote_busy':
+      if (remoteBusy.error) throw new Error(remoteBusy.error);
+      return remoteBusy.commands;
     case 'copy_text':
     case 'print_webview':
     case 'copy_file':

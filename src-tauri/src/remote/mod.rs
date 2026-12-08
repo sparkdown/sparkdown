@@ -2316,6 +2316,38 @@ pub fn tmux_run(argv: &[String]) -> Result<(), String> {
     ssh_run(&sess.host, &cmd).map(|_| ())
 }
 
+/// Shells (and tmux itself): a pane showing one of these is idle.
+const IDLE_PANE_COMMANDS: &[&str] = &[
+    "bash", "zsh", "sh", "dash", "fish", "ksh", "mksh", "tcsh", "csh", "nu", "login", "tmux",
+];
+
+/// `tmux list-panes -a -F '#{session_name} #{pane_current_command}'` output
+/// → the programs running in the panes of `sessions` (idle shells left out).
+pub(crate) fn busy_pane_commands(out: &str, sessions: &[String]) -> Vec<String> {
+    out.lines()
+        .filter_map(|line| {
+            let (session, command) = line.split_once(' ')?;
+            let command = command.trim().trim_start_matches('-');
+            let ours = sessions.iter().any(|s| s == session);
+            (ours && !command.is_empty() && !IDLE_PANE_COMMANDS.contains(&command))
+                .then(|| command.to_string())
+        })
+        .collect()
+}
+
+/// The programs running in these tmux sessions on the window's host. One
+/// tmux call, valid in POSIX shells and fish; no tmux server = nothing.
+pub fn tmux_busy_commands(sessions: &[String]) -> Result<Vec<String>, String> {
+    let Some(sess) = current_session() else {
+        return Ok(vec![]);
+    };
+    let out = ssh_run(
+        &sess.host,
+        "tmux list-panes -a -F '#{session_name} #{pane_current_command}' 2>/dev/null; true",
+    )?;
+    Ok(busy_pane_commands(&out, sessions))
+}
+
 pub fn tmux_kill_session(session: &str) -> Result<(), String> {
     let Some(sess) = current_session() else {
         return Ok(());
@@ -2341,6 +2373,24 @@ mod tests {
     use super::*;
 
     use super::TEST_SESSION_LOCK as TEST_LOCK;
+
+    #[test]
+    fn busy_pane_commands_lists_only_this_windows_running_programs() {
+        let out = "sd-aaaa-bash-1 sleep\n\
+                   sd-aaaa-bash-2 bash\n\
+                   sd-aaaa-bash-3 -fish\n\
+                   sd-bbbb-bash-1 vim\n\
+                   sd-aaaa-bash-4 grok\n";
+        let ours = vec![
+            "sd-aaaa-bash-1".to_string(),
+            "sd-aaaa-bash-2".to_string(),
+            "sd-aaaa-bash-3".to_string(),
+            "sd-aaaa-bash-4".to_string(),
+        ];
+        assert_eq!(busy_pane_commands(out, &ours), vec!["sleep", "grok"]);
+        assert!(busy_pane_commands("", &ours).is_empty());
+        assert!(busy_pane_commands(out, &[]).is_empty());
+    }
 
     #[cfg(unix)]
     #[test]

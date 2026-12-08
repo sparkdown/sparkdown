@@ -585,7 +585,9 @@ describe('TerminalManager split grid', () => {
     await mgr.splitFocused('row');
     const started = api.terminalStart.mock.calls.map((c) => c[4]);
     const key = last(mem.saves)![0];
+    expect(mgr.sessionNames()).toEqual(started);
     const sessions = mgr.detachAll();
+    expect(mgr.sessionNames()).toEqual([]);
     expect(sessions).toEqual(started);
     expect(mgr.count).toBe(0);
     expect(mgr.hasPanes()).toBe(false);

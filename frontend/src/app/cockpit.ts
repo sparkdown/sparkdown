@@ -86,6 +86,11 @@ export class CockpitController {
     return this.terminals?.hasPanes() ?? false;
   }
 
+  /** This window's terminals' tmux sessions. */
+  terminalSessions(): string[] {
+    return this.terminals?.sessionNames() ?? [];
+  }
+
   /**
    * Local ↔ remote switch, before the backend switches machine: drop every
    * terminal pane of this window (their ptys close; tmux sessions are left

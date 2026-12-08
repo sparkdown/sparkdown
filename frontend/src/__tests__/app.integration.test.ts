@@ -59,6 +59,9 @@ vi.mock('../terminal', () => ({
     hasPanes() {
       return terminalStub.sessions.length > 0;
     }
+    sessionNames() {
+      return [...terminalStub.sessions];
+    }
     detachAll() {
       const s = terminalStub.sessions;
       terminalStub.sessions = [];
@@ -85,6 +88,7 @@ vi.mock('../terminal', () => ({
 }));
 
 import { folderSessions,
+  remoteBusy,
   windowStatus,
   vfs,
   directories,
@@ -1599,6 +1603,41 @@ describe('App integration', () => {
         const lastKill = invokeCalls.lastIndexOf(kills[kills.length - 1]);
         expect(lastKill).toBeLessThan(idx('remote_disconnect'));
         expect(idx('tmux_kill_local_window_sessions')).toBe(-1);
+        expect(remote.session).toBeNull();
+      });
+
+      it('remote → local with a program running on the host: asks, and Cancel keeps the host and its terminals', async () => {
+        directories.add('/docs');
+        terminalStub.sessions = [];
+        terminalStub.detached = [];
+        const app = await startWithRemote();
+        await app.openFolder(REMOTE_ROOT);
+        emitTauriEvent(MENU.TOGGLE_TERMINAL);
+        await waitFor(() => terminalStub.sessions.length === 1 && !panelHidden());
+        terminalStub.sessions = ['sd-1111bbbb-bash-1'];
+        remoteBusy.commands = ['sleep'];
+        messageLog.length = 0;
+        invokeCalls.length = 0;
+        dialogResponses.ask.push(false);
+
+        await app.openFolder('/docs');
+        await flush();
+        const probe = invokeCalls.find((c) => c.cmd === 'tmux_remote_busy');
+        expect(probe?.args?.sessions).toEqual(['sd-1111bbbb-bash-1']);
+        expect(messageLog.some((m) => m.includes('• sleep') && m.includes('Open it and stop them?'))).toBe(true);
+        expect(remote.session?.host).toBe('dev');
+        expect(idx('remote_disconnect')).toBe(-1);
+        expect(invokeCalls.filter((c) => c.cmd === 'tmux_kill_session')).toEqual([]);
+        expect(terminalStub.detached).toEqual([]);
+
+        // The host can't be asked: say so, and Close Terminals goes ahead.
+        remoteBusy.commands = [];
+        remoteBusy.error = 'ssh: timed out';
+        messageLog.length = 0;
+        dialogResponses.ask.push(true);
+        await app.openFolder('/docs');
+        await waitFor(() => terminalStub.detached.length === 1);
+        expect(messageLog.some((m) => m.includes("Couldn't check this window's terminals"))).toBe(true);
         expect(remote.session).toBeNull();
       });
 

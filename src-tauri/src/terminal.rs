@@ -1362,6 +1362,26 @@ fn tmux_kill_session_impl(session: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A window leaving its remote folder: the programs still running in these
+/// tmux sessions on its host, so the switch can ask before it stops them.
+#[tauri::command]
+pub async fn tmux_remote_busy(
+    webview_window: tauri::WebviewWindow,
+    sessions: Vec<String>,
+) -> Result<Vec<String>, String> {
+    for s in &sessions {
+        validate_own_session(s)?;
+    }
+    crate::windows::spawn_scoped(webview_window.label().to_string(), move || {
+        if !crate::remote::is_active() {
+            return Ok(vec![]);
+        }
+        crate::remote::tmux_busy_commands(&sessions)
+    })
+    .await
+    .map_err(|e| format!("tmux_remote_busy task failed: {e}"))?
+}
+
 /// A window switching from its local folder to a remote one: stop the local
 /// tmux sessions this window started (and only those), on this machine,
 /// whatever the window's routing says by now. The webview has already

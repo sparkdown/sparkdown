@@ -1717,6 +1717,11 @@ export class TerminalManager {
    * Returns the panes' tmux sessions. No onEmpty: the cockpit decides what
    * the drawer does next.
    */
+  /** The panes' tmux sessions. */
+  sessionNames(): string[] {
+    return [...this.panes.values()].flatMap((p) => (p.sessionName ? [p.sessionName] : []));
+  }
+
   detachAll(): string[] {
     const sessions: string[] = [];
     for (const [id, pane] of this.panes) {

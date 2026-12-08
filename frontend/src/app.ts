@@ -760,6 +760,16 @@ export class App {
   private async confirmTerminalsForOriginSwitch(): Promise<boolean> {
     if (!this.cockpit.hasTerminals()) return true;
     const status = await quitStatusOrUnchecked(api.windowCloseStatus());
+    // The core checks local terminals only; on a host, ask its tmux.
+    const sessions = this.cockpit.terminalSessions();
+    if (sessions.length && (await api.remoteSession().catch(() => null))) {
+      try {
+        const running = await api.tmuxRemoteBusy(sessions);
+        for (const command of running) status.busy.push({ window: '', command, keeps_running: false });
+      } catch (e) {
+        status.busy.push({ window: '', command: '', keeps_running: false, unchecked: String(e) });
+      }
+    }
     const text = originSwitchConfirmText(status);
     if (!text) return true;
     try {

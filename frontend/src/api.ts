@@ -277,6 +277,7 @@ export const api = {
     invoke<void>("tmux_kill_session", { session }),
   /** The local tmux sessions this window started, stopped on this machine
    *  (a window that just switched to a remote folder). */
+  tmuxRemoteBusy: (sessions: string[]) => invoke<string[]>("tmux_remote_busy", { sessions }),
   tmuxKillLocalWindowSessions: () =>
     invoke<string[]>("tmux_kill_local_window_sessions"),
   terminalWrite: (id: string, data: string) =>
