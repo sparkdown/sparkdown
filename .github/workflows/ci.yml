@@ -59,6 +59,22 @@ jobs:
             sleep 15
           done
 
+  release-notes:
+    name: Release notes (CHANGELOG Highlights)
+    # Every CHANGELOG entry opens with Highlights; the release body, the
+    # latest.json notes and the What's new page are made from them
+    # (scripts/release-notes.py).
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check CHANGELOG.md
+        run: python3 scripts/release-notes.py --check
+      - name: Script tests
+        run: bash scripts/tests/release-notes.sh
+
   rust:
     name: Rust (fmt, clippy, tests) — Linux
     runs-on: ubuntu-latest

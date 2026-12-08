@@ -36,7 +36,10 @@ Then, in the PR itself:
 
 - [ ] **CHANGELOG**: add a line under Unreleased (the top `## [x.y.z] — unreleased`
       section of [CHANGELOG.md](CHANGELOG.md)) for user-visible changes. Write it
-      for users, one line, with the PR number in parentheses.
+      for users, one line, with the PR number in parentheses. If the change is
+      one of the release's main points, update its `### Highlights` too (3 to 5
+      plain-language bullets, plus an optional `**Before you update:**` line).
+      `python3 scripts/release-notes.py --check` checks every entry.
 
 ## Testing expectations
 

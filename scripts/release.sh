@@ -2,11 +2,20 @@
 # Cut a SparkDown release from this machine (macOS builds are local-only;
 # CI covers tests/lints but has no macOS runners by design).
 #
-# Usage: bash scripts/release.sh <version> [--notes "release notes markdown"]
-#        bash scripts/release.sh <version> --manifest-only [--notes "..."]
-# Example: bash scripts/release.sh 0.2.0 --notes "$(cat /tmp/notes.md)"
-#          bash scripts/release.sh 0.3.1 --notes "$(cat docs/release-notes-0.3.1.md)"
-#          (keep docs/release-notes-<version>.md in step with CHANGELOG.md)
+# Usage: bash scripts/release.sh <version> [--notes "release body markdown"]
+#        bash scripts/release.sh <version> --manifest-only
+# Example: bash scripts/release.sh 0.4.9
+#
+# Release notes come from the version's entry in CHANGELOG.md, which opens
+# with a Highlights section (scripts/release-notes.py checks it first):
+#   - the GitHub release body: `release-notes.py <version> body` (Highlights,
+#     then all changes). --notes replaces the body only.
+#   - latest.json `notes` (the app's update prompt):
+#     `release-notes.py <version> latest` (Highlights only).
+#   - the What's new entry on sparkdown.dev, in the website PR after the
+#     release: `release-notes.py <version> whats-new website/whats-new/index.html`.
+# The entry's date is the release date in America/Chicago; the script warns
+# when it is not today's date there.
 #
 # Steps: verify clean tree on main -> load the updater signing key -> run full
 # test suite -> bump versions (tauri.conf.json, Cargo.toml, package.json) ->
@@ -58,6 +67,21 @@ done
 if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "error: version must be semver (X.Y.Z), got '$VERSION'" >&2
   exit 1
+fi
+
+# Release notes from CHANGELOG.md (see the header). Fails here, before any
+# build, when the version's entry is missing or has no valid Highlights.
+MANIFEST_NOTES=$(python3 scripts/release-notes.py "$VERSION" latest) || {
+  echo "error: CHANGELOG.md needs a $VERSION entry that opens with ### Highlights (3 to 5 bullets)" >&2
+  exit 1
+}
+if [ -z "$NOTES" ]; then
+  NOTES=$(python3 scripts/release-notes.py "$VERSION" body)
+fi
+NOTES_DATE=$(python3 scripts/release-notes.py "$VERSION" date)
+TODAY_CT=$(TZ=America/Chicago date +%F)
+if [ "$NOTES_DATE" != "$TODAY_CT" ]; then
+  echo "WARNING: CHANGELOG.md dates $VERSION $NOTES_DATE; today in America/Chicago is $TODAY_CT." >&2
 fi
 
 MAC_TGZ_ASSET="SparkDown_${VERSION}_aarch64.app.tar.gz"
@@ -115,7 +139,7 @@ publish_manifest() {
   # written without sizes (the app then shows MB and skips the length check).
   gh release view "v$VERSION" --repo "$REPO" --json assets > "$tmp/assets.json" 2>/dev/null \
     || echo '{"assets":[]}' > "$tmp/assets.json"
-  local notes="${NOTES:-See https://github.com/$REPO/releases/tag/v$VERSION}"
+  local notes="$MANIFEST_NOTES"
   python3 - "$tmp" "$VERSION" "$REPO" "$notes" "$MAC_TGZ_ASSET" "$APPIMAGE_ASSET" \
     "${MAC_TGZ_LOCAL_SIZE:-}" "$WINDOWS_ASSET" <<'PY' || { rm -rf "$tmp"; return 1; }
 import json, os, sys, datetime
@@ -281,11 +305,7 @@ git push origin "v$VERSION"
 
 echo "==> Creating GitHub release"
 ASSETS_MAC=("$DMG" "$UPLOAD_DIR/$MAC_TGZ_ASSET" "$UPLOAD_DIR/$MAC_TGZ_ASSET.sig")
-if [ -n "$NOTES" ]; then
-  gh release create "v$VERSION" "${ASSETS_MAC[@]}" --title "SparkDown v$VERSION" --notes "$NOTES"
-else
-  gh release create "v$VERSION" "${ASSETS_MAC[@]}" --title "SparkDown v$VERSION" --generate-notes
-fi
+gh release create "v$VERSION" "${ASSETS_MAC[@]}" --title "SparkDown v$VERSION" --notes "$NOTES"
 rm -rf "$UPLOAD_DIR"
 
 # The tag push triggers the Linux package workflow, which builds the .deb +

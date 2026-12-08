@@ -239,7 +239,7 @@ website/                    # Landing page (static HTML)
 
 `frontend/src/types/` is generated from the Rust structs by [`ts-rs`](https://github.com/Aleph-Alpha/ts-rs) when `cargo test` runs in `src-tauri/`. Edit the Rust side.
 
-Platform notes: [docs/omarchy.md](docs/omarchy.md) (Linux), [docs/windows.md](docs/windows.md) (Windows preview). Release notes drafts used by `scripts/release.sh` live under `docs/release-notes-*.md`.
+Platform notes: [docs/omarchy.md](docs/omarchy.md) (Linux), [docs/windows.md](docs/windows.md) (Windows preview). Release notes come from each version's Highlights in [CHANGELOG.md](CHANGELOG.md), through `scripts/release-notes.py` (older drafts live under `docs/release-notes-*.md`).
 
 ## Size comparison
 

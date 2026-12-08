@@ -52,7 +52,10 @@ Each `<img>` hides its figure if the file fails to load (`onerror`).
   Reading | Full toggle)
 - `whats-new/index.html`: the What's new page, one entry per release. Date each
   entry with the release date in America/Chicago (Central Time), as in
-  CHANGELOG.md, not the UTC date on GitHub.
+  CHANGELOG.md, not the UTC date on GitHub. Entries are made from the
+  version's Highlights in CHANGELOG.md:
+  `python3 scripts/release-notes.py <version> whats-new website/whats-new/index.html`
+  adds the entry (or replaces it after a CHANGELOG edit), newest first.
 - `assets/logo.svg`: bolt mark, also the favicon
 - `assets/demo.js`, `assets/demo.css`: the two animated demos (hero view
   modes + terminal grid; the review loop). Mini app windows built from the

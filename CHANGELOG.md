@@ -5,7 +5,48 @@ All notable user-visible changes to SparkDown. The format follows
 [Semantic Versioning](https://semver.org/). Numbers in parentheses are pull
 requests.
 
-## [0.4.8] — 2026-11-30
+Each version opens with **Highlights**: three to five bullets in plain
+language, then an optional **Before you update:** line for anything users
+must do first. The GitHub release, the notes in the app's update prompt and
+the What's new page on sparkdown.dev are made from that section by
+`scripts/release-notes.py`. Dates are the release date in America/Chicago
+(Central Time).
+
+## [0.4.9] — 2026-12-07
+
+### Highlights
+
+- **Update prompt:** when an update is ready, What's new shows its highlights and a link to the full release notes, so you can decide before you install it.
+- **Agents on remote hosts:** once you install SparkDown's tools for an agent on a host, its chip starts the agent without asking again, also after you reopen the window or restart SparkDown. When the install fails, SparkDown says why.
+- **Files in new nested folders** show up in the explorer, for example after `mkdir -p notes/2026/december` in a terminal, both when you open the folder and while it's open.
+- **Up-to-date parts:** newer versions of the editor, the Markdown, Mermaid and HTML libraries behind the preview, and the file-watching library.
+
+### Added
+
+- **Update prompt:** the update chip in the status bar has a **What's new** button. It opens a short, scrollable list of the new version's highlights, a **Full release notes** link that opens that version's GitHub release in your browser, and the same choices as the chip (Install & Restart, or Download, and Later). **Check for Updates…** opens it right away when it finds an update. The notes are shown as plain text.
+- **Release notes:** every version in this changelog opens with Highlights, and the GitHub release, the update prompt and the What's new page on sparkdown.dev are made from them.
+
+### Fixed
+
+- **Agents on remote hosts:** **Install** in the "Give … SparkDown's tools?" prompt, and in Settings → Agents, ran on this computer instead of the host when the remote folder was open in any window but the first one. The prompt then came back on every chip click. It now installs on the host. When the agent reports success but its config file on the host still doesn't list SparkDown, the prompt shows a message that names the file and the host.
+- **Explorer:** files inside a folder created together with its parent (`mkdir -p docs/new`) could stay hidden, and later changes in that folder were missed. They now show up, both when a folder is first opened and while it's open.
+- **Settings → Agents:** **Remove** for an agent also runs on the host when the remote folder is open in another window.
+
+### Changed
+
+- **File watching** uses notify 9.
+- **Libraries:** CodeMirror 6.44 (editor), marked 18.4, Mermaid 12.4.1, DOMPurify 3.5.1 and Vite 8.4.1. In the app's Rust side, interprocess 2.4.11 and sha2 0.11.3. The test suite uses serial_test 4, and the release workflows use newer GitHub Actions.
+
+## [0.4.8] — 2026-12-07
+
+### Highlights
+
+- **Remote folders over SSH** work better on hosts whose shell is fish, csh or tcsh, and in folders with unusual names.
+- **Terminals and agents:** tmux sessions keep running after you close a window, and an agent that can't start now says so.
+- **Git Changes view:** diffs refresh after Commit, Pull and Push, partial clones are handled, and a repo with its own network settings asks before Pull or Push.
+- **Preview, saving and updates** handle links, Mermaid diagrams and HTML styles more carefully, and update checks always offer the newest release.
+
+**Before you update:** if you open remote folders through a ProxyJump or ProxyCommand, add your key to ssh-agent first. SparkDown no longer asks for the passphrase on those hosts.
 
 ### Changed
 
@@ -44,6 +85,14 @@ requests.
 - **Remote folders:** on a host whose `readlink` has no `-f`, an image preview through a link to a file outside the folder is refused, as for files.
 
 ## [0.4.7] — 2026-11-26
+
+### Highlights
+
+- **Replace across files:** Search in files can now replace text in many files at once. A preview shows each change before and after, you can leave out files or single matches, and Undo replace puts the whole batch back.
+- **Wiki links:** `[[Note]]` links between notes, which open the note or create it if it doesn't exist yet, and a list of the notes that link to the one you have open.
+- **Writing and reading:** paste or drop images into a document, export it to PDF, and use Focus mode to hide everything but the document.
+- **Changes view:** switch between inline and side-by-side diffs, stage or unstage one hunk at a time, and accept ours or theirs for conflicted files.
+- **Your own commands:** add custom commands to the command palette and run commands when you save, both set up in your own SparkDown config.
 
 ### Added
 
@@ -85,6 +134,14 @@ requests.
 
 ## [0.4.6] — 2026-11-23
 
+### Highlights
+
+- **Search in files** uses a smaller regex engine, so the Linux download is about 1 MB smaller. In regex mode, `\p{…}` classes are no longer supported.
+- **Updates** never offer a version older than one SparkDown has already seen, and a check that fails is retried at the next launch.
+- **Git:** Commit and Discard also ask before running commands from a repository's own settings, and one Run anyway covers Pull, Push, Commit and Discard.
+- **Downloads:** every release lists checksums for all its files, and the Linux install script checks the download before installing it.
+- **Terminal notifications** no longer bring the window to the front.
+
 ### Changed
 
 - **Search in files** uses a smaller regex engine, which makes the Linux download about 1 MB smaller. Case-insensitive search still matches accented letters (`são` finds `SÃO` and `São`, but not `sao`), and `\w`, `\d`, `\s` still cover non-ASCII text. A `\b` at the very start or end of a pattern, next to a letter, also knows accented letters (`\bção` does not match inside `ação`). In regex mode, `\p{…}` classes are no longer supported (the search shows "Unicode classes like \p{..} aren't supported"), and a `\b` or `\B` anywhere else in a pattern treats only ASCII letters as word characters.
@@ -109,6 +166,14 @@ requests.
 - `worker/query-counts.ts` builds valid Analytics Engine SQL.
 
 ## [0.4.5] — 2026-11-21
+
+### Highlights
+
+- **Send Feedback…** in the Help menu opens a feedback form on GitHub, filled in with your app version and OS.
+- **Regex search in files:** a `.*` toggle in the Search sidebar.
+- **Terminal notifications** when an agent CLI waits for your input and the window is not focused.
+- **Faster terminals and preview:** terminals draw with the GPU when they can, code highlighting loads only the languages a document uses, and the window no longer flashes blank at launch.
+- **Update checks** go through sparkdown.dev with GitHub as a fallback, and can be turned off in Settings.
 
 ### New
 
@@ -136,6 +201,14 @@ requests.
 - A window is shown only if it is still hidden, and focus is recorded when it is shown, so a later timeout does not raise a window over one that already has focus.
 
 ## [0.4.4] — 2026-11-20
+
+### Highlights
+
+- **Diff view** shows invisible and direction-changing characters, and keeps file names with line breaks or tabs as they are.
+- **Terminal:** file paths in the output open with Ctrl+click (Cmd+click on macOS), like web links.
+- **Preview and agents** open linked files only inside the open folder. Files you open yourself work as before.
+- **Remote (SSH):** new hosts always show the fingerprint prompt, and SparkDown's own background connections no longer forward your SSH agent or X11.
+- **Settings:** one preference SparkDown can't read falls back to its default instead of resetting all of them.
 
 ### Improved
 
@@ -177,9 +250,14 @@ requests.
 - **Homebrew**: the cask's `sparkdown` command now points at where the app bundle actually keeps the launcher (`Contents/Resources/resources/bin/sparkdown`); an older cask entry is moved to it on the next release.
 
 ## [0.4.3] — 2026-11-13
-## [0.4.3] — 2026-11-13
 
-Fixes and reliability improvements on top of 0.4.2.
+### Highlights
+
+- **Diff view** handles invisible and bidirectional characters better.
+- **Search** is faster, including fuzzy file matching in large folders.
+- **Preview** stays in sync as you type: diagrams, code blocks and reference-style links update with the text.
+- **Git** diffs stop after 20 seconds and work the same locally and over SSH.
+- **Terminal:** a multi-line paste goes in as text instead of running line by line.
 
 ### Improved
 
@@ -209,6 +287,14 @@ Fixes and reliability improvements on top of 0.4.2.
 - **Agent tools on a remote (SSH) host** need Python 3 on that host. Terminals that were already open need to be reopened after this upgrade.
 
 ## [0.4.2] — 2026-11-09
+
+### Highlights
+
+- **Terminal:** a Find bar (Cmd+F on macOS, Ctrl+Shift+F on Windows and Linux), clickable links in the output, and a scrollback length you can set.
+- **`sparkdown` command** on macOS, Linux and Windows to open files and folders from your shell. The app can add it to your PATH.
+- **Git:** Pull merges a branch that has diverged, a background fetch keeps your branch status current, and Discard moves new files to the Trash instead of deleting them.
+
+### Notes
 
 Terminal, Git and command-line improvements on top of 0.4.1. Not in this
 release: the Hyprland work (#186), the WSL agent tools (#187) and the
