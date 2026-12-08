@@ -489,6 +489,7 @@ fn run_session(
     };
 
     let dirs = collect_watch_dirs(&root, &ign);
+    let mut late = Vec::new();
     if RECURSIVE_ROOT {
         if let Err(e) = notify::Watcher::watch(&mut watcher, &root, RecursiveMode::Recursive) {
             eprintln!("watch failed for {}: {e}", root.display());
@@ -496,8 +497,7 @@ fn run_session(
         }
         lock(&watched_dirs).extend(dirs);
     } else {
-        // The tree is being opened: nothing to report for late folders yet.
-        watch_dirs(&mut watcher, &dirs, &watched_dirs, &ign);
+        late = watch_dirs(&mut watcher, &dirs, &watched_dirs, &ign);
     }
 
     // Hold the watcher alive by parking it in shared state (dropping it
@@ -505,6 +505,10 @@ fn run_session(
     if let Err(stale) = park_if_current(&slot, &generation, my_gen, watcher) {
         drop(stale);
         return;
+    }
+    // The frontend may have listed the tree before these folders appeared.
+    if !late.is_empty() {
+        emit(late_dir_changes(late));
     }
     if RECURSIVE_ROOT {
         return;
