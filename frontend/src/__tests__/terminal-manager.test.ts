@@ -91,6 +91,15 @@ const observers = vi.hoisted(() => ({ callbacks: [] as (() => void)[] }));
 
 vi.mock('../api', () => ({ api }));
 
+/** This webview's label; null = outside Tauri (getCurrentWebviewWindow throws). */
+const win = vi.hoisted(() => ({ label: null as string | null }));
+vi.mock('@tauri-apps/api/webviewWindow', () => ({
+  getCurrentWebviewWindow: () => {
+    if (win.label === null) throw new Error('no Tauri window');
+    return { label: win.label };
+  },
+}));
+
 const dialog = vi.hoisted(() => ({
   ask: vi.fn(async (_msg: string, _opts?: unknown) => true),
 }));
@@ -239,6 +248,7 @@ const flush = async () => {
 };
 
 beforeEach(() => {
+  win.label = null;
   document.body.innerHTML = '';
   bus.handlers.clear();
   terms.all = [];
@@ -1880,5 +1890,67 @@ describe('TerminalPane wheel on tmux panes', () => {
     expect(plain.wheelHandler!(wheel(-50))).toBe(true);
     await flush();
     expect(api.tmuxWheel).not.toHaveBeenCalled();
+  });
+});
+
+describe('terminals of windows with no folder', () => {
+  /** A manager in window `label` with no folder; returns the prefixes it
+   *  listed and the session its first shell started under. */
+  async function noFolderWindow(label: string) {
+    win.label = label;
+    const listed: string[] = [];
+    api.tmuxSessions.mockImplementation(async (prefix: string) => {
+      listed.push(prefix);
+      return [];
+    });
+    api.terminalStart.mockClear();
+    const { mgr } = makeManager({ tmux: true });
+    mgr.setCwd(null);
+    await mgr.restoreOrCreate();
+    return { listed, started: api.terminalStart.mock.calls[0]?.[4] ?? null };
+  }
+
+  it('each window gets its own tmux session prefix, not a shared sd-none', async () => {
+    const a = await noFolderWindow('w-a');
+    const b = await noFolderWindow('w-b');
+    expect(a.started).toMatch(/^sd-[0-9a-f]{8}-bash-1$/);
+    expect(b.started).toMatch(/^sd-[0-9a-f]{8}-bash-1$/);
+    const prefixOf = (s: string | null) => s!.replace(/bash-1$/, '');
+    expect(prefixOf(a.started)).not.toBe(prefixOf(b.started));
+    // Neither looks at the other's sessions, nor at the old shared ones.
+    expect(a.listed).toEqual([prefixOf(a.started)]);
+    expect(b.listed).toEqual([prefixOf(b.started)]);
+    // The same window comes back to the same prefix (reattach after restart).
+    const again = await noFolderWindow('w-a');
+    expect(again.started).toBe(a.started);
+  });
+
+  it('the first window also picks up sessions left under sd-none, once', async () => {
+    win.label = 'main';
+    api.tmuxSessions.mockImplementation(async (prefix: string) =>
+      prefix === 'sd-none-' ? ['sd-none-bash-2'] : [],
+    );
+    api.terminalStart.mockClear();
+    const { mgr } = makeManager({ tmux: true });
+    mgr.setCwd(null);
+    await mgr.restoreOrCreate();
+    expect(api.terminalStart.mock.calls.map((c) => c[4])).toEqual(['sd-none-bash-2']);
+    // A new terminal starts under the window's own prefix.
+    await mgr.splitFocused('row');
+    expect(last(api.terminalStart.mock.calls)![4]).toMatch(/^sd-[0-9a-f]{8}-bash-3$/);
+  });
+
+  it('a folder keeps one prefix whichever window opens it', async () => {
+    const prefixes: string[] = [];
+    api.tmuxSessions.mockImplementation(async (prefix: string) => {
+      prefixes.push(prefix);
+      return [];
+    });
+    for (const label of ['w-a', 'w-b']) {
+      win.label = label;
+      const { mgr } = makeManager({ tmux: true, cwd: '/w' });
+      await mgr.restoreOrCreate();
+    }
+    expect(prefixes[0]).toBe(prefixes[1]);
   });
 });

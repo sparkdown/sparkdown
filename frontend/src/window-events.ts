@@ -17,6 +17,11 @@ import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 
 export type { EventCallback, UnlistenFn };
 
+/** This webview window's label; null outside Tauri (tests). */
+export function currentWindowLabel(): string | null {
+  return currentLabel();
+}
+
 function currentLabel(): string | null {
   try {
     return getCurrentWebviewWindow().label;

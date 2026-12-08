@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest';
-import { sessionTail } from '../terminal';
+import { sessionPrefixFor, sessionTail } from '../terminal';
 
 describe('sessionTail', () => {
   it('cuts this workspace prefix', () => {
@@ -13,5 +13,20 @@ describe('sessionTail', () => {
   });
   it('leaves other names alone', () => {
     expect(sessionTail('work', 'sd-54d69607-')).toBe('work');
+  });
+});
+
+describe('sessionPrefixFor', () => {
+  it('one prefix per folder, one per window with no folder', () => {
+    expect(sessionPrefixFor('/w', 'w-a')).toBe(sessionPrefixFor('/w', 'w-b'));
+    const a = sessionPrefixFor(null, 'w-a');
+    const b = sessionPrefixFor(null, 'w-b');
+    expect(a).not.toBe(b);
+    expect(a).not.toBe('sd-none-');
+    expect(a).toMatch(/^sd-[0-9a-f]{8}-$/);
+    // sessionTail reads either back.
+    expect(sessionTail(`${a}zsh-2`, sessionPrefixFor('/w', 'w-a'))).toBe('zsh-2');
+    // Outside Tauri there is no window label.
+    expect(sessionPrefixFor(null, null)).toBe('sd-none-');
   });
 });

@@ -3,7 +3,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
 import { loadWebglRenderer } from './terminal-output';
 import { OffscreenOutput, watchInView } from './terminal-offscreen';
-import { listen, type UnlistenFn } from './window-events';
+import { currentWindowLabel, listen, type UnlistenFn } from './window-events';
 import { ask } from '@tauri-apps/plugin-dialog';
 import { api, type RemoteSession } from './api';
 import { shortcutFor, terminalPaneAction, terminalPassesToApp, type TerminalPaneAction } from './shortcuts';
@@ -1110,6 +1110,21 @@ function hashKey(path: string): string {
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
+/** Sessions of no-folder windows before each window had its own prefix. */
+const SHARED_NO_FOLDER_PREFIX = 'sd-none-';
+
+/**
+ * tmux session-name prefix for a window's terminals. With a folder: one per
+ * folder, so its sessions are reattached wherever it opens next. With no
+ * folder: one per window. Every no-folder window used `sd-none-`, so a second
+ * one reattached the first one's sessions and both showed the same shells.
+ * Outside Tauri (no window label) it stays `sd-none-`.
+ */
+export function sessionPrefixFor(cwd: string | null, windowLabel: string | null): string {
+  if (cwd) return `sd-${hashKey(cwd)}-`;
+  return windowLabel ? `sd-${hashKey(`window:${windowLabel}`)}-` : SHARED_NO_FOLDER_PREFIX;
+}
+
 function agentIconHtml(id: string, label: string): string {
   return (
     AGENT_ICONS[id] ??
@@ -1206,7 +1221,7 @@ export class TerminalManager {
   private nameCounters = new Map<string, number>();
   /** tmux session-name prefix for this workspace, so surviving sessions can
    *  be listed and reattached on the next launch (see restoreOrCreate). */
-  private sessionPrefix = 'sd-none-';
+  private sessionPrefix = sessionPrefixFor(null, currentWindowLabel());
   /** Whether to back terminals with tmux (user setting; on by default). When
    *  off, panes start as plain shells (no session name passed to the backend)
    *  and no reattach is attempted. Takes effect for terminals opened after the
@@ -1433,10 +1448,11 @@ export class TerminalManager {
           this.remote = null;
         });
     }
-    // Derive a stable, tmux-safe session prefix per workspace so surviving
-    // sessions are scoped to (and reattachable within) this folder. tmux
-    // forbids ':' and '.' in session names; a short hash sidesteps both.
-    this.sessionPrefix = `sd-${cwd ? hashKey(cwd) : 'none'}-`;
+    // Derive a stable session prefix that tmux accepts, per workspace (per window
+    // with no folder) so surviving sessions are scoped to (and reattachable
+    // within) it. tmux forbids ':' and '.' in session names; a short hash
+    // sidesteps both.
+    this.sessionPrefix = sessionPrefixFor(cwd, currentWindowLabel());
   }
 
   /** Where text typed before the first shell was up comes from (the drawer's
@@ -1508,11 +1524,18 @@ export class TerminalManager {
    *  session the core says this window started (#108). The core is the
    *  source of truth after a webview reload; webview memory is gone. */
   private async sessionsToRestore(): Promise<string[]> {
-    const [byPrefix, mine] = await Promise.all([
+    // The first window with no folder also picks up sessions left under the
+    // old shared no-folder prefix, once; it starts new ones under its own.
+    const shared =
+      !this.cwd && this.sessionPrefix !== SHARED_NO_FOLDER_PREFIX && currentWindowLabel() === 'main'
+        ? api.tmuxSessions(SHARED_NO_FOLDER_PREFIX).catch(() => [] as string[])
+        : Promise.resolve([] as string[]);
+    const [byPrefix, mine, old] = await Promise.all([
       api.tmuxSessions(this.sessionPrefix).catch(() => [] as string[]),
       (api.tmuxWindowSessions?.() ?? Promise.resolve([] as string[])).catch(() => [] as string[]),
+      shared,
     ]);
-    return [...new Set([...byPrefix, ...mine])];
+    return [...new Set([...byPrefix, ...mine, ...old])];
   }
 
   /** Recover shell, number and agent from a surviving session's encoded id,
