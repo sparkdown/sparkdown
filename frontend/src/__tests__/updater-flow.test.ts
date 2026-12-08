@@ -73,6 +73,7 @@ class Backend {
   installs: Deferred<void>[] = [];
   restartError: Error | null = null;
   notes: string | null = null;
+  version = '9.9.9';
   install: 'app' | 'manual' | 'package-manager' = 'app';
   opened: string[] = [];
 
@@ -88,7 +89,7 @@ class Backend {
           return { enabled: true, install: 'app', reason: null };
         case 'update_check':
           return {
-            version: '9.9.9',
+            version: this.version,
             notes: this.notes,
             install: this.install,
             reason: null,
@@ -286,12 +287,14 @@ describe('UpdateManager chip, end to end', () => {
     expect(be.count('update_install')).toBe(0);
     expect(host.beforeRestart).not.toHaveBeenCalled();
 
-    // Later, then a manual check brings the chip back without refetching.
+    // Later, then a manual check fetches again and brings the chip back;
+    // the same version keeps the verified download.
     click('Later');
     expect(hidden()).toBe(true);
     await mgr.check(true);
     expect(hidden()).toBe(false);
-    expect(be.count('update_check')).toBe(1);
+    expect(be.count('update_check')).toBe(2);
+    document.querySelector<HTMLElement>('.update-notes-overlay')?.remove();
 
     click('Install & Restart');
     await settle();
@@ -488,6 +491,64 @@ describe('UpdateManager release notes in the prompt', () => {
     expect(dialog()).toBeNull();
     expect(hidden()).toBe(false);
     expect(be.count('update_download')).toBe(0);
+  });
+
+  it('each manual check fetches again: changed notes refresh the dialog, a new version downloads again', async () => {
+    const be = new Backend();
+    be.notes = '## Highlights\n- first text';
+    const { host, prompts } = makeHost([]);
+    const mgr = new UpdateManager(host);
+    await mgr.check(true);
+    expect(document.querySelector('.update-notes-body')?.textContent).toContain('first text');
+
+    be.notes = '## Highlights\n- second text';
+    await mgr.check(true);
+    expect(be.count('update_check')).toBe(2);
+    expect(document.querySelectorAll('.update-notes-overlay')).toHaveLength(1);
+    expect(document.querySelector('.update-notes-body')?.textContent).toContain('second text');
+    expect(document.querySelector('.update-notes-body')?.textContent).not.toContain('first text');
+    document.querySelector<HTMLElement>('.update-notes-overlay')?.remove();
+
+    // Download 9.9.9, then cancel at the unsaved-changes prompt.
+    click('Install & Restart');
+    await settle();
+    be.downloads[0].resolve();
+    await settle();
+    prompts[0].resolve(false);
+    await settle();
+    // Same version again: the verified download is kept.
+    await mgr.check(true);
+    document.querySelector<HTMLElement>('.update-notes-overlay')?.remove();
+    // A newer version appears: it is downloaded, not the old file installed.
+    be.version = '9.9.10';
+    await mgr.check(true);
+    document.querySelector<HTMLElement>('.update-notes-overlay')?.remove();
+    expect(chipText()).toBe('Update 9.9.10 available');
+    click('Install & Restart');
+    await settle();
+    expect(be.count('update_download')).toBe(2);
+    be.downloads[1].resolve();
+    await settle();
+    prompts[1].resolve(false);
+    await settle();
+  });
+
+  it('a manual check that finds nothing any more drops the update', async () => {
+    const be = new Backend();
+    const { host } = makeHost([]);
+    const mgr = new UpdateManager(host);
+    await mgr.check(false);
+    expect(chipText()).toBe('Update 9.9.9 available');
+    invoke.mockImplementation(async (cmd: string) => {
+      be.log.push(cmd);
+      if (cmd === 'update_support') return { enabled: true, install: 'app', reason: null };
+      if (cmd === 'update_check') return null;
+      throw new Error(`unexpected command ${cmd}`);
+    });
+    await mgr.check(true);
+    expect(chipText()).toBe('SparkDown is up to date.');
+    await mgr.check(false);
+    expect(be.log.filter((c) => c === 'update_check')).toHaveLength(3);
   });
 
   it('a manual check that finds an update opens the dialog', async () => {

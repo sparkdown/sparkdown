@@ -182,16 +182,19 @@ describe('UpdateManager notice', () => {
     expect(host.saveConfig).toHaveBeenCalled();
   });
 
-  it('Later hides the chip; a manual check shows it again without refetching', async () => {
+  it('Later hides the chip; a manual check asks the server again and shows it', async () => {
     const be = backend();
     const mgr = new UpdateManager(makeHost());
     await mgr.check(false);
     click('Later');
     expect(chip()?.classList.contains('hidden')).toBe(true);
 
+    // The automatic check keeps what it found; a manual one fetches again.
+    await mgr.check(false);
+    expect(be.log.filter((c) => c === 'update_check')).toHaveLength(1);
     await mgr.check(true);
     expect(chip()?.classList.contains('hidden')).toBe(false);
-    expect(be.log.filter((c) => c === 'update_check')).toHaveLength(1);
+    expect(be.log.filter((c) => c === 'update_check')).toHaveLength(2);
   });
 
   it('stays silent on an automatic check with no update, reports it on a manual one', async () => {

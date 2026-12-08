@@ -141,14 +141,10 @@ export class UpdateManager {
       }
       return;
     }
-    if (this.update) {
-      // Already found (the chip may have been dismissed with Later).
-      if (manual) {
-        this.showAvailable();
-        this.showNotes();
-      }
-      return;
-    }
+    // The automatic check keeps an update it already found (the chip may
+    // have been dismissed with Later). A manual check always asks the server
+    // again, so a newer version or changed notes show without a restart.
+    if (this.update && !manual) return;
     this.busy = true;
     if (manual) this.showChip('Checking for updates…', []);
     try {
@@ -168,9 +164,13 @@ export class UpdateManager {
       this.host.config.last_update_check_ms = Date.now();
       this.host.saveConfig();
       if (!update) {
+        this.update = null;
+        this.downloaded = false;
         if (manual) this.showChip('SparkDown is up to date.', [], INFO_HIDE_MS);
         return;
       }
+      // Another version than the one downloaded: download it again.
+      if (this.update?.version !== update.version) this.downloaded = false;
       this.update = update;
       this.showAvailable();
       if (manual) this.showNotes();
