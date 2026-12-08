@@ -59,6 +59,44 @@ jobs:
             sleep 15
           done
 
+  worker:
+    name: Update server (npm ci, tests, build, audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.22.2"
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+      # npm ci refuses a lockfile that is out of step with package.json for
+      # this npm (10.9); a lockfile written by a newer npm once was.
+      - run: npm ci
+      - name: Unit tests
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: Dependency audit
+        run: |
+          set -euo pipefail
+          attempt=1
+          max=3
+          until npm audit --audit-level=high; do
+            status=$?
+            if [ "$attempt" -ge "$max" ]; then
+              exit "$status"
+            fi
+            echo "npm audit failed (exit $status); retry $attempt/$max in 15s"
+            attempt=$((attempt + 1))
+            sleep 15
+          done
+
   release-notes:
     name: Release notes (CHANGELOG Highlights)
     # Every CHANGELOG entry opens with Highlights; the release body, the
