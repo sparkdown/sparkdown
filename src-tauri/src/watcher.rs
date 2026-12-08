@@ -33,7 +33,13 @@
 //! each restart). There we watch the root Recursive and drop ignored paths in
 //! the callback.
 //!
-//! Locking rules (notify 8): `watch()` must never run on the watcher's own
+//! A directory's subfolders are listed again right after its watch is added.
+//! `mkdir -p docs/new` reports only `docs` to the root watch; if `new` appears
+//! after `docs` was listed but before `docs` had its own watch, no event ever
+//! names it. The second listing finds it, watches it, and reports it as
+//! created.
+//!
+//! Locking rules (notify 8 and 9): `watch()` must never run on the watcher's own
 //! event thread (inotify waits for a reply from that thread; FSEvents stops
 //! the busy run loop), and `watched_dirs` is never held across `watch()`. The
 //! event callback therefore only *queues* new directories; a registrar thread
@@ -316,23 +322,71 @@ fn process_event(
     (changes, new_dirs)
 }
 
-/// Add a NonRecursive watch for each dir not yet watched. The set is locked
-/// per lookup / insert only, never across `watch()` (see module docs).
+/// Add a NonRecursive watch for each dir not yet watched, then list each
+/// newly watched dir again and watch the subfolders that showed up meanwhile
+/// (see module docs). Returns those late subfolders: no event reported them,
+/// so the caller can. The set is locked per lookup / insert only, never
+/// across `watch()` (see module docs).
 fn watch_dirs(
     watcher: &mut impl notify::Watcher,
     dirs: &[PathBuf],
     watched_dirs: &Mutex<HashSet<PathBuf>>,
-) {
-    for dir in dirs {
-        if lock(watched_dirs).contains(dir) {
+    ign: &Ignorer,
+) -> Vec<PathBuf> {
+    let mut queue: Vec<PathBuf> = dirs.iter().rev().cloned().collect();
+    let mut known: HashSet<PathBuf> = dirs.iter().cloned().collect();
+    let mut late = Vec::new();
+    while let Some(dir) = queue.pop() {
+        if lock(watched_dirs).contains(&dir) {
             continue;
         }
-        if let Err(e) = watcher.watch(dir, RecursiveMode::NonRecursive) {
+        if let Err(e) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
             eprintln!("watch failed for {}: {e}", dir.display());
-        } else if is_real_dir(dir) {
-            lock(watched_dirs).insert(dir.clone());
+            continue;
+        }
+        if !is_real_dir(&dir) {
+            continue;
+        }
+        lock(watched_dirs).insert(dir.clone());
+        for child in child_watch_dirs(&dir, ign) {
+            if known.insert(child.clone()) && !lock(watched_dirs).contains(&child) {
+                late.push(child.clone());
+                queue.push(child);
+            }
         }
     }
+    late
+}
+
+/// Direct subfolders of `dir` that should get a watch (same filters as
+/// [`collect_watch_dirs`]).
+fn child_watch_dirs(dir: &Path, ign: &Ignorer) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let rules = ign.rules_for_dir(dir);
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+                && !ignored_dir_name(&entry.file_name().to_string_lossy())
+        })
+        .map(|entry| entry.path())
+        .filter(|path| !rules.is_ignored(path, true))
+        .collect()
+}
+
+/// Changes for directories that `watch_dirs` found late.
+fn late_dir_changes(late: Vec<PathBuf>) -> Vec<FsChange> {
+    late.into_iter()
+        .map(|dir| FsChange {
+            path: dir.to_string_lossy().into_owned(),
+            kind: "create".to_string(),
+            ignored: false,
+        })
+        .collect()
 }
 
 /// Park `watcher` in `slot` only if session `my_gen` is still current.
@@ -358,7 +412,7 @@ fn park_if_current<W>(
 fn start_session(
     state: &WatcherState,
     root: PathBuf,
-    emit: impl Fn(Vec<FsChange>) + Send + 'static,
+    emit: impl Fn(Vec<FsChange>) + Send + Sync + 'static,
 ) {
     let (my_gen, old) = {
         let mut guard = lock(&state.watcher);
@@ -389,8 +443,10 @@ fn run_session(
     generation: Arc<AtomicU64>,
     my_gen: u64,
     root: PathBuf,
-    emit: impl Fn(Vec<FsChange>) + Send + 'static,
+    emit: impl Fn(Vec<FsChange>) + Send + Sync + 'static,
 ) {
+    let emit = Arc::new(emit);
+    let emit_for_events = emit.clone();
     let watched_dirs: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
     let (dir_tx, dir_rx) = mpsc::channel::<Vec<PathBuf>>();
     let ign = Arc::new(Ignorer::new(&root));
@@ -420,7 +476,7 @@ fn run_session(
             }
         }
         if !changes.is_empty() {
-            emit(changes);
+            emit_for_events(changes);
         }
     });
 
@@ -440,7 +496,8 @@ fn run_session(
         }
         lock(&watched_dirs).extend(dirs);
     } else {
-        watch_dirs(&mut watcher, &dirs, &watched_dirs);
+        // The tree is being opened: nothing to report for late folders yet.
+        watch_dirs(&mut watcher, &dirs, &watched_dirs, &ign);
     }
 
     // Hold the watcher alive by parking it in shared state (dropping it
@@ -458,12 +515,17 @@ fn run_session(
     loop {
         match dir_rx.recv_timeout(REGISTRAR_POLL) {
             Ok(new_dirs) => {
-                let mut guard = lock(&slot);
-                if generation.load(Ordering::SeqCst) != my_gen {
-                    break;
+                let late = {
+                    let mut guard = lock(&slot);
+                    if generation.load(Ordering::SeqCst) != my_gen {
+                        break;
+                    }
+                    let Some(watcher) = guard.as_mut() else { break };
+                    watch_dirs(watcher, &new_dirs, &watched_dirs, &ign)
+                };
+                if !late.is_empty() && generation.load(Ordering::SeqCst) == my_gen {
+                    emit(late_dir_changes(late));
                 }
-                let Some(watcher) = guard.as_mut() else { break };
-                watch_dirs(watcher, &new_dirs, &watched_dirs);
             }
             Err(RecvTimeoutError::Timeout) => {
                 if generation.load(Ordering::SeqCst) != my_gen {
@@ -911,6 +973,63 @@ mod tests {
             let _ = tx.send(());
         });
         rx.recv_timeout(timeout).expect("watcher operation hung");
+    }
+
+    /// macOS watches the root Recursive and never calls `watch_dirs`.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn subfolder_created_before_its_parent_is_watched_gets_a_watch() {
+        // `mkdir -p docs/new` where `new` appears after `docs` was listed but
+        // before `docs` had its own watch: no event ever names `new`.
+        let dir = fs::canonicalize(test_tree("sparkdown_test_watch_late_subdir")).unwrap();
+        let ign = Ignorer::new(&dir);
+        let (tx, rx) = mpsc::channel::<notify::Event>();
+        let mut watcher = notify::recommended_watcher(move |r: notify::Result<notify::Event>| {
+            if let Ok(event) = r {
+                let _ = tx.send(event);
+            }
+        })
+        .unwrap();
+        let watched = Mutex::new(HashSet::new());
+        let late = watch_dirs(
+            &mut watcher,
+            &collect_watch_dirs(&dir, &ign),
+            &watched,
+            &ign,
+        );
+        assert!(late.is_empty());
+
+        let docs = dir.join("docs");
+        fs::create_dir(&docs).unwrap();
+        let queued = collect_unwatched_dirs(&docs, &lock(&watched), &ign);
+        assert_eq!(queued, vec![docs.clone()]);
+        let nested = docs.join("new");
+        fs::create_dir_all(nested.join("deeper")).unwrap();
+        fs::create_dir(nested.join("node_modules")).unwrap();
+
+        let mut late = watch_dirs(&mut watcher, &queued, &watched, &ign);
+        late.sort();
+        assert_eq!(late, vec![nested.clone(), nested.join("deeper")]);
+        assert!(lock(&watched).contains(&nested.join("deeper")));
+        assert!(!lock(&watched).contains(&nested.join("node_modules")));
+        let changes = late_dir_changes(late);
+        assert!(changes.iter().all(|c| c.kind == "create" && !c.ignored));
+
+        // The late watch delivers events.
+        let file = nested.join("deeper/a.md");
+        fs::write(&file, "x").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let event = rx
+                .recv_timeout(left)
+                .expect("no event from the late subfolder");
+            if event.paths.contains(&file) {
+                break;
+            }
+        }
+        drop(watcher);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
