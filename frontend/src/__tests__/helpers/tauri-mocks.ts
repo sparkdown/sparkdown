@@ -20,7 +20,11 @@ export const vfs = new Map<string, string>();
 export const remoteVfs = new Map<string, string>();
 /** Live remote session (null = local). `remote_connect` resolves `~` to
  *  `/home/u` so tests can predict the session path. */
-export const remote: { session: { host: string; path: string; home: string } | null } = {
+export const remote: {
+  session: { host: string; path: string; home: string } | null;
+  /** remote_connect fails with this message (null = it connects). */
+  connectError?: string | null;
+} = {
   session: null,
 };
 /** Paths `is_directory` reports as directories. */
@@ -162,6 +166,7 @@ export function resetTauriMocks(): void {
   for (const k of Object.keys(changePrints)) delete changePrints[k];
   remoteVfs.clear();
   remote.session = null;
+  remote.connectError = null;
   windowStatus.close = { busy: [], unsaved: [] };
   remoteBusy.commands = [];
   remoteBusy.error = null;
@@ -265,6 +270,7 @@ async function mockInvoke(cmd: string, args?: Record<string, unknown>): Promise<
       return;
     }
     case 'remote_connect': {
+      if (remote.connectError) throw new Error(remote.connectError);
       const raw = String(args?.path ?? '~');
       const path = raw === '~' ? '/home/u' : raw.replace(/^~\//, '/home/u/');
       remote.session = { host: String(args?.host), path, home: '/home/u' };

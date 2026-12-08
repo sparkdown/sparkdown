@@ -1789,6 +1789,40 @@ describe('App integration', () => {
         terminalStub.atRestore = null;
       });
 
+      it('a restored remote window whose reconnect fails starts no local terminal', async () => {
+        terminalStub.sessions = [];
+        terminalStub.detached = [];
+        remote.connectError = "SSH to 'dev' timed out after 30s; the connection may be half-open.";
+        setConfigOnDisk({
+          theme: 'system',
+          last_open_files: [],
+          recent_folders: [],
+          terminal_visible: true,
+          terminal_height: 200,
+          window_remote_folder: REMOTE_ROOT,
+        });
+        document.body.innerHTML = APP_SHELL;
+        const app = new App();
+        liveApps.push(app);
+        installRemoteSessions(app);
+        let restores = 0;
+        terminalStub.atRestore = () => {
+          restores++;
+        };
+        messageLog.length = 0;
+        await app.init();
+        await waitFor(() => messageLog.some((m) => m.includes('Could not open remote folder')));
+        for (let i = 0; i < 10; i++) await flush();
+        expect(remote.session).toBeNull();
+        expect(restores).toBe(0);
+        expect(terminalStub.sessions).toEqual([]);
+        expect(panelHidden()).toBe(true);
+        // The window is no longer listed under the remote folder.
+        const folders = invokeCalls.filter((c) => c.cmd === 'window_set_folder');
+        expect(folders[folders.length - 1]?.args).toEqual({ folder: null, display: null });
+        terminalStub.atRestore = null;
+      });
+
       it('a running program: Cancel keeps the terminals and stays local', async () => {
         directories.add('/repo');
         terminalStub.sessions = [];

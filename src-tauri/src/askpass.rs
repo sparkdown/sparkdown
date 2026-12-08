@@ -521,6 +521,10 @@ pub struct Broker {
     /// Held while the passphrase is looked up or asked for, so two
     /// connections never prompt at once.
     answering: Mutex<()>,
+    /// Number of passphrase dialogs open now (the provider is waiting on the
+    /// user). An ssh call's deadline does not run meanwhile, see
+    /// [`Broker::is_asking`].
+    asking: std::sync::atomic::AtomicUsize,
     /// Tests: make the peer check refuse every connection.
     #[cfg(test)]
     refuse_peers: std::sync::atomic::AtomicBool,
@@ -572,6 +576,7 @@ impl Broker {
             tickets: Mutex::new(HashMap::new()),
             pending: std::sync::atomic::AtomicUsize::new(0),
             answering: Mutex::new(()),
+            asking: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             refuse_peers: std::sync::atomic::AtomicBool::new(false),
             cancelled: std::sync::atomic::AtomicBool::new(false),
@@ -737,6 +742,13 @@ impl Broker {
         PendingGuard(self.clone())
     }
 
+    /// Whether the user is being asked for a passphrase right now. ssh
+    /// waits for the answer, so a deadline on the ssh call must stand still
+    /// meanwhile: a dialog left open for 30 s timed the connect out.
+    pub fn is_asking(&self) -> bool {
+        self.asking.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
     fn is_pending(&self) -> bool {
         self.pending.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
@@ -825,7 +837,18 @@ impl Broker {
                 cache.remove(key);
             }
         }
-        let got = (self.provider)(key, retry);
+        let got = {
+            struct Asking<'a>(&'a std::sync::atomic::AtomicUsize);
+            impl Drop for Asking<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            self.asking
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _asking = Asking(&self.asking);
+            (self.provider)(key, retry)
+        };
         match got {
             Some(pass) => {
                 if let Ok(mut cache) = self.cache.lock() {
@@ -1011,6 +1034,28 @@ mod tests {
         assert!(rx.try_recv().is_err(), "another window's answer is ignored");
         answer_from("w-a", 9_000_001, Some(Zeroizing::new("pw".into())));
         assert_eq!(rx.try_recv().unwrap().unwrap().as_str(), "pw");
+    }
+
+    #[test]
+    fn is_asking_only_while_the_dialog_waits_for_the_user() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel::<()>();
+        let answer_rx = Mutex::new(answer_rx);
+        let entered_tx = Mutex::new(entered_tx);
+        let provider: Provider = Arc::new(move |_k: &str, _r: bool| {
+            let _ = entered_tx.lock().unwrap().send(());
+            let _ = answer_rx.lock().unwrap().recv();
+            Some(Zeroizing::new("pw".to_string()))
+        });
+        let b = Broker::start(provider, PathBuf::from("/nonexistent-helper")).unwrap();
+        assert!(!b.is_asking());
+        let b2 = b.clone();
+        let t = std::thread::spawn(move || b2.passphrase_for("/k/id_ed25519"));
+        entered_rx.recv().unwrap();
+        assert!(b.is_asking(), "the dialog is open");
+        answer_tx.send(()).unwrap();
+        assert_eq!(t.join().unwrap().as_deref().map(|s| s.as_str()), Some("pw"));
+        assert!(!b.is_asking(), "answered");
     }
 
     #[test]

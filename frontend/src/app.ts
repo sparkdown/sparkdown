@@ -435,10 +435,19 @@ export class App {
     this.remoteHandler?.attach();
     if (remoteFolder) {
       void (async () => {
+        // Terminals come back only once the window is on its host: when the
+        // reconnect fails (the window stays on the welcome screen) a
+        // restore here would start a local shell in a remote window.
+        let connected = false;
         try {
           await this.openFolder(remoteFolder);
+          connected = (await api.remoteSession().catch(() => null)) !== null;
         } finally {
-          await this.cockpit.restore();
+          if (connected) await this.cockpit.restore();
+          // The core still lists the window under its remote folder (title,
+          // "open in window …" on the welcome screen) until told otherwise.
+          else if (this.ctx.workspaceRoot === null)
+            await api.windowSetFolder(null, null).catch(() => undefined);
         }
       })();
     }

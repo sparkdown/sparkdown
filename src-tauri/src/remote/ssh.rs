@@ -1077,10 +1077,23 @@ fn join_within<T>(h: JoinHandle<T>, until: Instant) -> Option<T> {
 /// thread would hang forever (and with it save and quit). Stdin, stdout and
 /// stderr each get their own thread; killing the child closes its pipe
 /// ends, so a blocked writer gets EPIPE and the readers get EOF.
+///
+/// `paused`: while it returns true the deadline stands still (ssh is waiting
+/// for the user to answer the key passphrase dialog).
+#[cfg(test)]
 fn run_with_deadline(
+    cmd: Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<ChildOutput, ExecError> {
+    run_with_deadline_paused(cmd, stdin, timeout, &|| false)
+}
+
+fn run_with_deadline_paused(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
+    paused: &dyn Fn() -> bool,
 ) -> Result<ChildOutput, ExecError> {
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -1089,7 +1102,7 @@ fn run_with_deadline(
     } else {
         cmd.stdin(Stdio::null());
     }
-    let deadline = Instant::now() + timeout;
+    let mut deadline = Instant::now() + timeout;
     let mut child = cmd.spawn().map_err(ExecError::Spawn)?;
     // Drain both pipes on their own threads: a payload larger than the pipe
     // buffer would otherwise deadlock the try_wait() poll below (the child
@@ -1141,11 +1154,17 @@ fn run_with_deadline(
             let _ = join_within(r, until);
         }
     }
+    let mut last = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if paused() {
+                    deadline += now - last;
+                }
+                last = now;
+                if now >= deadline {
                     // Kill the half-open ssh so a Wi-Fi drop can't freeze the
                     // UI; the helper threads unblock once the pipes close.
                     abandon(child, writer, [out_reader, err_reader]);
@@ -1284,7 +1303,10 @@ fn ssh_exec(host: &str, remote_cmd: &str, stdin: Option<&[u8]>) -> Result<SshRes
     } else {
         SSH_TIMEOUT
     };
-    let out = match run_with_deadline(cmd, stdin, timeout) {
+    // The deadline stands still while the user is asked for a passphrase.
+    let asking = crate::askpass::current();
+    let paused = || asking.as_ref().is_some_and(|b| b.is_asking());
+    let out = match run_with_deadline_paused(cmd, stdin, timeout, &paused) {
         Ok(out) => out,
         Err(ExecError::Spawn(e)) => return Err(format!("failed to run ssh: {e}")),
         Err(ExecError::Wait(e)) => return Err(format!("ssh wait: {e}")),
@@ -1814,6 +1836,25 @@ mod exec_tests {
             assert_eq!(args.iter().filter(|a| *a == opt).count(), 1, "{args:?}");
         }
         assert!(!args.iter().any(|a| a.starts_with("CheckHostIP")));
+    }
+
+    /// The deadline does not run while the passphrase dialog waits for the
+    /// user: a restore whose dialog stayed open for 30 s timed out.
+    #[cfg(unix)]
+    #[test]
+    fn the_deadline_stands_still_while_the_user_is_asked() {
+        let asked_until = Instant::now() + Duration::from_millis(900);
+        let paused = move || Instant::now() < asked_until;
+        let mut cmd = crate::proc::command("sh");
+        cmd.args(["-c", "sleep 1; echo done"]);
+        let out = run_with_deadline_paused(cmd, None, Duration::from_millis(400), &paused)
+            .expect("no timeout while asking");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+        // Without the dialog the same call times out.
+        let mut cmd = crate::proc::command("sh");
+        cmd.args(["-c", "sleep 1; echo done"]);
+        let r = run_with_deadline_paused(cmd, None, Duration::from_millis(400), &|| false);
+        assert!(matches!(r, Err(ExecError::Timeout)));
     }
 
     #[test]
