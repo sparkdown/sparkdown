@@ -1505,7 +1505,9 @@ mod tests {
 
     /// A script still open for writing makes its exec fail with "Text file
     /// busy"; the run waits for the writer instead of reporting an error.
-    #[cfg(unix)]
+    /// Linux only: macOS starts such a script without complaint, so there is
+    /// no failure to wait out there.
+    #[cfg(target_os = "linux")]
     #[test]
     fn run_argv_waits_for_a_script_that_is_still_being_written() {
         let dir = tempfile::tempdir().unwrap();
