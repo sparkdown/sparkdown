@@ -779,7 +779,8 @@ describe('TerminalManager layout persistence + restore', () => {
       dir: 'column',
       ratio: 0.5,
       a: { type: 'pane', session: `${key}bash-1` },
-      b: { type: 'pane', session: `${key}bash-2` },
+      // The focused pane is marked, so a reopened window focuses it again.
+      b: { type: 'pane', session: `${key}bash-2`, focused: true },
     });
     // Closing the last pane drops the entry.
     mgr.closeTerminal('term-1');
@@ -820,12 +821,52 @@ describe('TerminalManager layout persistence + restore', () => {
     expect(second.mgr.count).toBe(3);
     expect(api.shellName).toHaveBeenCalledTimes(1); // only the first manager asked
     expect(api.terminalStart.mock.calls.map((c) => c[4])).toEqual(survived);
-    const shape = (n: unknown): unknown => JSON.stringify(n).replace(/"(id|session)":"[^"]+"/g, '"x"');
+    const shape = (n: unknown): unknown =>
+      JSON.stringify(n).replace(/"(id|session)":"[^"]+"/g, '"x"').replace(/,"focused":true/g, '');
     expect(shape(second.mgr.layout)).toBe(shape(saved));
     expect(last(mem.saves)![1]).toEqual(saved);
     // New panes continue after the highest restored number.
     await second.mgr.splitFocused('row');
     expect(last(api.terminalStart.mock.calls)![4]).toMatch(/-bash-4$/);
+  });
+
+  it('reopening a folder keeps the agent chips on the pane that was focused when it closed', async () => {
+    // The chips sit in the focused pane's header only. A window closed with
+    // its second pane (an agent split) focused came back with the first
+    // pane focused, so the chips jumped panes, and a click where they had
+    // been only moved them back under the pointer: nothing launched.
+    api.detectAgents.mockImplementation(async () => [
+      { id: 'grok', label: 'Grok', bin: 'grok', found: true },
+    ]);
+    const mem = memoryStore();
+    const live: string[] = [];
+    api.terminalStart.mockImplementation(async (_i, _c, _w, _h, session) => {
+      if (session) live.push(session);
+      return session ? 'tmux' : 'shell';
+    });
+    const first = makeManager({ tmux: true, cwd: '/w', store: mem.store });
+    await first.mgr.addTerminal();
+    await first.mgr.splitFocused('row');
+    await flush();
+    const chipCard = (host: HTMLElement) =>
+      cards(host).findIndex((c) => c.querySelector('.terminal-agent-btn[data-bin="grok"]'));
+    expect(chipCard(first.host)).toBe(1);
+
+    const survived = [...live];
+    api.tmuxSessions.mockImplementation(async () => [...survived]);
+    const second = makeManager({ tmux: true, cwd: '/w', store: mem.store });
+    await second.mgr.restoreOrCreate();
+    await flush();
+    expect(second.mgr.count).toBe(2);
+    expect(chipCard(second.host)).toBe(1);
+
+    // Focusing the other pane is remembered too.
+    second.mgr.activate(cards(second.host)[0].dataset.termId!);
+    expect(chipCard(second.host)).toBe(0);
+    const third = makeManager({ tmux: true, cwd: '/w', store: mem.store });
+    await third.mgr.restoreOrCreate();
+    await flush();
+    expect(chipCard(third.host)).toBe(0);
   });
 
   it('a pane that reattaches to a surviving session asks tmux to draw it again; a new one does not', async () => {

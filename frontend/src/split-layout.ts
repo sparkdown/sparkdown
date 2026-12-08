@@ -169,13 +169,32 @@ export function autoSplitDir(width: number, height: number): SplitDir {
 export function toPersisted(
   node: LayoutNode | null,
   sessionOf: (id: string) => string | null,
+  focusedId: string | null = null,
 ): TerminalLayout | null {
+  const focusedSession = focusedId ? sessionOf(focusedId) : null;
   const mapped = mapPanes(node, sessionOf);
   const conv = (n: LayoutNode): TerminalLayout =>
     n.type === 'pane'
-      ? { type: 'pane', session: n.id }
+      ? n.id === focusedSession
+        ? { type: 'pane', session: n.id, focused: true }
+        : { type: 'pane', session: n.id }
       : { type: 'split', dir: n.dir, ratio: n.ratio, a: conv(n.a), b: conv(n.b) };
   return mapped ? conv(mapped) : null;
+}
+
+/** The session of the pane a persisted layout marks as focused, if any (the
+ *  value comes from disk: anything unexpected reads as none). */
+export function persistedFocus(raw: unknown): string | null {
+  const walk = (n: unknown, depth: number): string | null => {
+    if (!n || typeof n !== 'object' || depth > 8) return null;
+    const o = n as Record<string, unknown>;
+    if (o.type === 'pane') {
+      return o.focused === true && typeof o.session === 'string' && o.session ? o.session : null;
+    }
+    if (o.type === 'split') return walk(o.a, depth + 1) ?? walk(o.b, depth + 1);
+    return null;
+  };
+  return walk(raw, 0);
 }
 
 /**

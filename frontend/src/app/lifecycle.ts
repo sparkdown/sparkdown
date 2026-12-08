@@ -218,9 +218,36 @@ export class LifecycleController {
    *  an update relaunch. */
   async prepareExit(): Promise<void> {
     this.quitting = true;
-    this.deps.destroy();
-    await this.deps.persistConfig();
-    await this.deps.clearAgentContext();
+    // The user already said Quit: from here on nothing may turn it into a
+    // silent no-op. Each step is best effort and bounded; the core flushes
+    // the session and removes the context dirs at exit anyway.
+    try {
+      this.deps.destroy();
+    } catch {
+      // listeners half torn down: the process is ending
+    }
+    await bestEffort(() => this.deps.persistConfig());
+    await bestEffort(() => this.deps.clearAgentContext());
+  }
+}
+
+/** How long one best-effort step of the exit may take (ms). */
+export const EXIT_STEP_TIMEOUT_MS = 3_000;
+
+/** Run an exit step; a failure or a step that never settles is skipped. */
+async function bestEffort(step: () => Promise<void>, ms = EXIT_STEP_TIMEOUT_MS): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      step(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+      }),
+    ]);
+  } catch {
+    // skipped: see prepareExit
+  } finally {
+    clearTimeout(timer);
   }
 }
 

@@ -5,4 +5,4 @@ import type { TerminalSplitDir } from "./TerminalSplitDir";
  * One node of a persisted terminal split layout (see
  * `AppConfig::terminal_layouts` and frontend/src/split-layout.ts).
  */
-export type TerminalLayout = { "type": "pane", session: string, } | { "type": "split", dir: TerminalSplitDir, ratio: number, a: TerminalLayout, b: TerminalLayout, };
+export type TerminalLayout = { "type": "pane", session: string, focused?: boolean | null, } | { "type": "split", dir: TerminalSplitDir, ratio: number, a: TerminalLayout, b: TerminalLayout, };

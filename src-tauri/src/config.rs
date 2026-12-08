@@ -198,8 +198,14 @@ pub struct AppConfig {
 #[cfg_attr(test, derive(TS), ts(export, export_to = "../../frontend/src/types/"))]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum TerminalLayout {
-    /// A terminal pane attached to this tmux session.
-    Pane { session: String },
+    /// A terminal pane attached to this tmux session. `focused`: the pane
+    /// that had focus when the layout was saved (it holds the agent chips),
+    /// so a reopened window focuses the same one.
+    Pane {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focused: Option<bool>,
+    },
     /// Two children side by side (`row`) or stacked (`column`); `ratio` is
     /// the share of the first child (0..1).
     Split {
@@ -369,6 +375,7 @@ mod tests {
     fn pane(s: &str) -> Box<TerminalLayout> {
         Box::new(TerminalLayout::Pane {
             session: s.to_string(),
+            focused: None,
         })
     }
 
@@ -401,6 +408,37 @@ mod tests {
         assert!(json.contains(r#""dir":"row""#));
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.terminal_layouts.get("sd-1-"), Some(&layout));
+    }
+
+    #[test]
+    fn layout_focused_pane_round_trips_and_is_optional() {
+        // Item 24: the focused pane (it holds the agent chips) is saved, so
+        // a reopened window focuses it again; layouts without it still load.
+        let json = r#"{"terminal_layouts":{
+            "sd-1-":{"type":"split","dir":"row","ratio":0.5,
+              "a":{"type":"pane","session":"sd-1-bash-1"},
+              "b":{"type":"pane","session":"sd-1-bash-2-a-grok","focused":true}}}}"#;
+        let cfg: AppConfig = serde_json::from_str(json).expect("parses");
+        let TerminalLayout::Split { a, b, .. } = cfg.terminal_layouts.get("sd-1-").unwrap() else {
+            panic!("split expected");
+        };
+        assert_eq!(
+            **a,
+            TerminalLayout::Pane {
+                session: "sd-1-bash-1".into(),
+                focused: None
+            }
+        );
+        assert_eq!(
+            **b,
+            TerminalLayout::Pane {
+                session: "sd-1-bash-2-a-grok".into(),
+                focused: Some(true)
+            }
+        );
+        let out = serde_json::to_string(&cfg).unwrap();
+        assert!(out.contains(r#""focused":true"#));
+        assert_eq!(out.matches("focused").count(), 1);
     }
 
     #[test]

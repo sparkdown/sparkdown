@@ -20,6 +20,7 @@ import {
   neighborPane,
   nodeAt,
   paneIds,
+  persistedFocus,
   removePane,
   restoreLayout,
   setRatio,
@@ -1557,17 +1558,21 @@ export class TerminalManager {
     // shells in reading order so each fits into its final cell.
     const starts: Array<() => Promise<void>> = [];
     const idBySession = new Map<string, string>();
-    let first = true;
-    for (const session of paneIds(sessionTree)) {
+    // The pane that had focus when the layout was saved gets it back, and
+    // with it the agent chips (they sit in the focused header only);
+    // otherwise the first one.
+    const order = paneIds(sessionTree);
+    const savedFocus = persistedFocus(saved);
+    const focusSession = savedFocus && order.includes(savedFocus) ? savedFocus : order[0];
+    for (const session of order) {
       const { id, pane, start } = this.createPane(this.metaForSession(session), session, null, true);
-      // The first pane is the focused one: it gets the keys typed so far.
-      if (first && this.earlyInput) pane.takeEarlyInput = this.earlyInput;
-      first = false;
+      // The focused pane gets the keys typed so far.
+      if (session === focusSession && this.earlyInput) pane.takeEarlyInput = this.earlyInput;
       idBySession.set(session, id);
       starts.push(start);
     }
     this.tree = mapPanes(sessionTree, (s) => idBySession.get(s) ?? null);
-    this.focusedId = paneIds(this.tree)[0] ?? null;
+    this.focusedId = idBySession.get(focusSession ?? '') ?? paneIds(this.tree)[0] ?? null;
     this.render();
     for (const start of starts) await start();
     this.persist();
@@ -2035,6 +2040,7 @@ export class TerminalManager {
     if (this.focusedId === id || !this.panes.has(id)) return;
     this.focusedId = id;
     this.renderHeaders();
+    this.persist();
   }
 
   private focusFromEvent(e: Event): void {
@@ -2127,7 +2133,11 @@ export class TerminalManager {
   /** Save the layout (tree + each pane's tmux session) for this workspace. */
   private persist(): void {
     if (!this.store) return;
-    const layout = toPersisted(this.tree, (id) => this.panes.get(id)?.sessionName ?? null);
+    const layout = toPersisted(
+      this.tree,
+      (id) => this.panes.get(id)?.sessionName ?? null,
+      this.focusedId,
+    );
     this.store.save(this.sessionPrefix, layout);
   }
 

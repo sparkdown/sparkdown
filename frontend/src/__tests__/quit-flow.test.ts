@@ -27,7 +27,7 @@ vi.mock('../api', () => ({
 const ask = vi.fn();
 vi.mock('@tauri-apps/plugin-dialog', () => ({ ask: (...a: unknown[]) => ask(...a) }));
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({ hide: vi.fn() }) }));
-import { LifecycleController } from '../app/lifecycle';
+import { EXIT_STEP_TIMEOUT_MS, LifecycleController } from '../app/lifecycle';
 
 function controller(resolve: () => Promise<boolean>) {
   const deps = {
@@ -91,6 +91,40 @@ describe('quit flow (#88)', () => {
     await lc.requestQuit();
     expect(deps.resolveUnsavedChanges).not.toHaveBeenCalled();
     expect(calls).toEqual(['begin', 'end']);
+  });
+
+  it('a confirmed quit exits even when saving the config fails', async () => {
+    // Item 26: Quit on the "couldn't check these terminals" prompt did
+    // nothing. A failing exit step must not turn a confirmed quit into a
+    // silent cancel (the window was already torn down by then).
+    state.status = {
+      busy: [{ window: 'Untitled window', command: '', keeps_running: true, unchecked: 'tmux: no server running' }],
+      unsaved: [],
+    };
+    ask.mockResolvedValue(true);
+    const { lc, deps } = controller(async () => true);
+    deps.persistConfig.mockRejectedValue(new Error('config save failed'));
+    await lc.requestQuit();
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual(['begin', 'prepare', 'quit']);
+  });
+
+  it('a confirmed quit exits even when clearing the agent context never settles', async () => {
+    vi.useFakeTimers();
+    try {
+      ask.mockResolvedValue(true);
+      const { lc, deps } = controller(async () => true);
+      deps.clearAgentContext.mockImplementation(() => new Promise<void>(() => {}));
+      deps.destroy.mockImplementation(() => {
+        throw new Error('listener already gone');
+      });
+      const done = lc.requestQuit();
+      await vi.advanceTimersByTimeAsync(EXIT_STEP_TIMEOUT_MS + 50);
+      await done;
+      expect(calls).toEqual(['begin', 'prepare', 'quit']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('exits only after every window agreed', async () => {
