@@ -1405,6 +1405,91 @@ pub async fn tmux_kill_local_window_sessions(
     .map_err(|e| format!("tmux_kill_local_window_sessions task failed: {e}"))
 }
 
+/// Hand the local tmux sessions named `from…` over to `to…`: same tail, the
+/// next free number when that name is taken. A window with no folder gives
+/// its sessions back to the shared no-folder prefix when it closes (nothing
+/// would reopen them under its own), and the next window with no folder takes
+/// them from there. One move at a time, so two windows can't both take the
+/// same session. Returns the new names.
+#[tauri::command]
+pub async fn tmux_move_sessions(
+    webview_window: tauri::WebviewWindow,
+    from: String,
+    to: String,
+) -> Result<Vec<String>, String> {
+    validate_prefix(&from)?;
+    validate_prefix(&to)?;
+    crate::windows::spawn_scoped(webview_window.label().to_string(), move || {
+        if crate::remote::is_active() {
+            return vec![];
+        }
+        let Some(tmux) = tmux_path() else {
+            return vec![];
+        };
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let existing = tmux_sessions_impl("sd-".to_string());
+        let mut moved = Vec::new();
+        for (old, new) in moved_names(&existing, &from, &to) {
+            let renamed = crate::proc::command(&tmux)
+                .args(["rename-session", "-t", &format!("={old}"), &new])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if renamed {
+                window_sessions().forget(&old);
+                moved.push(new);
+            }
+        }
+        moved
+    })
+    .await
+    .map_err(|e| format!("tmux_move_sessions task failed: {e}"))
+}
+
+/// A session-name prefix the frontend may move sessions between.
+fn validate_prefix(prefix: &str) -> Result<(), String> {
+    validate_own_session(prefix)?;
+    if prefix.len() > 4 && prefix.ends_with('-') {
+        Ok(())
+    } else {
+        Err("not a SparkDown tmux session prefix".into())
+    }
+}
+
+/// `(old, new)` for every session in `existing` named `from…`, renamed to
+/// `to…` with the same tail (`<shell>-<n>[-a-<agent>]`); when that name is
+/// taken, the lowest free `<n>`.
+fn moved_names(existing: &[String], from: &str, to: &str) -> Vec<(String, String)> {
+    let mut taken: std::collections::HashSet<String> = existing.iter().cloned().collect();
+    let mut olds: Vec<&String> = existing.iter().filter(|s| s.starts_with(from)).collect();
+    olds.sort();
+    let mut out = Vec::new();
+    for old in olds {
+        let tail = &old[from.len()..];
+        let mut new = format!("{to}{tail}");
+        if taken.contains(&new) {
+            let parts: Vec<&str> = tail.split('-').collect();
+            let Some(i) = (1..parts.len())
+                .find(|&i| !parts[i].is_empty() && parts[i].bytes().all(|b| b.is_ascii_digit()))
+            else {
+                continue;
+            };
+            let shell = parts[..i].join("-");
+            let rest: String = parts[i + 1..].iter().map(|p| format!("-{p}")).collect();
+            new = (1..)
+                .map(|n| format!("{to}{shell}-{n}{rest}"))
+                .find(|c| !taken.contains(c))
+                .unwrap_or(new);
+        }
+        taken.remove(old.as_str());
+        taken.insert(new.clone());
+        out.push((old.clone(), new));
+    }
+    out
+}
+
 /// The sessions `label` recorded (local ones only, see [`WindowSessions`]),
 /// each forgotten and handed to `kill`. Other windows' sessions stay.
 fn kill_local_window_sessions(label: &str, kill: impl Fn(&str)) -> Vec<String> {
@@ -2474,6 +2559,57 @@ mod tests {
             "the pane's own tty reads idle (the bug's precondition)"
         );
         assert_eq!(new, JobState::Busy("sleep".into()));
+    }
+
+    #[test]
+    fn sessions_move_to_another_prefix_with_their_names() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // A closing window with no folder hands its sessions to the shared prefix.
+        let existing = names(&[
+            "sd-11112222-bash-1",
+            "sd-11112222-zsh-2-a-claude",
+            "sd-33334444-bash-1",
+        ]);
+        assert_eq!(
+            super::moved_names(&existing, "sd-11112222-", "sd-none-"),
+            vec![
+                (
+                    "sd-11112222-bash-1".to_string(),
+                    "sd-none-bash-1".to_string()
+                ),
+                (
+                    "sd-11112222-zsh-2-a-claude".to_string(),
+                    "sd-none-zsh-2-a-claude".to_string()
+                ),
+            ]
+        );
+        // A name already taken gets the lowest free number.
+        let existing = names(&["sd-none-bash-1", "sd-55556666-bash-1", "sd-55556666-bash-2"]);
+        assert_eq!(
+            super::moved_names(&existing, "sd-none-", "sd-55556666-"),
+            vec![(
+                "sd-none-bash-1".to_string(),
+                "sd-55556666-bash-3".to_string()
+            )]
+        );
+        let existing = names(&["sd-none-bash-1", "sd-none-bash-2", "sd-7777aaaa-bash-1"]);
+        assert_eq!(
+            super::moved_names(&existing, "sd-none-", "sd-7777aaaa-"),
+            vec![
+                (
+                    "sd-none-bash-1".to_string(),
+                    "sd-7777aaaa-bash-2".to_string()
+                ),
+                (
+                    "sd-none-bash-2".to_string(),
+                    "sd-7777aaaa-bash-3".to_string()
+                ),
+            ]
+        );
+        assert!(super::validate_prefix("sd-none-").is_ok());
+        assert!(super::validate_prefix("sd-").is_err());
+        assert!(super::validate_prefix("sd-none").is_err());
+        assert!(super::validate_prefix("other-").is_err());
     }
 
     #[test]

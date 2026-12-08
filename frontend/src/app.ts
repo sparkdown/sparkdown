@@ -226,6 +226,7 @@ export class App {
         this.savesSuspended = true;
       },
       reload: () => window.location.reload(),
+      releaseSessions: () => this.cockpit.releaseSessions(),
     });
     this.agent = new AgentContextBridge(this.ctx, {
       openFile: (path, options) => this.openFile(path, options),

@@ -17,6 +17,9 @@ export interface LifecycleDeps {
   suspendSaves?(): void;
   /** Reload the webview into the empty state. */
   reload?(): void;
+  /** Closing this window: a window with no folder hands its tmux sessions
+   *  on to the next one. */
+  releaseSessions?(): Promise<void>;
 }
 
 /** Window close / quit: hide to the dock, or resolve unsaved work and exit. */
@@ -64,6 +67,7 @@ export class LifecycleController {
     if (!(await this.deps.resolveUnsavedChanges())) return;
     await this.deps.persistConfig();
     this.quitting = true;
+    await this.deps.releaseSessions?.().catch(() => undefined);
     this.deps.destroy();
     await this.deps.clearAgentContext();
     await api.windowClose();

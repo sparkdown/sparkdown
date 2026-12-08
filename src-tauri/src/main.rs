@@ -870,6 +870,7 @@ fn main() {
             terminal::tmux_send_keys,
             terminal::tmux_kill_session,
             terminal::tmux_kill_local_window_sessions,
+            terminal::tmux_move_sessions,
             terminal::tmux_remote_busy,
             terminal::tmux_wheel,
             watcher::watch_start,

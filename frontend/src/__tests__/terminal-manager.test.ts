@@ -25,6 +25,7 @@ const api = vi.hoisted(() => ({
   terminalWrite: vi.fn(async (_id: string, _data: string) => {}),
   terminalResize: vi.fn(async (_id: string, _cols: number, _rows: number) => {}),
   tmuxSessions: vi.fn(async (_prefix: string) => [] as string[]),
+  tmuxMoveSessions: vi.fn(async (_from: string, _to: string) => [] as string[]),
   tmuxKillSession: vi.fn(async (_session: string) => {}),
   tmuxSendKeys: vi.fn(async (_session: string, _text: string) => {}),
   tmuxWheel: vi.fn(async (_session: string, _lines: number) => {}),
@@ -259,6 +260,7 @@ beforeEach(() => {
     session ? 'tmux' : 'shell',
   );
   api.tmuxSessions.mockImplementation(async () => []);
+  api.tmuxMoveSessions.mockImplementation(async () => []);
   api.detectAgents.mockImplementation(async () => []);
   api.mcpShimCommand.mockImplementation(async () => null);
   api.mcpAgentInstalled.mockImplementation(async () => false);
@@ -1925,19 +1927,76 @@ describe('terminals of windows with no folder', () => {
     expect(again.started).toBe(a.started);
   });
 
-  it('the first window also picks up sessions left under sd-none, once', async () => {
-    win.label = 'main';
+  /** tmux sessions on this computer, with the core's rename. */
+  function fakeTmux(sessions: string[]) {
+    const all = new Set(sessions);
     api.tmuxSessions.mockImplementation(async (prefix: string) =>
-      prefix === 'sd-none-' ? ['sd-none-bash-2'] : [],
+      [...all].filter((s) => s.startsWith(prefix)),
     );
+    api.tmuxMoveSessions.mockImplementation(async (from: string, to: string) => {
+      const moved: string[] = [];
+      for (const s of [...all].filter((x) => x.startsWith(from))) {
+        all.delete(s);
+        const name = to + s.slice(from.length);
+        all.add(name);
+        moved.push(name);
+      }
+      return moved;
+    });
+    return all;
+  }
+
+  it('a window with no folder takes over the sessions left under sd-none', async () => {
+    win.label = 'w-c';
+    fakeTmux(['sd-none-bash-2', 'sd-12345678-bash-1']);
     api.terminalStart.mockClear();
     const { mgr } = makeManager({ tmux: true });
     mgr.setCwd(null);
     await mgr.restoreOrCreate();
-    expect(api.terminalStart.mock.calls.map((c) => c[4])).toEqual(['sd-none-bash-2']);
-    // A new terminal starts under the window's own prefix.
+    const started = api.terminalStart.mock.calls.map((c) => c[4]);
+    expect(started).toHaveLength(1);
+    expect(started[0]).toMatch(/^sd-[0-9a-f]{8}-bash-2$/);
+    expect(started[0]).not.toBe('sd-12345678-bash-2');
+    // A new terminal starts under the window's own prefix, after the number.
     await mgr.splitFocused('row');
-    expect(last(api.terminalStart.mock.calls)![4]).toMatch(/^sd-[0-9a-f]{8}-bash-3$/);
+    expect(last(api.terminalStart.mock.calls)![4]).toBe(
+      started[0]!.replace(/bash-2$/, 'bash-3'),
+    );
+  });
+
+  it('closing a window with no folder hands its sessions to the next one', async () => {
+    const all = fakeTmux([]);
+    win.label = 'w-closed';
+    api.terminalStart.mockClear();
+    const first = makeManager({ tmux: true }).mgr;
+    first.setCwd(null);
+    await first.restoreOrCreate();
+    const session = api.terminalStart.mock.calls[0]![4] as string;
+    all.add(session); // tmux started it
+    await first.releaseSessions();
+    expect([...all]).toEqual(['sd-none-bash-1']);
+
+    win.label = 'w-next';
+    api.terminalStart.mockClear();
+    const next = makeManager({ tmux: true }).mgr;
+    next.setCwd(null);
+    await next.restoreOrCreate();
+    const reattached = api.terminalStart.mock.calls.map((c) => c[4]);
+    expect(reattached).toHaveLength(1);
+    expect(reattached[0]).toMatch(/^sd-[0-9a-f]{8}-bash-1$/);
+    expect(reattached[0]).not.toBe(session);
+    expect([...all]).toEqual([reattached[0]]);
+  });
+
+  it('a window with a folder keeps its sessions when it closes', async () => {
+    fakeTmux([]);
+    win.label = 'w-f';
+    const { mgr } = makeManager({ tmux: true });
+    mgr.setCwd('/proj');
+    await mgr.restoreOrCreate();
+    api.tmuxMoveSessions.mockClear();
+    await mgr.releaseSessions();
+    expect(api.tmuxMoveSessions).not.toHaveBeenCalled();
   });
 
   it('a folder keeps one prefix whichever window opens it', async () => {

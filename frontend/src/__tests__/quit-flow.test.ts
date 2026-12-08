@@ -19,6 +19,9 @@ vi.mock('../api', () => ({
     quit: vi.fn(async () => {
       calls.push('quit');
     }),
+    windowClose: vi.fn(async () => {
+      calls.push('window_close');
+    }),
   },
 }));
 const ask = vi.fn();
@@ -94,5 +97,33 @@ describe('quit flow (#88)', () => {
     const { lc } = controller(async () => true);
     await lc.requestQuit();
     expect(calls).toEqual(['begin', 'prepare', 'quit']);
+  });
+
+  it('closing one window hands its tmux sessions on before it closes; a quit does not', async () => {
+    const handlers = new Map<string, (e: { payload: unknown }) => void>();
+    const deps = {
+      resolveUnsavedChanges: vi.fn(async () => true),
+      persistConfig: vi.fn(async () => {}),
+      clearAgentContext: vi.fn(async () => {}),
+      destroy: vi.fn(() => calls.push('destroy')),
+      releaseSessions: vi.fn(async () => {
+        calls.push('release');
+      }),
+    };
+    const ctx = {
+      listenTauri: (name: string, fn: (e: { payload: unknown }) => void) => handlers.set(name, fn),
+    };
+    const lc = new LifecycleController(ctx as any, deps);
+    lc.registerCloseGuard();
+    handlers.get('close-requested')!({ payload: { mode: 'close' } });
+    await vi.waitFor(() => expect(calls).toContain('window_close'));
+    expect(calls).toEqual(['release', 'destroy', 'window_close']);
+
+    calls.length = 0;
+    const quitting = controller(async () => true);
+    const release = vi.fn(async () => {});
+    Object.assign(quitting.deps, { releaseSessions: release });
+    await quitting.lc.requestQuit();
+    expect(release).not.toHaveBeenCalled();
   });
 });

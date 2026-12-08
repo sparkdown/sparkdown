@@ -281,6 +281,10 @@ export const api = {
   tmuxRemoteBusy: (sessions: string[]) => invoke<string[]>("tmux_remote_busy", { sessions }),
   tmuxKillLocalWindowSessions: () =>
     invoke<string[]>("tmux_kill_local_window_sessions"),
+  /** Rename this computer's tmux sessions `from…` to `to…` (windows with no
+   *  folder hand theirs on). Returns the new names. */
+  tmuxMoveSessions: (from: string, to: string) =>
+    invoke<string[]>("tmux_move_sessions", { from, to }),
   terminalWrite: (id: string, data: string) =>
     invoke<void>("terminal_write", { id, data }),
   terminalResize: (id: string, cols: number, rows: number) =>

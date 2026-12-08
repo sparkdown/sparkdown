@@ -1524,18 +1524,36 @@ export class TerminalManager {
    *  session the core says this window started (#108). The core is the
    *  source of truth after a webview reload; webview memory is gone. */
   private async sessionsToRestore(): Promise<string[]> {
-    // The first window with no folder also picks up sessions left under the
-    // old shared no-folder prefix, once; it starts new ones under its own.
-    const shared =
-      !this.cwd && this.sessionPrefix !== SHARED_NO_FOLDER_PREFIX && currentWindowLabel() === 'main'
-        ? api.tmuxSessions(SHARED_NO_FOLDER_PREFIX).catch(() => [] as string[])
-        : Promise.resolve([] as string[]);
-    const [byPrefix, mine, old] = await Promise.all([
+    // A window with no folder first takes over the sessions left under the
+    // shared no-folder prefix: those of no-folder windows that were closed,
+    // and those of versions that shared one prefix.
+    if (this.ownsNoFolderPrefix()) {
+      await (
+        api.tmuxMoveSessions?.(SHARED_NO_FOLDER_PREFIX, this.sessionPrefix) ??
+        Promise.resolve([] as string[])
+      ).catch(() => [] as string[]);
+    }
+    const [byPrefix, mine] = await Promise.all([
       api.tmuxSessions(this.sessionPrefix).catch(() => [] as string[]),
       (api.tmuxWindowSessions?.() ?? Promise.resolve([] as string[])).catch(() => [] as string[]),
-      shared,
     ]);
-    return [...new Set([...byPrefix, ...mine, ...old])];
+    return [...new Set([...byPrefix, ...mine])];
+  }
+
+  /** This window has no folder and its own session prefix. */
+  private ownsNoFolderPrefix(): boolean {
+    return !this.cwd && this.sessionPrefix !== SHARED_NO_FOLDER_PREFIX;
+  }
+
+  /** Closing a window with no folder: nothing would reopen its sessions
+   *  under its own prefix, so they go back to the shared one, where the next
+   *  window with no folder takes them over. */
+  async releaseSessions(): Promise<void> {
+    if (!this.ownsNoFolderPrefix()) return;
+    await (
+      api.tmuxMoveSessions?.(this.sessionPrefix, SHARED_NO_FOLDER_PREFIX) ??
+      Promise.resolve([] as string[])
+    ).catch(() => [] as string[]);
   }
 
   /** Recover shell, number and agent from a surviving session's encoded id,
