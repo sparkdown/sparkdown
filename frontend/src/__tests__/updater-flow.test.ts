@@ -459,8 +459,20 @@ describe('UpdateManager release notes in the prompt', () => {
     // Only the Highlights section: the rest of the notes is left out.
     expect(body.textContent).not.toContain('A long list of other changes.');
 
-    const link = d!.querySelector<HTMLAnchorElement>('.update-notes-link')!;
+    const link = d!.querySelector<HTMLElement>('.update-notes-link')!;
     expect(link.textContent).toBe('Full release notes');
+    // A link to assistive tech, but no href: a middle-click or the context
+    // menu has no target to load inside the app.
+    expect(link.getAttribute('role')).toBe('link');
+    expect(link.hasAttribute('href')).toBe(false);
+    expect(d!.querySelector('a[href]')).toBeNull();
+    link.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    await settle();
+    expect(be.opened).toEqual([]);
+    // Reachable from the keyboard: a focusable button (Enter / Space).
+    expect(link.tagName).toBe('BUTTON');
+    link.focus();
+    expect(document.activeElement).toBe(link);
     link.click();
     await settle();
     expect(be.opened).toEqual(['https://github.com/o/r/releases/latest']);
@@ -569,7 +581,7 @@ describe('UpdateManager release notes in the prompt', () => {
     be.install = 'manual';
     const { host } = makeHost(be.log);
     await new UpdateManager(host).check(true);
-    const labels = [...dialog()!.querySelectorAll('button')].map((b) => b.textContent);
+    const labels = [...dialog()!.querySelectorAll('.update-notes-actions button')].map((b) => b.textContent);
     expect(labels).toEqual(['Download', 'Later']);
   });
 

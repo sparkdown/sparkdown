@@ -188,14 +188,16 @@ export function showUpdateNotes(opts: UpdateNotesOptions): UpdateNotesHandle {
   }
   dialog.setAttribute('aria-describedby', body.id);
 
-  const link = document.createElement('a');
+  // A button with link semantics, not an <a href>: with an href, a
+  // middle-click or the context menu's "Open Link" would load the page
+  // inside the app instead of the browser. Enter and Space still work.
+  const link = document.createElement('button');
+  link.type = 'button';
   link.className = 'update-notes-link';
-  link.href = opts.releaseUrl;
+  link.setAttribute('role', 'link');
+  link.title = opts.releaseUrl;
   link.textContent = 'Full release notes';
-  link.addEventListener('click', (e) => {
-    e.preventDefault();
-    opts.openUrl(opts.releaseUrl);
-  });
+  link.addEventListener('click', () => opts.openUrl(opts.releaseUrl));
 
   const actions = document.createElement('div');
   actions.className = 'mcp-prompt-actions update-notes-actions';
