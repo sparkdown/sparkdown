@@ -140,11 +140,14 @@ button.status-item:focus-visible {
 }
 
 /* Update notice (updater.ts): a quiet chip, not a banner. */
+/* The label is short ("Update X available"), so the chip keeps its size and
+   the path absorbs the squeeze; it shrank before and its buttons then ran
+   over the counters in a narrow window. */
 #status-bar > .status-update {
   gap: 6px;
   color: var(--fg);
   max-width: 460px;
-  flex-shrink: 1;
+  flex-shrink: 0;
   min-width: 0;
 }
 
@@ -166,6 +169,7 @@ button.status-item:focus-visible {
 }
 
 .status-update-btn {
+  flex-shrink: 0;
   border: 1px solid var(--border);
   background: transparent;
   color: var(--fg);
