@@ -111,12 +111,18 @@ export class CockpitController {
     return sessions;
   }
 
-  /** The old machine's sessions are being stopped (see switchStop). */
   /** Closing this window: one with no folder hands its tmux sessions on. */
   releaseSessions(): Promise<void> {
     return this.terminals?.releaseSessions() ?? Promise.resolve();
   }
 
+  /** Another window with no folder was closed and left its sessions for
+   *  this one: they join this window's terminals. */
+  adoptReleasedSessions(): Promise<void> {
+    return this.terminals?.adoptReleasedSessions() ?? Promise.resolve();
+  }
+
+  /** The old machine's sessions are being stopped (see switchStop). */
   stoppingSessions(stop: Promise<unknown>): void {
     this.switchStop = stop.catch(() => undefined);
   }

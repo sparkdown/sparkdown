@@ -26,6 +26,7 @@ const api = vi.hoisted(() => ({
   terminalResize: vi.fn(async (_id: string, _cols: number, _rows: number) => {}),
   tmuxSessions: vi.fn(async (_prefix: string) => [] as string[]),
   tmuxMoveSessions: vi.fn(async (_from: string, _to: string) => [] as string[]),
+  tmuxSessionsHandedOn: vi.fn(async () => false),
   tmuxKillSession: vi.fn(async (_session: string) => {}),
   tmuxSendKeys: vi.fn(async (_session: string, _text: string) => {}),
   tmuxWheel: vi.fn(async (_session: string, _lines: number) => {}),
@@ -1986,6 +1987,69 @@ describe('terminals of windows with no folder', () => {
     expect(reattached[0]).toMatch(/^sd-[0-9a-f]{8}-bash-1$/);
     expect(reattached[0]).not.toBe(session);
     expect([...all]).toEqual([reattached[0]]);
+  });
+
+  it('closing hands the sessions on to the core only when it moved some', async () => {
+    const all = fakeTmux([]);
+    win.label = 'w-h';
+    api.terminalStart.mockClear();
+    const { mgr } = makeManager({ tmux: true });
+    mgr.setCwd(null);
+    await mgr.restoreOrCreate();
+    all.add(api.terminalStart.mock.calls[0]![4] as string);
+    api.tmuxSessionsHandedOn.mockClear();
+    await mgr.releaseSessions();
+    expect(api.tmuxSessionsHandedOn).toHaveBeenCalledTimes(1);
+    // Nothing left to move the second time: no hand-over.
+    await mgr.releaseSessions();
+    expect(api.tmuxSessionsHandedOn).toHaveBeenCalledTimes(1);
+  });
+
+  it('an open no-folder window takes released sessions as new panes, keeping its focus', async () => {
+    const all = fakeTmux([]);
+    win.label = 'w-open';
+    api.terminalStart.mockClear();
+    const { mgr } = makeManager({ tmux: true });
+    mgr.setCwd(null);
+    await mgr.restoreOrCreate();
+    const own = api.terminalStart.mock.calls[0]![4] as string;
+    all.add(own);
+    const prefix = own.replace(/bash-1$/, '');
+    const before = mgr.order;
+    // Another window closed: its shells are under the shared prefix.
+    all.add('sd-none-bash-2');
+    all.add('sd-none-zsh-2-a-claude');
+    api.terminalStart.mockClear();
+    await mgr.adoptReleasedSessions();
+    const started = api.terminalStart.mock.calls.map((c) => c[4]);
+    expect(started).toEqual([`${prefix}bash-2`, `${prefix}zsh-2-a-claude`]);
+    expect(mgr.sessionNames().sort()).toEqual([own, ...started].sort());
+    // Nothing is left behind under the shared prefix.
+    expect([...all].some((s) => s.startsWith('sd-none-'))).toBe(false);
+    // The window's own pane stays first.
+    expect(mgr.order[0]).toBe(before[0]);
+    expect(mgr.order).toHaveLength(3);
+    // Asked again with nothing new: no extra panes.
+    api.terminalStart.mockClear();
+    await mgr.adoptReleasedSessions();
+    expect(api.terminalStart).not.toHaveBeenCalled();
+  });
+
+  it('a no-folder window without terminals, or with a folder, leaves released sessions alone', async () => {
+    fakeTmux(['sd-none-bash-1']);
+    win.label = 'w-idle';
+    const idle = makeManager({ tmux: true }).mgr;
+    idle.setCwd(null);
+    api.tmuxMoveSessions.mockClear();
+    await idle.adoptReleasedSessions(); // no panes: its first restore takes them
+    expect(api.tmuxMoveSessions).not.toHaveBeenCalled();
+
+    const withFolder = makeManager({ tmux: true }).mgr;
+    withFolder.setCwd('/proj');
+    await withFolder.restoreOrCreate();
+    api.tmuxMoveSessions.mockClear();
+    await withFolder.adoptReleasedSessions();
+    expect(api.tmuxMoveSessions).not.toHaveBeenCalled();
   });
 
   it('a window with a folder keeps its sessions when it closes', async () => {

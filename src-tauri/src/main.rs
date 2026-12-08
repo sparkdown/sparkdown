@@ -871,6 +871,7 @@ fn main() {
             terminal::tmux_kill_session,
             terminal::tmux_kill_local_window_sessions,
             terminal::tmux_move_sessions,
+            terminal::tmux_sessions_handed_on,
             terminal::tmux_remote_busy,
             terminal::tmux_wheel,
             watcher::watch_start,

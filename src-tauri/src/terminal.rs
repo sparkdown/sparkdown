@@ -1448,6 +1448,26 @@ pub async fn tmux_move_sessions(
     .map_err(|e| format!("tmux_move_sessions task failed: {e}"))
 }
 
+/// A window with no folder moved its sessions to the shared prefix as it
+/// closes: tell the open window with no folder that was focused last to take
+/// them over now (it would otherwise find them at its next restore). Returns
+/// whether such a window exists.
+#[tauri::command]
+pub fn tmux_sessions_handed_on(
+    app: tauri::AppHandle,
+    webview_window: tauri::WebviewWindow,
+) -> bool {
+    let target = crate::windows::registry().adoption_target(webview_window.label());
+    match target {
+        Some(label) => {
+            use tauri::Emitter;
+            app.emit_to(label.as_str(), "terminal-adopt-sessions", ())
+                .is_ok()
+        }
+        None => false,
+    }
+}
+
 /// A session-name prefix the frontend may move sessions between.
 fn validate_prefix(prefix: &str) -> Result<(), String> {
     validate_own_session(prefix)?;

@@ -1550,10 +1550,49 @@ export class TerminalManager {
    *  window with no folder takes them over. */
   async releaseSessions(): Promise<void> {
     if (!this.ownsNoFolderPrefix()) return;
-    await (
+    const moved = await (
       api.tmuxMoveSessions?.(this.sessionPrefix, SHARED_NO_FOLDER_PREFIX) ??
       Promise.resolve([] as string[])
     ).catch(() => [] as string[]);
+    // The core picks the open window with no folder that was focused last
+    // and tells it to take them now; with none open they wait under the
+    // shared prefix for the next one.
+    if (moved.length > 0) await api.tmuxSessionsHandedOn?.().catch(() => false);
+  }
+
+  /** Another no-folder window closed and left sessions under the shared
+   *  prefix. A window that has terminals open takes them over as new panes
+   *  (focus stays where it is); one without terminals leaves them for its
+   *  first restore, which takes them the same way. */
+  async adoptReleasedSessions(): Promise<void> {
+    if (!this.useTmux || !this.ownsNoFolderPrefix() || this.panes.size === 0) return;
+    const moved = await (
+      api.tmuxMoveSessions?.(SHARED_NO_FOLDER_PREFIX, this.sessionPrefix) ??
+      Promise.resolve([] as string[])
+    ).catch(() => [] as string[]);
+    const have = new Set(this.sessionNames());
+    const fresh = moved
+      .filter((s) => !have.has(s))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    for (const session of fresh) {
+      // A full grid leaves the rest under this window's prefix: the next
+      // restore shows them.
+      if (!this.canSplit) break;
+      await this.attachSession(session);
+    }
+  }
+
+  /** A pane for a session that already exists, beside the last pane; the
+   *  focus stays where it was. */
+  private async attachSession(session: string): Promise<void> {
+    await this.remoteReady;
+    const { id, start } = this.createPane(this.metaForSession(session), session, null);
+    const order = paneIds(this.tree);
+    const target = order[order.length - 1];
+    this.tree = this.tree && target ? splitPane(this.tree, target, id, 'row') : leaf(id);
+    this.render();
+    await start();
+    if (this.panes.has(id)) this.persist();
   }
 
   /** Recover shell, number and agent from a surviving session's encoded id,
@@ -1751,6 +1790,11 @@ export class TerminalManager {
     if (hadFocus) this.focusActive();
   }
 
+  /** The panes' tmux sessions. */
+  sessionNames(): string[] {
+    return [...this.panes.values()].flatMap((p) => (p.sessionName ? [p.sessionName] : []));
+  }
+
   /**
    * The window is switching between a local and a remote folder: drop every
    * pane (closing its pty) without stopping its tmux session, and forget
@@ -1758,11 +1802,6 @@ export class TerminalManager {
    * Returns the panes' tmux sessions. No onEmpty: the cockpit decides what
    * the drawer does next.
    */
-  /** The panes' tmux sessions. */
-  sessionNames(): string[] {
-    return [...this.panes.values()].flatMap((p) => (p.sessionName ? [p.sessionName] : []));
-  }
-
   detachAll(): string[] {
     const sessions: string[] = [];
     for (const [id, pane] of this.panes) {

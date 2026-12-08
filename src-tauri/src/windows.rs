@@ -392,6 +392,17 @@ impl Registry {
         self.windows.get(label).map(|w| w.focus_seq).unwrap_or(0)
     }
 
+    /// Where a closed window with no folder leaves its terminals: the open
+    /// window with no folder that was focused last (ties: the lower label),
+    /// never `closing` itself. None when no other such window is open.
+    pub fn adoption_target(&self, closing: &str) -> Option<String> {
+        self.windows
+            .iter()
+            .filter(|(l, w)| l.as_str() != closing && w.folder.is_none())
+            .max_by(|a, b| a.1.focus_seq.cmp(&b.1.focus_seq).then(b.0.cmp(a.0)))
+            .map(|(l, _)| l.clone())
+    }
+
     pub fn focused(&self) -> Option<String> {
         self.windows
             .iter()
@@ -671,6 +682,38 @@ mod tests {
         // Nothing to close: no-op.
         assert_eq!(r.close_folder("w-a"), None);
         assert_eq!(r.close_folder("missing"), None);
+    }
+
+    #[test]
+    fn closed_no_folder_terminals_go_to_the_no_folder_window_focused_last() {
+        let mut r = Registry::default();
+        for l in ["w-a", "w-b", "w-c", "w-d"] {
+            r.register(l);
+        }
+        let f = FolderId::Local {
+            path: "/p/f".into(),
+        };
+        r.set_folder("w-d", Some(f), None).unwrap();
+        // w-d has a folder; w-b, w-c have none; w-a is the one closing.
+        r.mark_focused("w-b");
+        r.mark_focused("w-c");
+        r.mark_focused("w-d"); // most recent, but it shows a folder
+        assert_eq!(r.adoption_target("w-a").as_deref(), Some("w-c"));
+        r.mark_focused("w-b");
+        assert_eq!(r.adoption_target("w-a").as_deref(), Some("w-b"));
+        // Never the closing window itself, even when it was focused last.
+        r.mark_focused("w-a");
+        assert_eq!(r.adoption_target("w-a").as_deref(), Some("w-b"));
+        // Never focused: the lower label, so the choice doesn't wobble.
+        let mut r = Registry::default();
+        for l in ["w-3", "w-1", "w-2"] {
+            r.register(l);
+        }
+        assert_eq!(r.adoption_target("w-3").as_deref(), Some("w-1"));
+        // Nobody else with no folder: nothing to hand to.
+        let mut r = Registry::default();
+        r.register("w-a");
+        assert_eq!(r.adoption_target("w-a"), None);
     }
 
     #[test]

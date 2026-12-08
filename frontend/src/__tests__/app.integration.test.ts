@@ -41,6 +41,8 @@ const terminalStub = vi.hoisted(() => ({
   detached: [] as string[][],
   /** Called as restoreOrCreate starts. */
   atRestore: null as null | (() => void),
+  /** How often the core told the window to take released sessions. */
+  adopted: 0,
 }));
 
 vi.mock('../terminal', () => ({
@@ -69,6 +71,9 @@ vi.mock('../terminal', () => ({
       return s;
     }
     refitAll() {}
+    async adoptReleasedSessions() {
+      terminalStub.adopted++;
+    }
     setLayoutStore(store: typeof terminalStub.store) {
       terminalStub.store = store;
     }
@@ -1787,6 +1792,16 @@ describe('App integration', () => {
         expect(terminalStub.detached.every((d) => d.length === 0)).toBe(true);
         expect(panelHidden()).toBe(false);
         terminalStub.atRestore = null;
+      });
+
+      it('a window takes the terminals another no-folder window left when the core says so', async () => {
+        terminalStub.adopted = 0;
+        terminalStub.sessions = [];
+        await startWithRemote();
+        emitTauriEvent(MENU.TOGGLE_TERMINAL);
+        await waitFor(() => terminalStub.sessions.length === 1 && !panelHidden());
+        emitTauriEvent('terminal-adopt-sessions', null);
+        await waitFor(() => terminalStub.adopted === 1);
       });
 
       it('a restored remote window whose reconnect fails starts no local terminal', async () => {

@@ -372,6 +372,8 @@ export class App {
     // re-reads the file, so the palette and the Output tab are current.
     window.addEventListener('focus', () => void this.userRun.load());
     this.lifecycle.registerCloseGuard();
+    // A window with no folder was closed and left its terminals for this one.
+    this.ctx.listenTauri('terminal-adopt-sessions', () => void this.cockpit.adoptReleasedSessions());
     this.initUpdates();
     this.workspace.registerFileDrop();
     this.panes.initPaneFocusTracking();

@@ -365,6 +365,8 @@ async function mockInvoke(cmd: string, args?: Record<string, unknown>): Promise<
       return [];
     case 'tmux_move_sessions':
       return [];
+    case 'tmux_sessions_handed_on':
+      return false;
     case 'tmux_remote_busy':
       if (remoteBusy.error) throw new Error(remoteBusy.error);
       return remoteBusy.commands;

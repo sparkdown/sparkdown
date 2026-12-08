@@ -285,6 +285,9 @@ export const api = {
    *  folder hand theirs on). Returns the new names. */
   tmuxMoveSessions: (from: string, to: string) =>
     invoke<string[]>("tmux_move_sessions", { from, to }),
+  /** This window left sessions under the shared no-folder prefix: tell the
+   *  open no-folder window focused last (if any) to take them. */
+  tmuxSessionsHandedOn: () => invoke<boolean>("tmux_sessions_handed_on"),
   terminalWrite: (id: string, data: string) =>
     invoke<void>("terminal_write", { id, data }),
   terminalResize: (id: string, cols: number, rows: number) =>
