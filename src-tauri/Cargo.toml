@@ -26,7 +26,7 @@ tauri-plugin-drag = "2"
 thiserror = "2"
 # Agent-cockpit (feat/agent-cockpit): embedded terminal + live file watching.
 portable-pty = "0.9"
-notify = "8"
+notify = "9"
 # Auto-update signature check (minisign, as written by `tauri signer sign`).
 # Pure Rust, no dependencies. Downloads use the system curl (updates.rs), so
 # the app carries no HTTP/TLS stack.
