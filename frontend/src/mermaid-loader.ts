@@ -148,6 +148,26 @@ export function prefixDiagramIds(svg: string): string {
   return template.innerHTML;
 }
 
+/**
+ * Give `id` and `name` attributes of HTML tags in a diagram's labels the
+ * diagram prefix before mermaid draws it. mermaid measures each label in the
+ * page: with its own id (`<span id='status-bar'>`) the label picked up the
+ * app's rules for that id while it was measured, and once renamed it drew
+ * at its real size in a box sized for the other one, cut off. Text outside
+ * a tag is left as written.
+ */
+export function prefixSourceIds(source: string): string {
+  return source.replace(/<[A-Za-z][^<>]*>/g, (tag) =>
+    tag.replace(
+      /(\s)(id|name)(\s*=\s*)(["']?)([^"'\s>]+)\4/gi,
+      (m, space, attr, eq, quote, value: string) =>
+        value.startsWith(DIAGRAM_ID_PREFIX)
+          ? m
+          : `${space}${attr}${eq}${quote}${DIAGRAM_ID_PREFIX}${value}${quote}`,
+    ),
+  );
+}
+
 export class MermaidLoader {
   private svgCache = new Map<string, string>();
   private theme: 'light' | 'dark' =
@@ -194,7 +214,7 @@ export class MermaidLoader {
     for (const { node, source } of toRender) {
       const renderId = `sd-mermaid-${Date.now()}-${renderSeq++}`;
       try {
-        const result = await mermaidModule.render(renderId, source);
+        const result = await mermaidModule.render(renderId, prefixSourceIds(source));
         const svg = prefixDiagramIds(typeof result === 'string' ? result : (result?.svg ?? ''));
         node.innerHTML = svg;
         node.setAttribute('data-processed', 'true');

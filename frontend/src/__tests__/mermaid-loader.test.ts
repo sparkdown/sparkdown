@@ -138,6 +138,7 @@ describe('Object.groupBy polyfill', () => {
 });
 
 // Mock mermaid module
+const measuredIds: string[] = [];
 vi.mock('mermaid', () => {
   let runCalls: Array<{ id: string; source: string }> = [];
   const mockModule = {
@@ -147,7 +148,18 @@ vi.mock('mermaid', () => {
         runCalls.push({ id, source });
         // Like mermaid: the root svg carries the render id, its <style> is
         // scoped by it, and a label can keep an id from the diagram source.
-        const label = source.includes('label-id') ? '<span id="status-bar">x</span>' : '';
+        let label = source.includes('label-id') ? '<span id="status-bar">x</span>' : '';
+        // An HTML label is measured in the page before the box is sized:
+        // record the ids it had while it was there.
+        const html = /"(<[^"]*)"/.exec(source)?.[1];
+        if (html) {
+          const probe = document.createElement('div');
+          probe.innerHTML = html;
+          document.body.appendChild(probe);
+          measuredIds.push(...[...probe.querySelectorAll('[id]')].map((e) => e.id));
+          probe.remove();
+          label = html;
+        }
         return {
           svg:
             `<svg id="${id}" data-source="${source}"><style>#${id} .node{fill:red}</style>` +
@@ -163,7 +175,7 @@ vi.mock('mermaid', () => {
   return mockModule;
 });
 
-import { MermaidLoader, prefixDiagramIds } from '../mermaid-loader';
+import { MermaidLoader, prefixDiagramIds, prefixSourceIds } from '../mermaid-loader';
 
 describe('MermaidLoader cache', () => {
   const CACHE_MAX = 64;
@@ -403,6 +415,45 @@ describe('diagram ids', () => {
     expect(path.getAttribute('aria-labelledby')).toBe('user-content-t1 user-content-t2');
     // Only selectors for ids that were renamed change.
     expect(root.querySelector('style')!.textContent).toBe('#user-content-d .a{} #dx .b{}');
+  });
+
+  it('a label with an app id is measured under the id it is drawn with', async () => {
+    // With its own id the label took the app's rules for #status-bar
+    // (26px high, one line) while mermaid measured it, then drew larger
+    // under the renamed id and was cut off.
+    const loader = new MermaidLoader();
+    await loader.ensureLoaded();
+    const container = document.createElement('div');
+    const node = document.createElement('div');
+    node.className = 'mermaid';
+    node.textContent =
+      'flowchart LR\n  A["<span id=\'status-bar\'>Status bar label with longer text</span>"] --> B';
+    container.appendChild(node);
+    document.body.appendChild(container);
+    measuredIds.length = 0;
+    try {
+      await loader.renderAll(container);
+      expect(measuredIds).toEqual(['user-content-status-bar']);
+      const drawn = [...node.querySelectorAll('foreignObject [id]')].map((e) => e.id);
+      expect(drawn).toEqual(measuredIds);
+      expect(document.getElementById('status-bar')).toBeNull();
+    } finally {
+      container.remove();
+    }
+  });
+
+  it('prefixes id and name attributes of label tags, not plain text', () => {
+    expect(prefixSourceIds(`A["<span id='status-bar'>id=status-bar</span>"]`)).toBe(
+      `A["<span id='user-content-status-bar'>id=status-bar</span>"]`,
+    );
+    expect(prefixSourceIds('B["<a name=top class=x>t</a>"] --> C[id=x]')).toBe(
+      'B["<a name=user-content-top class=x>t</a>"] --> C[id=x]',
+    );
+    expect(prefixSourceIds('D["<b ID=\"user-content-kept\">k</b>"]')).toBe(
+      'D["<b ID=\"user-content-kept\">k</b>"]',
+    );
+    // Arrows and other mermaid syntax are not tags.
+    expect(prefixSourceIds('A <--> B\nC <|-- D')).toBe('A <--> B\nC <|-- D');
   });
 
   it('returns an empty string for an empty diagram', () => {
