@@ -19,9 +19,14 @@ only the canonical, Open Graph and Twitter URLs are absolute.
   unverifiable comparisons with other apps.
 - Primary CTA: the Download section, then `releases/latest` (never a
   hard-coded tag or a direct DMG link).
-- Size: quote the published Apple Silicon **DMG** only when verified from the
-  current release asset (v0.4.1 is about **3.7 MB**). Do not claim an installed
-  `.app` size unless it was re-measured for that version.
+- Size: quote the published Apple Silicon **DMG** only. Do not claim an installed
+  `.app` size unless it was re-measured for that version. The "About a N MB
+  macOS DMG" lines (and the meta description) carry `data-dmg-size`. When Pages
+  deploys, `scripts/site-dmg-size.py` reads the version from the pinned download
+  links, looks up that release's `SparkDown_<version>_aarch64.dmg` on the GitHub
+  API and writes its size in decimal MB (1 MB = 1,000,000 bytes, one decimal).
+  The text in the source is the fallback, used when the lookup fails; keep it
+  equal to the current DMG (v0.4.9 is about **4.4 MB**).
 - Platforms: Apple Silicon, macOS 10.15+ (`tauri.conf.json`
   `minimumSystemVersion`); Linux x86_64 `.deb` and AppImage; Windows is a
   preview (one line in Download, pointing at `docs/windows.md`); AUR
