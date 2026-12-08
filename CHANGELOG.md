@@ -12,13 +12,13 @@ the What's new page on sparkdown.dev are made from that section by
 `scripts/release-notes.py`. Dates are the release date in America/Chicago
 (Central Time).
 
-## [0.4.9] — 2026-12-07
+## [0.4.9] — 2026-12-08
 
 ### Highlights
 
 - **Update prompt:** when an update is ready, What's new shows its highlights and a link to the full release notes, so you can decide before you install it. **Check for Updates…** always asks again, so a newer version or new notes show without a restart.
 - **Agents on remote hosts:** once you install SparkDown's tools for an agent on a host, its chip starts the agent without asking again, also after you reopen the window or restart SparkDown. When the install fails, SparkDown says why.
-- **Local and remote folders in one window:** when a window switches from a local folder to a remote one, or back, its old terminals close instead of staying behind. A remote window you had open reconnects to its folder when you start SparkDown again.
+- **Local and remote folders in one window:** when a window switches from a local folder to a remote one, or back, its old terminals close instead of staying behind. A remote window you had open reconnects to its folder when you start SparkDown again, and a local folder you pick from **Open recent** in a remote window opens on this computer.
 - **Files in new nested folders** show up in the explorer, for example after `mkdir -p notes/2026/december` in a terminal, both when you open the folder and while it's open.
 - **Up-to-date parts:** newer versions of the editor, the Markdown, Mermaid and HTML libraries behind the preview, and the file-watching library.
 
@@ -33,8 +33,12 @@ the What's new page on sparkdown.dev are made from that section by
 - **Explorer:** files inside a folder created together with its parent (`mkdir -p docs/new`) could stay hidden, and later changes in that folder were missed. They now show up, both when a folder is first opened and while it's open.
 - **Settings → Agents:** **Remove** for an agent also runs on the host when the remote folder is open in another window.
 - **Terminals:** when a window opened a remote folder after a local one, or a local folder after a remote one, the old folder's terminals stayed open next to the new ones. They now close, together with this window's tmux sessions (other windows' sessions and your own tmux server are left alone). When one is still running, SparkDown asks first, and Cancel keeps the folder and its terminals.
-- **Remote windows after a restart:** a window that had a remote folder open came back on the welcome screen, and after you reconnected a terminal from this computer (`bash ~`) could stay in it. The window now reconnects to its folder at launch, and its terminals open on the host.
-- **Update chip:** the chip's text ("update via your package manager") was cut off in narrower windows, and in a narrow window its buttons could run over the word count. It now reads "Update … available" and keeps its size, and the full text is in its tooltip.
+- **Open recent in a remote window:** picking a folder on this computer from **Open recent** (in the command palette or on the welcome screen), or with **Open Folder…**, opened that path on the host and listed it as a remote folder in the recent list. It now opens on this computer: in a new window, or in this window after it disconnects. Remote folders in the list still reconnect to their host.
+- **Disconnect:** when a program was running in the window's terminals, the prompt said that opening the other folder would stop it. It now says that disconnecting does, and the terminal panel that was open comes back right away, on this computer, instead of staying hidden until you open a folder.
+- **Terminals in windows with no folder:** two windows with no folder open showed the same terminals, and typing in one showed in the other. Each window now has its own.
+- **Remote windows after a restart:** a window that had a remote folder open came back on the welcome screen, and after you reconnected a terminal from this computer (`bash ~`) could stay in it. The window now reconnects to its folder at launch, and its terminals open on the host. The connect also waits for you while the key passphrase dialog is open; it used to give up after 30 seconds ("timed out after 30s"). If the reconnect fails, the window stays on the welcome screen without opening a terminal on this computer.
+- **Update chip:** the chip's text ("update via your package manager") was cut off in narrower windows, and in a narrow window its buttons could run over the word count. It now reads "Update … available", with the full text in its tooltip. In a narrow window only that text shortens and its buttons keep their size.
+- **Status bar in a narrow window:** Ln/Col and Wrap could be cut off at the window edge. They now stay visible down to the smallest window size; the file path shortens first, then the word, reading time, character and line counts drop off one at a time, and then the update chip's text shortens down to "Update…".
 - **Check for Updates…** showed the update it had found earlier, with its old notes, until you restarted SparkDown. Each check now asks the server again.
 - **Closing windows (Windows and Linux):** closing every window at once, for example with the taskbar's "Close all windows", left SparkDown running in the background with no window. It now quits. Each window still asks about its unsaved changes and running terminals first. On macOS SparkDown stays in the Dock as before.
 - **Preview:** a Mermaid diagram label with an HTML id that SparkDown also uses, such as `<span id='status-bar'>`, was cut off. It now shows in full.
