@@ -88,6 +88,7 @@ vi.mock('../terminal', () => ({
 }));
 
 import { folderSessions,
+  folderRoute,
   remoteBusy,
   windowStatus,
   vfs,
@@ -121,6 +122,7 @@ import { WRITE_INTERVAL_MS } from '../app/documents';
 import { FileTree } from '../file-tree';
 import { api } from '../api';
 import { installRemoteSessions } from '../remote';
+import { commands } from '../commands';
 import { MENU } from '../event-names';
 import { userRun } from './helpers/tauri-mocks';
 
@@ -1554,6 +1556,70 @@ describe('App integration', () => {
       window.dispatchEvent(new Event('afterprint'));
     });
 
+    describe('Open recent from a remote window', () => {
+      const recentCommand = (name: string) => {
+        const cmd = commands.list().find((c) => c.title.startsWith(`Open recent: ${name}`));
+        if (!cmd) throw new Error(`no "Open recent: ${name}" command`);
+        return cmd;
+      };
+      const routes = () => invokeCalls.filter((c) => c.cmd === 'route_folder');
+      const remembered = () =>
+        invokeCalls.filter((c) => c.cmd === 'remember_recent_folder').map((c) => c.args?.entry);
+
+      async function remoteWindowWithRecents(recents: string[]): Promise<App> {
+        setConfigOnDisk({ theme: 'system', last_open_files: [], recent_folders: recents });
+        const app = await startWithRemote();
+        await app.openFolder(REMOTE_ROOT);
+        await flush();
+        expect(remote.session?.host).toBe('dev');
+        invokeCalls.length = 0;
+        return app;
+      }
+
+      it('a local folder opens in a new local window: routed as a local path, the host and its recent untouched', async () => {
+        directories.add('/docs');
+        await remoteWindowWithRecents(['/docs']);
+        folderRoute.reply = { action: 'new', label: 'w-docs' };
+        await recentCommand('docs').run();
+        await flush();
+        expect(routes().map((c) => c.args)).toEqual([
+          { dir: '/docs', newWindow: false, onHost: false },
+        ]);
+        expect(remote.session?.host).toBe('dev');
+        expect(invokeCalls.some((c) => c.cmd === 'remote_disconnect')).toBe(false);
+        expect(remembered()).toEqual([]);
+      });
+
+      it('in this window it disconnects first and opens the folder on this computer, never on the host', async () => {
+        // The same path as the remote folder: it used to count as "already
+        // open on the host" and was recorded as ssh://dev/home/u/proj.
+        directories.add('/home/u/proj');
+        vfs.set('/home/u/proj/local.md', '# local');
+        await remoteWindowWithRecents(['/home/u/proj']);
+        await recentCommand('proj').run();
+        await flush();
+        expect(routes()[0]?.args).toEqual({ dir: '/home/u/proj', newWindow: false, onHost: false });
+        expect(remote.session).toBeNull();
+        expect(remembered()).toContain('/home/u/proj');
+        expect(remembered().some((e) => String(e).startsWith('ssh://'))).toBe(false);
+      });
+
+      it('a remote recent still reconnects to its host', async () => {
+        directories.add('/docs');
+        setConfigOnDisk({ theme: 'system', last_open_files: [], recent_folders: [REMOTE_ROOT] });
+        const app = await startWithRemote();
+        await app.openFolder('/docs');
+        await flush();
+        expect(remote.session).toBeNull();
+        invokeCalls.length = 0;
+        await recentCommand('proj (dev)').run();
+        await flush();
+        expect(routes()[0]?.args).toEqual({ dir: REMOTE_ROOT, newWindow: false, onHost: false });
+        expect(remote.session?.host).toBe('dev');
+        expect(remembered()).toContain(REMOTE_ROOT);
+      });
+    });
+
     describe("a window's terminals when it switches machine", () => {
       const panelHidden = () =>
         document.getElementById('terminal-panel')?.classList.contains('hidden') ?? true;
@@ -1639,6 +1705,59 @@ describe('App integration', () => {
         await waitFor(() => terminalStub.detached.length === 1);
         expect(messageLog.some((m) => m.includes("Couldn't check this window's terminals"))).toBe(true);
         expect(remote.session).toBeNull();
+      });
+
+      /** Click the host chip and pick `label` from its menu. */
+      const pickChipMenu = (label: string) => {
+        document.getElementById('status-remote')!.click();
+        const item = [...document.querySelectorAll<HTMLElement>('.sd-ctxmenu-item')].find(
+          (el) => el.textContent === label,
+        );
+        if (!item) throw new Error(`no chip menu item "${label}"`);
+        item.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      };
+
+      it('Disconnect with a program running: the prompt says it disconnects, and the drawer comes back here', async () => {
+        terminalStub.sessions = [];
+        terminalStub.detached = [];
+        const app = await startWithRemote();
+        await app.openFolder(REMOTE_ROOT);
+        emitTauriEvent(MENU.TOGGLE_TERMINAL);
+        await waitFor(() => terminalStub.sessions.length === 1 && !panelHidden());
+        terminalStub.sessions = ['sd-1111bbbb-bash-1'];
+        remoteBusy.commands = ['sleep'];
+        messageLog.length = 0;
+        dialogResponses.ask.push(true);
+
+        pickChipMenu('Disconnect');
+        await waitFor(() => remote.session === null);
+        const prompt = messageLog.find((m) => m.includes('• sleep')) ?? '';
+        expect(prompt).toContain("Disconnecting closes this window's terminals");
+        expect(prompt.endsWith('Disconnect and stop them?')).toBe(true);
+        expect(prompt).not.toContain('Opening the other folder');
+        // No folder opens after a disconnect: the drawer comes back now,
+        // with a terminal on this computer.
+        await waitFor(() => !panelHidden() && terminalStub.sessions.length === 1);
+        expect(terminalStub.detached).toEqual([['sd-1111bbbb-bash-1']]);
+      });
+
+      it('opening a local folder from a remote window keeps the "Opening the other folder" prompt', async () => {
+        directories.add('/docs');
+        terminalStub.sessions = [];
+        terminalStub.detached = [];
+        const app = await startWithRemote();
+        await app.openFolder(REMOTE_ROOT);
+        emitTauriEvent(MENU.TOGGLE_TERMINAL);
+        await waitFor(() => terminalStub.sessions.length === 1 && !panelHidden());
+        terminalStub.sessions = ['sd-1111bbbb-bash-1'];
+        remoteBusy.commands = ['sleep'];
+        messageLog.length = 0;
+        dialogResponses.ask.push(false);
+        await app.openFolder('/docs');
+        await flush();
+        const prompt = messageLog.find((m) => m.includes('• sleep')) ?? '';
+        expect(prompt).toContain("Opening the other folder closes this window's terminals");
+        expect(prompt.endsWith('Open it and stop them?')).toBe(true);
       });
 
       it('a restored remote window reconnects at launch; its terminals open on the host, never locally first', async () => {

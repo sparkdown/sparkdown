@@ -740,7 +740,7 @@ pub async fn window_close_folder(
                 // This window is empty now: "Here" means its reloaded
                 // webview opens it; otherwise the route focuses or creates.
                 if let Ok(crate::routing::Route::Here) =
-                    crate::routing::route(&app, Some(&label), &spec, false)
+                    crate::routing::route(&app, Some(&label), &spec, false, false)
                 {
                     crate::routing::queue_open(&label, spec);
                 }

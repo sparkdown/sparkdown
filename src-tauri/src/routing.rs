@@ -129,14 +129,26 @@ pub fn reroute_after_close(queued: Option<&FolderId>, closed: Option<&FolderId>)
     }
 }
 
-/// The folder spec a request names, as seen from `caller`: `ssh://` is
-/// remote; a bare path is remote on the caller's live session, else local.
-fn folder_for(caller: Option<&str>, dir: &str) -> Result<(FolderId, String, String), String> {
+/// How a request names its folder: `ssh://` is remote; a bare path is a
+/// folder on this computer, or with `on_host` a path on the caller's live
+/// session. The recent list and Open Folder… hand over bare local paths; a
+/// remote window reading those as host paths opened them on the host.
+pub fn bare_path_on_host(dir: &str, on_host: bool) -> bool {
+    on_host && parse_ssh_url(dir).is_none()
+}
+
+/// The folder spec a request names, as seen from `caller` (see
+/// `bare_path_on_host`).
+fn folder_for(
+    caller: Option<&str>,
+    dir: &str,
+    on_host: bool,
+) -> Result<(FolderId, String, String), String> {
     if let Some((host, path)) = parse_ssh_url(dir) {
         let f = remote_folder_id(&host, &path)?;
         return Ok((f, dir.to_string(), format!("{host}:{path}")));
     }
-    if let Some(label) = caller {
+    if let Some(label) = caller.filter(|_| bare_path_on_host(dir, on_host)) {
         let _scope = windows::enter(label);
         if let Some(s) = crate::remote::current_session() {
             let f = remote_folder_id(&s.host, dir)?;
@@ -157,8 +169,9 @@ pub fn route(
     caller: Option<&str>,
     dir: &str,
     new_window: bool,
+    on_host: bool,
 ) -> Result<Route, String> {
-    let (folder, spec, display) = folder_for(caller, dir)?;
+    let (folder, spec, display) = folder_for(caller, dir, on_host)?;
     let route = {
         let mut reg = windows::registry();
         let r = decide_with(&reg, caller, &folder, new_window);
@@ -196,21 +209,23 @@ pub fn focus(app: &AppHandle, label: &str) {
 
 // --- Commands --------------------------------------------------------------------
 
-/// Ask where `dir` (a local path, a path on this window's remote session,
-/// or `ssh://host/path`) opens. `here` = the caller opens it itself.
-/// Unresolvable input (a missing folder, a bad host) answers `here` so the
-/// caller's own open reports the error as before.
+/// Ask where `dir` (a local path, with `on_host` a path on this window's
+/// remote session, or `ssh://host/path`) opens. `here` = the caller opens
+/// it itself. Unresolvable input (a missing folder, a bad host) answers
+/// `here` so the caller's own open reports the error as before.
 #[tauri::command]
 pub async fn route_folder(
     app: AppHandle,
     webview_window: tauri::WebviewWindow,
     dir: String,
     new_window: Option<bool>,
+    on_host: Option<bool>,
 ) -> Result<Route, String> {
     let label = webview_window.label().to_string();
     let new_window = new_window.unwrap_or(false);
+    let on_host = on_host.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(route(&app, Some(&label), &dir, new_window).unwrap_or(Route::Here))
+        Ok(route(&app, Some(&label), &dir, new_window, on_host).unwrap_or(Route::Here))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -224,7 +239,7 @@ pub async fn window_numbers_for(specs: Vec<String>) -> Result<Vec<Option<usize>>
     tauri::async_runtime::spawn_blocking(move || {
         let ids: Vec<Option<FolderId>> = specs
             .iter()
-            .map(|s| folder_for(None, s).ok().map(|(f, _, _)| f))
+            .map(|s| folder_for(None, s, false).ok().map(|(f, _, _)| f))
             .collect();
         let reg = windows::registry();
         Ok(numbers_for(&reg, &ids))
@@ -296,7 +311,7 @@ pub fn route_forwarded(
     for p in paths {
         let is_dir = std::path::Path::new(p).is_dir();
         if is_dir {
-            match route(app, focused.as_deref(), p, new_window) {
+            match route(app, focused.as_deref(), p, new_window, false) {
                 Ok(Route::Here) => {
                     if let Some(f) = &focused {
                         // Claim it now so a second folder in the same
@@ -592,6 +607,37 @@ mod tests {
             decide(&reg, Some("w-a"), &local("/b")),
             Route::New(format!("{l}-2"))
         );
+    }
+
+    /// The recent list and Open Folder… hand over bare local paths: in a
+    /// window with a remote session they stay local (they opened on the
+    /// host before); only the connect flow's `on_host` paths are remote.
+    #[test]
+    fn a_bare_path_is_local_unless_on_host() {
+        assert!(!bare_path_on_host("/home/me/notes", false));
+        assert!(bare_path_on_host("/home/me/notes", true));
+        assert!(!bare_path_on_host("ssh://box/srv/a", true));
+
+        let label = "w-route-bare-local-test";
+        {
+            let _scope = windows::enter(label);
+            crate::remote::set_session_for_test(Some(crate::remote::RemoteSession {
+                host: "sd-test-host".into(),
+                path: "/srv/proj".into(),
+                home: String::new(),
+            }));
+        }
+        let dir = std::env::temp_dir();
+        let dir = dir.to_string_lossy().to_string();
+        let got = folder_for(Some(label), &dir, false);
+        {
+            let _scope = windows::enter(label);
+            crate::remote::set_session_for_test(None);
+        }
+        let (folder, spec, display) = got.expect("a local folder");
+        assert!(matches!(folder, FolderId::Local { .. }), "{folder:?}");
+        assert_eq!(spec, dir);
+        assert_eq!(display, dir);
     }
 
     #[test]

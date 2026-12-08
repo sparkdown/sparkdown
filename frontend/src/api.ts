@@ -116,10 +116,11 @@ export const api = {
   /** A local folder's saved tabs (session.rs folder sessions), or null. */
   folderSession: (dir: string) =>
     invoke<{ open_files: string[]; active_file: string | null } | null>("folder_session", { dir }),
-  /** Open Folder routing (#62): where `dir` (local, on this window's
-   *  session, or ssh://host/path) opens. `here` = this window opens it. */
-  routeFolder: (dir: string, newWindow = false) =>
-    invoke<FolderRoute>("route_folder", { dir, newWindow }),
+  /** Open Folder routing (#62): where `dir` opens. `here` = this window
+   *  opens it. A bare path is a folder on this computer unless `onHost`
+   *  (a path on this window's remote session); `ssh://host/path` is remote. */
+  routeFolder: (dir: string, newWindow = false, onHost = false) =>
+    invoke<FolderRoute>("route_folder", { dir, newWindow, onHost }),
   /** #66: for each recent spec, the number of the window that has it open. */
   windowNumbersFor: (specs: string[]) =>
     invoke<Array<number | null>>("window_numbers_for", { specs }),

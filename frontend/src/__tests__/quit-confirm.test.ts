@@ -121,4 +121,21 @@ describe("local ↔ remote switch closes this window's terminals", () => {
     expect(u).toContain("Couldn't check this window's terminals");
     expect(u.endsWith("Open it anyway?")).toBe(true);
   });
+
+  it("on Disconnect it says it disconnects, not that another folder opens", async () => {
+    const { originSwitchConfirmText } = await import("../app/lifecycle");
+    const t = originSwitchConfirmText(
+      { busy: [{ window: "", command: "sleep", keeps_running: false }], unsaved: [] },
+      "disconnect",
+    )!;
+    expect(t).toContain("Disconnecting closes this window's terminals and stops it");
+    expect(t).not.toContain("Opening the other folder");
+    expect(t.endsWith("Disconnect and stop them?")).toBe(true);
+    const u = originSwitchConfirmText(
+      { busy: [{ window: "", command: "", unchecked: "ssh: timed out" }], unsaved: [] },
+      "disconnect",
+    )!;
+    expect(u).toContain("(ssh: timed out). Disconnecting closes them.");
+    expect(u.endsWith("Disconnect anyway?")).toBe(true);
+  });
 });

@@ -19,7 +19,13 @@ import { showContextMenu } from './context-menu';
  * workspace (or not at all, if the user cancelled).
  */
 export interface RemoteHandler {
-  openFolder(dir: string, openResolved: (dir: string) => Promise<void>): Promise<void>;
+  /** `opts.onHost`: a bare `dir` is a path on this window's session; else
+   *  a bare path is a folder on this computer. */
+  openFolder(
+    dir: string,
+    openResolved: (dir: string) => Promise<void>,
+    opts?: { onHost?: boolean },
+  ): Promise<void>;
   /** Called once the App UI is built (at once if it already is): inject the
    *  menu / welcome / status-chip UI and pick up a surviving session. */
   attach(): void;
@@ -30,16 +36,19 @@ export interface RemoteHandler {
 export interface RemoteApp {
   /** Register the folder-open router. Safe to call before App.init(). */
   setRemoteHandler(handler: RemoteHandler): void;
-  /** Open a folder through the router (a local path or ssh://host/path). */
-  openFolder(dir: string): Promise<void>;
+  /** Open a folder through the router: ssh://host/path, a local path, or
+   *  with `onHost` a path on this window's session. */
+  openFolder(dir: string, opts?: { onHost?: boolean }): Promise<void>;
   /** Tell the status bar the remote root, so file paths show as ~/relative
    *  next to the host chip (null = local again, show full paths). */
   setRemotePathBase(base: string | null): void;
   /** Persist a recent-folders entry (local path or ssh://host/path). */
   rememberRecentFolder(entry: string): void;
   /** Before the active machine changes (connect / disconnect / host switch):
-   *  resolve dirty tabs from other machines. False = user cancelled. */
-  prepareOriginSwitch(target: string | null): Promise<boolean>;
+   *  resolve dirty tabs from other machines. False = user cancelled.
+   *  `kind`: 'disconnect' when no folder opens after it (the chip's
+   *  Disconnect), else 'open' (the default). */
+  prepareOriginSwitch(target: string | null, kind?: OriginSwitchKind): Promise<boolean>;
   /** After the backend switched: close other-machine tabs, stamp new tabs,
    *  reset the workspace (tree, watcher, Changes, terminal cwd). */
   commitOriginSwitch(target: string | null): void;
@@ -47,6 +56,10 @@ export interface RemoteApp {
    *  machine did not change, so undo what prepare paused. */
   cancelOriginSwitch(): void;
 }
+
+/** Why the window changes machine: to open another folder, or only to
+ *  disconnect (no folder opens after it). */
+export type OriginSwitchKind = 'open' | 'disconnect';
 
 /** Thrown when the user cancels the unsaved-changes prompt of a switch. */
 class OriginSwitchCancelled extends Error {
@@ -169,20 +182,23 @@ export class RemoteSessions {
    *  ready. Safe to call before or after App.init(). */
   install(): this {
     this.app.setRemoteHandler({
-      openFolder: (dir, openResolved) => this.routeFolderOpen(dir, openResolved),
+      openFolder: (dir, openResolved, opts) =>
+        this.routeFolderOpen(dir, openResolved, !!opts?.onHost),
       attach: () => this.attach(),
       openRemoteDialog: () => void this.openDialog(),
     });
     return this;
   }
 
-  /** RemoteHandler.openFolder: reconnect for ssh:// entries, else open the
-   *  path (leaving the remote workspace if it is a different folder). */
+  /** RemoteHandler.openFolder: reconnect for ssh:// entries; a local path
+   *  leaves the remote workspace first; a path on the host (`onHost`) opens
+   *  there. */
   private async routeFolderOpen(
     dir: string,
     openResolved: (dir: string) => Promise<void>,
+    onHost: boolean,
   ): Promise<void> {
-    const openPath = (path: string) => this.openResolvedPath(path, openResolved);
+    const openPath = (path: string) => this.openResolvedPath(path, openResolved, true);
     const remote = parseRemoteRecent(dir);
     if (remote) {
       // This page opens the session itself: attach() must not treat it as
@@ -206,17 +222,19 @@ export class RemoteSessions {
       }
       return;
     }
-    await openPath(dir);
+    await this.openResolvedPath(dir, openResolved, onHost);
   }
 
-  /** Open a concrete (already-resolved) path; disconnect if leaving remote. */
+  /** Open a concrete (already-resolved) path; disconnect if leaving remote:
+   *  for a local folder, or another folder than the session's. */
   private async openResolvedPath(
     dir: string,
     openResolved: (dir: string) => Promise<void>,
+    onHost: boolean,
   ): Promise<void> {
     const session = await api.remoteSession().catch(() => null);
-    if (session && dir !== session.path) {
-      if (!(await this.disconnect())) return;
+    if (session && (!onHost || dir !== session.path)) {
+      if (!(await this.disconnect({ thenOpen: true }))) return;
     }
     await openResolved(dir);
     // openFolder remembered the bare remote path; rewrite as ssh://host/path
@@ -326,9 +344,11 @@ export class RemoteSessions {
     chip.title = `Remote session: ${session.host}:${session.path} (click to disconnect or switch)`;
   }
 
-  /** Backend disconnect wrapped in the tab-origin switch. False = cancelled. */
-  async disconnect(): Promise<boolean> {
-    if (!(await this.app.prepareOriginSwitch(null))) return false;
+  /** Backend disconnect wrapped in the tab-origin switch. False = cancelled.
+   *  `thenOpen`: a local folder opens right after (its prompt says so). */
+  async disconnect(opts: { thenOpen?: boolean } = {}): Promise<boolean> {
+    const kind: OriginSwitchKind = opts.thenOpen ? 'open' : 'disconnect';
+    if (!(await this.app.prepareOriginSwitch(null, kind))) return false;
     await api.remoteDisconnect().catch(() => undefined);
     this.renderStatusChip(null);
     this.app.setRemotePathBase(null);
@@ -522,7 +542,9 @@ export class RemoteSessions {
       err.classList.remove('hidden');
     };
     const connectOnce = () =>
-      this.connect(currentAlias, pathInput.value.trim() || '~', (dir) => this.app.openFolder(dir));
+      this.connect(currentAlias, pathInput.value.trim() || '~', (dir) =>
+        this.app.openFolder(dir, { onHost: true }),
+      );
     let currentAlias = '';
     const submit = async (): Promise<void> => {
       err.classList.add('hidden');

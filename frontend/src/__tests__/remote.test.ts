@@ -98,9 +98,13 @@ describe('remote sessions UI', () => {
   /** Ordered log of origin-switch hooks, interleaved with backend calls. */
   let switches: string[];
   let allowSwitch: boolean;
+  /** The kind each prepareOriginSwitch call was made with. */
+  let kinds: string[];
   let app: RemoteApp;
   /** What installRemoteSessions registered via app.setRemoteHandler. */
   let handler: RemoteHandler | null;
+  /** The connect flow's open: the session's folder, a path on the host. */
+  const openOnHost = (dir: string) => app.openFolder(dir, { onHost: true });
 
   beforeEach(() => {
     opened = [];
@@ -108,6 +112,7 @@ describe('remote sessions UI', () => {
     remembered = [];
     switches = [];
     allowSwitch = true;
+    kinds = [];
     handler = null;
     // Mirrors App: openFolder routes through the registered handler, whose
     // openResolved is the real workspace open; this App is already ready,
@@ -118,12 +123,13 @@ describe('remote sessions UI', () => {
         handler = h;
         h.attach();
       },
-      openFolder: (dir: string) =>
-        handler ? handler.openFolder(dir, openResolved) : openResolved(dir),
+      openFolder: (dir: string, opts?: { onHost?: boolean }) =>
+        handler ? handler.openFolder(dir, openResolved, opts) : openResolved(dir),
       setRemotePathBase: (base: string | null) => { pathBases.push(base); },
       rememberRecentFolder: (entry: string) => { remembered.push(entry); },
-      prepareOriginSwitch: async (target: string | null) => {
+      prepareOriginSwitch: async (target: string | null, kind?: string) => {
         switches.push(`prepare:${target}`);
+        kinds.push(kind ?? 'open');
         return allowSwitch;
       },
       commitOriginSwitch: (target: string | null) => { switches.push(`commit:${target}`); },
@@ -174,7 +180,7 @@ describe('remote sessions UI', () => {
   });
 
   it('connect opens the remote path as the workspace', async () => {
-    const session = await new RemoteSessions(app).connect('dev', '~/proj', app.openFolder);
+    const session = await new RemoteSessions(app).connect('dev', '~/proj', openOnHost);
     expect(session.path).toBe('/home/u/proj');
     expect(opened).toEqual(['/home/u/proj']);
     expect(invoke).toHaveBeenCalledWith('remote_connect', { host: 'dev', path: '~/proj' });
@@ -198,7 +204,7 @@ describe('remote sessions UI', () => {
       throw new Error(cmd);
     });
     const remote = installRemoteSessions(app);
-    await remote.connect('dev', '~/proj', app.openFolder);
+    await remote.connect('dev', '~/proj', openOnHost);
     expect(opened).toEqual(['/home/u/proj']);
     expect(remembered).toContain('ssh://dev/home/u/proj');
   });
@@ -597,9 +603,31 @@ describe('remote sessions UI', () => {
       throw new Error(cmd);
     });
     installRemoteSessions(app);
-    await app.openFolder('/home/u/proj');
+    // The connect flow opens the session's own folder: a path on the host.
+    await app.openFolder('/home/u/proj', { onHost: true });
     expect(opened).toEqual(['/home/u/proj']);
     expect(remembered).toContain('ssh://dev/home/u/proj');
+  });
+
+  it('a local folder with the same path as the remote one still opens on this computer', async () => {
+    let session: { host: string; path: string } | null = { host: 'dev', path: '/home/u/proj' };
+    invoke.mockImplementation(async (...args: unknown[]) => {
+      const cmd = args[0] as string;
+      if (cmd === 'remote_session') return session;
+      if (cmd === 'remote_disconnect') {
+        session = null;
+        return;
+      }
+      throw new Error(cmd);
+    });
+    installRemoteSessions(app);
+    // A bare path from the recent list or Open Folder… is local.
+    await app.openFolder('/home/u/proj');
+    expect(session).toBeNull();
+    expect(opened).toEqual(['/home/u/proj']);
+    expect(remembered).toEqual([]);
+    // Its prompt is about opening the other folder, not a plain disconnect.
+    expect(kinds).toEqual(['open']);
   });
 
   it('git status and watch stay on the existing api commands (SSH is behind them)', () => {
@@ -639,14 +667,14 @@ describe('remote sessions UI', () => {
 
   it('the chip menu offers another remote folder', async () => {
     const remote = installRemoteSessions(app);
-    await remote.connect('dev', '~', app.openFolder);
+    await remote.connect('dev', '~', openOnHost);
     pickChipMenu('Open Another Remote Folder…');
     await vi.waitFor(() => expect(document.querySelector('.remote-dialog')).not.toBeNull());
   });
 
   it('the chip menu disconnects and clears the path base', async () => {
     const remote = installRemoteSessions(app);
-    await remote.connect('dev', '~', app.openFolder);
+    await remote.connect('dev', '~', openOnHost);
     expect(pathBases).toContain('/home/u/proj');
 
     pickChipMenu('Disconnect');
@@ -660,7 +688,7 @@ describe('remote sessions UI', () => {
     const remote = installRemoteSessions(app);
     await Promise.resolve();
     invoke.mockClear();
-    await remote.connect('dev', '~/proj', app.openFolder);
+    await remote.connect('dev', '~/proj', openOnHost);
     expect(switches).toEqual(['prepare:dev', 'commit:dev']);
     expect(opened).toEqual(['/home/u/proj']);
   });
@@ -673,7 +701,7 @@ describe('remote sessions UI', () => {
       if (args[0] === 'remote_session') return null;
       throw new Error(`unmocked ${String(args[0])}`);
     });
-    await expect(remote.connect('dev', '~/proj', app.openFolder)).rejects.toThrow('unreachable');
+    await expect(remote.connect('dev', '~/proj', openOnHost)).rejects.toThrow('unreachable');
     expect(switches).toEqual(['prepare:dev', 'cancel']);
     expect(opened).toEqual([]);
   });
@@ -706,7 +734,7 @@ describe('remote sessions UI', () => {
 
   it('the chip menu disconnect runs the origin switch to local around it', async () => {
     const remote = installRemoteSessions(app);
-    await remote.connect('dev', '~', app.openFolder);
+    await remote.connect('dev', '~', openOnHost);
     switches.length = 0;
     pickChipMenu('Disconnect');
     await vi.waitFor(() => expect(switches).toEqual(['prepare:null', 'commit:null']));
@@ -721,7 +749,7 @@ describe('remote sessions UI', () => {
   });
 
   it('reopen connects when no session is live', async () => {
-    await new RemoteSessions(app).reopen('dev', '/home/u/proj', app.openFolder);
+    await new RemoteSessions(app).reopen('dev', '/home/u/proj', openOnHost);
     expect(opened).toEqual(['/home/u/proj']);
     expect(invoke).toHaveBeenCalledWith('remote_connect', { host: 'dev', path: '/home/u/proj' });
   });

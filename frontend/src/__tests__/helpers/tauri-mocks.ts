@@ -149,7 +149,12 @@ export const systemClipboard: { paste: { kind: 'image' | 'text'; data: string } 
 
 export let dragDropHandler: ((event: { payload: unknown }) => void) | null = null;
 
+/** Reply for `route_folder` (Open Folder routing); null = unmocked, so the
+ *  app opens the folder in the asking window. */
+export const folderRoute: { reply: { action: string; label?: string } | null } = { reply: null };
+
 export function resetTauriMocks(): void {
+  folderRoute.reply = null;
   folderSessions.clear();
   vfs.clear();
   systemClipboard.paste = null;
@@ -316,6 +321,9 @@ async function mockInvoke(cmd: string, args?: Record<string, unknown>): Promise<
     case 'save_config':
       savedConfigs.push(args?.config);
       return;
+    case 'route_folder':
+      if (folderRoute.reply) return folderRoute.reply;
+      throw new Error('tauri-mocks: unmocked command "route_folder"');
     case 'remember_recent_folder': {
       const entry = args?.entry as string;
       const drop = (args?.drop as string[]) ?? [];

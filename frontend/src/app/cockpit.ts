@@ -123,6 +123,12 @@ export class CockpitController {
     this.reopenAfterSwitch();
   }
 
+  /** The switch is done and no folder opens after it (a plain disconnect):
+   *  the drawer comes back now, with no folder. */
+  reopenAfterOriginSwitch(): void {
+    this.reopenAfterSwitch();
+  }
+
   private reopenAfterSwitch(): void {
     const reopen = this.switchReopen;
     if (!reopen) return;

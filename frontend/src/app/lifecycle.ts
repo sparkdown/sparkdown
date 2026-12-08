@@ -287,12 +287,17 @@ export function closeFolderConfirmText(status: QuitStatus): string | null {
 }
 
 /** A window switching between a local and a remote folder closes its
- *  terminals (tmux sessions too): what to ask first, or null. */
-export function originSwitchConfirmText(status: QuitStatus): string | null {
+ *  terminals (tmux sessions too): what to ask first, or null. `kind`
+ *  'disconnect': the chip's Disconnect, which opens no other folder. */
+export function originSwitchConfirmText(
+  status: QuitStatus,
+  kind: "open" | "disconnect" = "open",
+): string | null {
   const all = status.busy;
   if (all.length === 0) return null;
   const busy = all.filter((b) => !b.unchecked);
   const unchecked = all.filter((b) => b.unchecked);
+  const doing = kind === "disconnect" ? "Disconnecting" : "Opening the other folder";
   const parts: string[] = [];
   if (busy.length) {
     const lines = busy
@@ -305,15 +310,16 @@ export function originSwitchConfirmText(status: QuitStatus): string | null {
         ? "A terminal in this window is"
         : `${busy.length} terminals in this window are`;
     parts.push(
-      `${n} still running:\n\n${lines}${more}\n\nOpening the other folder closes this window's terminals and stops ${busy.length === 1 ? "it" : "them"}, including tmux sessions.`,
+      `${n} still running:\n\n${lines}${more}\n\n${doing} closes this window's terminals and stops ${busy.length === 1 ? "it" : "them"}, including tmux sessions.`,
     );
   }
   if (unchecked.length) {
     parts.push(
-      `Couldn't check this window's terminals for running programs (${unchecked[0].unchecked}). Opening the other folder closes them.`,
+      `Couldn't check this window's terminals for running programs (${unchecked[0].unchecked}). ${doing} closes them.`,
     );
   }
-  const question = busy.length ? "Open it and stop them?" : "Open it anyway?";
+  const verb = kind === "disconnect" ? "Disconnect" : "Open it";
+  const question = busy.length ? `${verb} and stop them?` : `${verb} anyway?`;
   return `${parts.join("\n\n")}\n\n${question}`;
 }
 

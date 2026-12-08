@@ -15,7 +15,7 @@ import { ShortcutManager, applyShortcutLabels } from './shortcuts';
 import { EventBus } from './events';
 import { SettingsDialog } from './settings-dialog';
 import { UpdateManager } from './updater';
-import type { RemoteHandler } from './remote';
+import type { OriginSwitchKind, RemoteHandler } from './remote';
 import { isMarkdownFile, isPreviewable, debounce, createRafBatch, onlyNamesFolder, sameText } from './utils';
 import { effectiveView } from './view-mode';
 import { TIMING, LAYOUT } from './constants';
@@ -692,13 +692,21 @@ export class App {
   }
 
   /** Open a folder as the workspace. With a remote handler registered, the
-   *  request (a local path or ssh://host/path) goes through it first. */
-  async openFolder(dir: string, opts: { newWindow?: boolean } = {}): Promise<void> {
+   *  request goes through it first. `dir` is ssh://host/path, or a bare
+   *  path: a folder on this computer (the recent list, Open Folder…), or,
+   *  with `onHost`, a path on this window's remote session (the connect
+   *  flow). A remote window reading a local recent as a host path opened it
+   *  on the host and rewrote its recent entry as ssh://. */
+  async openFolder(
+    dir: string,
+    opts: { newWindow?: boolean; onHost?: boolean } = {},
+  ): Promise<void> {
     // One window per folder (#62): focus the window that has it, or let a
     // new window open it when this one is in use. `newWindow` (#66) skips
     // "this window is empty, use it".
+    const onHost = !!opts.onHost;
     const route = await api
-      .routeFolder(dir, !!opts.newWindow)
+      .routeFolder(dir, !!opts.newWindow, onHost)
       .catch(() => ({ action: 'here' as const }));
     if (route.action !== 'here') return;
     const openResolved = async (path: string) => {
@@ -706,7 +714,7 @@ export class App {
       await this.restoreFolderTabs(path);
     };
     return this.remoteHandler
-      ? this.remoteHandler.openFolder(dir, openResolved)
+      ? this.remoteHandler.openFolder(dir, openResolved, { onHost })
       : openResolved(dir);
   }
 
@@ -732,8 +740,12 @@ export class App {
   /** Remote sessions, before the backend switches machine: resolve dirty
    *  tabs (DocumentController.prepareOriginSwitch), then clear the agent
    *  context where it lives while the old routing is still active. */
-  async prepareOriginSwitch(target: string | null): Promise<boolean> {
-    if (!(await this.confirmTerminalsForOriginSwitch())) return false;
+  async prepareOriginSwitch(
+    target: string | null,
+    kind: OriginSwitchKind = 'open',
+  ): Promise<boolean> {
+    if (!(await this.confirmTerminalsForOriginSwitch(kind))) return false;
+    this.originSwitchKind = kind;
     if (!(await this.documents.prepareOriginSwitch(target))) return false;
     await this.agent.beginOriginSwitch();
     // This window's terminals belong to the machine it is leaving: close
@@ -754,10 +766,12 @@ export class App {
 
   /** Set by prepareOriginSwitch when the window leaves a local folder. */
   private stopLocalSessionsOnCommit = false;
+  /** The switch in progress: a plain disconnect opens no folder after it. */
+  private originSwitchKind: OriginSwitchKind = 'open';
 
   /** Running programs in this window's terminals: ask before a switch
    *  closes them. True = go ahead. */
-  private async confirmTerminalsForOriginSwitch(): Promise<boolean> {
+  private async confirmTerminalsForOriginSwitch(kind: OriginSwitchKind): Promise<boolean> {
     if (!this.cockpit.hasTerminals()) return true;
     const status = await quitStatusOrUnchecked(api.windowCloseStatus());
     // The core checks local terminals only; on a host, ask its tmux.
@@ -770,7 +784,7 @@ export class App {
         status.busy.push({ window: '', command: '', keeps_running: false, unchecked: String(e) });
       }
     }
-    const text = originSwitchConfirmText(status);
+    const text = originSwitchConfirmText(status, kind);
     if (!text) return true;
     try {
       return await ask(text, {
@@ -799,10 +813,15 @@ export class App {
     // No folder and no tab left: the welcome screen (a connect opens its
     // folder right after this, which hides it again).
     if (!this.tabs.activeTab()) this.welcome.show();
+    // A plain disconnect opens no folder, so the terminal drawer that was
+    // open comes back now, on this computer, instead of when a folder opens.
+    if (this.originSwitchKind === 'disconnect') this.cockpit.reopenAfterOriginSwitch();
+    this.originSwitchKind = 'open';
   }
 
   /** Remote sessions: the backend switch failed after prepare. */
   cancelOriginSwitch(): void {
+    this.originSwitchKind = 'open';
     this.agent.endOriginSwitch();
     this.stopLocalSessionsOnCommit = false;
     this.cockpit.cancelOriginSwitch();
