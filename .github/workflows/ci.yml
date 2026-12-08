@@ -112,6 +112,8 @@ jobs:
         run: python3 scripts/release-notes.py --check
       - name: Script tests
         run: bash scripts/tests/release-notes.sh
+      - name: Website DMG size tests
+        run: bash scripts/tests/site-dmg-size.sh
 
   rust:
     name: Rust (fmt, clippy, tests) — Linux

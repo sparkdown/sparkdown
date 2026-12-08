@@ -1,4 +1,4 @@
-# Deploys website/ (static, no build step) to GitHub Pages at
+# Deploys website/ (static) to GitHub Pages at
 # https://sparkdown.dev/.
 # One-time setup: Settings -> Pages -> Source: GitHub Actions.
 name: Pages
@@ -30,6 +30,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      # Fill the "About a N MB macOS DMG" lines from the DMG of the release the
+      # download links point at. If the lookup fails, the committed fallback stays.
+      - name: Set the DMG size from the pinned release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/site-dmg-size.py website/index.html
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: website
