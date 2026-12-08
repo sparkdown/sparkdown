@@ -243,7 +243,14 @@ describe('UpdateManager notice', () => {
   it('points .deb / AUR installs at the package manager, with no install button', async () => {
     backend({ update: { version: '2.0.0', install: 'package-manager' } });
     await new UpdateManager(makeHost()).check(false);
-    expect(chipText()).toBe('Update 2.0.0 available — update via your package manager');
+    // Short enough for a narrow window; the full sentence is the label's
+    // tooltip and its accessible description.
+    expect(chipText()).toBe('Update 2.0.0 available');
+    const label = chip()!.querySelector<HTMLElement>('.status-update-label')!;
+    const full = 'Update 2.0.0 available — update via your package manager';
+    expect(label.title).toBe(full);
+    const desc = document.getElementById(label.getAttribute('aria-describedby')!);
+    expect(desc?.textContent).toBe(full);
     expect(buttons()).toEqual(['Dismiss']);
   });
 
@@ -253,6 +260,10 @@ describe('UpdateManager notice', () => {
     });
     await new UpdateManager(makeHost()).check(false);
     expect(chipText()).toBe('Update 2.1.0 available');
+    // Any label the bar has to cut is readable in its tooltip.
+    expect(chip()!.querySelector<HTMLElement>('.status-update-label')!.title).toBe(
+      'Update 2.1.0 available',
+    );
     expect(buttons()).toEqual(['Download', 'Later']);
     expect(chip()?.title).toContain('/Applications');
     click('Download');

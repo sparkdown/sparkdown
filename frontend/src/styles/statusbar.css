@@ -151,6 +151,18 @@ button.status-item:focus-visible {
 .status-update-label {
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+/* The chip's longer sentence (aria-describedby target): read out, not shown. */
+.status-update-detail {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .status-update-btn {

@@ -236,10 +236,12 @@ export class UpdateManager {
       ? [{ label: "What's new", onClick: () => this.showNotes() }]
       : [];
     const choices = this.choices(update);
-    this.showChip(choiceText(update), [
-      ...notes,
-      ...choices.map((c) => ({ label: c.label, onClick: c.onClick })),
-    ]);
+    this.showChip(
+      `Update ${update.version} available`,
+      [...notes, ...choices.map((c) => ({ label: c.label, onClick: c.onClick }))],
+      0,
+      choiceDetail(update),
+    );
     if (this.chip && update.install === 'manual' && update.reason) {
       this.chip.title = `Can't install here: ${update.reason}`;
     }
@@ -294,8 +296,13 @@ export class UpdateManager {
     return { label: 'Dismiss', onClick: () => this.hide() };
   }
 
-  /** Render the status-bar chip, creating it on first use. */
-  private showChip(text: string, buttons: ChipButton[], autoHideMs = 0): void {
+  /**
+   * Render the status-bar chip, creating it on first use. The label stays
+   * short so it fits a narrow window; `detail` (the longer sentence) and the
+   * label itself, when the bar has to cut it, are in the label's tooltip,
+   * and `detail` is also the label's accessible description.
+   */
+  private showChip(text: string, buttons: ChipButton[], autoHideMs = 0, detail?: string): void {
     if (this.hideTimer) {
       clearTimeout(this.hideTimer);
       this.hideTimer = null;
@@ -307,7 +314,16 @@ export class UpdateManager {
     const label = document.createElement('span');
     label.className = 'status-update-label';
     label.textContent = text;
+    label.title = detail ?? text;
     chip.appendChild(label);
+    if (detail) {
+      const desc = document.createElement('span');
+      desc.id = 'status-update-detail';
+      desc.className = 'status-update-detail';
+      desc.textContent = detail;
+      label.setAttribute('aria-describedby', desc.id);
+      chip.appendChild(desc);
+    }
     for (const b of buttons) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -321,8 +337,10 @@ export class UpdateManager {
   }
 
   private setLabel(text: string): void {
-    const label = this.chip?.querySelector('.status-update-label');
-    if (label) label.textContent = text;
+    const label = this.chip?.querySelector<HTMLElement>('.status-update-label');
+    if (!label) return;
+    label.textContent = text;
+    label.title = text;
   }
 
   private hide(): void {
@@ -353,10 +371,11 @@ function hasNotes(update: UpdateInfo): boolean {
   return highlightsFromNotes(update.notes) !== '';
 }
 
-function choiceText(update: UpdateInfo): string {
+/** The longer sentence behind the chip's short label, if any. */
+function choiceDetail(update: UpdateInfo): string | undefined {
   return update.install === 'package-manager'
     ? `Update ${update.version} available — update via your package manager`
-    : `Update ${update.version} available`;
+    : undefined;
 }
 
 function errorText(err: unknown): string {
