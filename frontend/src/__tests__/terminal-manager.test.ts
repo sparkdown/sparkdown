@@ -1237,6 +1237,7 @@ describe('TerminalPane resize / write / paste', () => {
 
 
 describe('TerminalManager agent launch', () => {
+  let mgr0: TerminalManager | null = null;
   const SHIM = { program: '/opt/sd/sparkdown', args: ['--mcp-stdio'] };
   const agents = [
     { id: 'claude', label: 'Claude Code', bin: 'claude', found: true },
@@ -1365,6 +1366,60 @@ describe('TerminalManager agent launch', () => {
     await flush();
     const chips = [...host.querySelectorAll<HTMLElement>('.terminal-agent-btn')].map((b) => b.dataset.bin);
     expect(chips).toEqual(['claude']);
+  });
+
+  it('a chip pressed and then replaced by a re-render still launches on the click', async () => {
+    // A restored window re-renders its headers (focus moves to the pane that
+    // reattached) between the press and the release; the click then lands on
+    // the pane, not on the chip it started on.
+    api.mcpShimCommand.mockImplementation(async () => SHIM);
+    api.mcpAgentInstalled.mockImplementation(async () => false);
+    const { mgr, host } = await managerWithAgents(false);
+    await mgr.splitFocused('row');
+    mgr.activate('term-1');
+    const chip = card(host, 'term-1').querySelector<HTMLElement>('.terminal-agent-btn[data-bin="grok"]')!;
+    chip.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+    mgr.activate('term-2'); // the chips move to the other pane: the old button is gone
+    expect(chip.isConnected).toBe(false);
+    card(host, 'term-1').dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
+    await flush();
+    await flush();
+    expect(api.mcpAgentInstalled).toHaveBeenCalledWith('grok');
+    expect(document.querySelector('.mcp-prompt')).not.toBeNull();
+  });
+
+  it('a click on a pane that no chip was pressed on launches nothing', async () => {
+    api.mcpShimCommand.mockImplementation(async () => SHIM);
+    const { host } = await managerWithAgents(false);
+    card(host, 'term-1').dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
+    await flush();
+    expect(api.mcpShimCommand).not.toHaveBeenCalled();
+  });
+
+  it('a re-scan that keeps the same agents keeps the same chip buttons', async () => {
+    const { mgr, host } = await managerWithAgents(false);
+    const before = card(host, 'term-1').querySelector('.terminal-agent-btn[data-bin="grok"]');
+    api.detectAgents.mockImplementation(async () => [agents[1]]); // claude gone, grok stays
+    mgr.setCwd('/remote/proj');
+    await flush();
+    await flush();
+    const after = card(host, 'term-1').querySelector('.terminal-agent-btn[data-bin="grok"]');
+    expect(card(host, 'term-1').querySelectorAll('.terminal-agent-btn')).toHaveLength(1);
+    expect(after).toBe(before);
+  });
+
+  it('a launch whose machine keeps changing still goes ahead on the last round', async () => {
+    api.mcpShimCommand.mockImplementation(async () => {
+      mgr0!.setCwd(`/c${Math.random()}`); // the window moves under every check
+      return SHIM;
+    });
+    api.mcpAgentInstalled.mockImplementation(async () => true);
+    const m = await managerWithAgents(false);
+    mgr0 = m.mgr;
+    await clickAgent(m.host, 'grok');
+    await flush();
+    expect(api.mcpShimCommand).toHaveBeenCalledTimes(3);
+    expect(api.terminalStart).toHaveBeenCalledTimes(1);
   });
 
   it('no shim: no install check, file-bridge prompt fallback', async () => {

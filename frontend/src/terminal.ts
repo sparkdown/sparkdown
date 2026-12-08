@@ -1199,6 +1199,8 @@ const KEYS = MAC
   ? { right: '⌘D', down: '⌘⇧D', close: '⌘W' }
   : { right: 'Ctrl+Shift+D', down: 'Ctrl+Shift+E', close: 'Ctrl+Shift+W' };
 const AT_MAX = `${MAX_PANES} panes is the maximum: close one to split`;
+/** A press on an agent chip counts for its click this long (ms). */
+const PRESSED_CHIP_MS = 1500;
 
 /**
  * The terminal split grid (spec item 6). A binary tree of rows / columns
@@ -1296,6 +1298,10 @@ export class TerminalManager {
     this.windowFocused = document.hasFocus();
     this.host.addEventListener('click', (e) => this.onHostClick(e));
     this.host.addEventListener('mousedown', (e) => {
+      const chip = e.target instanceof Element ? e.target.closest<HTMLElement>('.terminal-agent-btn') : null;
+      this.pressedChip = chip?.dataset.bin && e.button === 0 ? { bin: chip.dataset.bin, at: Date.now() } : null;
+    });
+    this.host.addEventListener('mousedown', (e) => {
       const b = e.target instanceof Element ? e.target.closest<HTMLElement>('[data-act]') : null;
       if (b?.dataset.act === 'split-right' || b?.dataset.act === 'split-down') {
         this.onSplitPointer(e, b.dataset.act);
@@ -1350,10 +1356,14 @@ export class TerminalManager {
     // the other, which starts the agent with no question or not at all. So:
     // wait for the window's remote state first, and start over once if the
     // machine changed while the checks ran.
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const ROUNDS = 3;
+    for (let attempt = 0; attempt < ROUNDS; attempt++) {
       await this.remoteReady;
       const epoch = this.machineEpoch;
-      const done = await this.launchAgentOnce(bin, () => epoch !== this.machineEpoch);
+      // The last round goes through whatever it reads: a click never ends
+      // with nothing started.
+      const last = attempt === ROUNDS - 1;
+      const done = await this.launchAgentOnce(bin, () => !last && epoch !== this.machineEpoch);
       if (done !== 'changed') return;
     }
   }
@@ -2072,11 +2082,26 @@ export class TerminalManager {
     }
   }
 
+  /** The agent chip a press started on, for a click whose chip was replaced
+   *  before the button came up (the click then lands on a parent). */
+  private pressedChip: { bin: string; at: number } | null = null;
+
   private onHostClick(e: MouseEvent): void {
     const target = e.target as HTMLElement;
+    const pressed = this.pressedChip;
+    this.pressedChip = null;
     const agentBtn = target.closest<HTMLElement>('.terminal-agent-btn');
     if (agentBtn?.dataset.bin) {
       void this.launchAgent(agentBtn.dataset.bin);
+      return;
+    }
+    if (
+      pressed &&
+      Date.now() - pressed.at < PRESSED_CHIP_MS &&
+      !target.closest('button, input, textarea, select, a, .xterm') &&
+      this.agents.some((a) => a.bin === pressed.bin)
+    ) {
+      void this.launchAgent(pressed.bin);
       return;
     }
     const btn = target.closest<HTMLButtonElement>('[data-act]');
@@ -2246,17 +2271,24 @@ export class TerminalManager {
       const want = focused ? this.agents.map((a) => a.bin).join(',') : '';
       if (chips.dataset.bins !== want) {
         chips.dataset.bins = want;
-        chips.replaceChildren();
+        // Keep the button a pointer is already on: a chip that is replaced
+        // between mouse-down and mouse-up loses its click.
+        const keep = new Map<string, HTMLElement>();
+        for (const old of chips.querySelectorAll<HTMLElement>('.terminal-agent-btn')) {
+          if (old.dataset.bin) keep.set(old.dataset.bin, old);
+        }
+        const next: HTMLElement[] = [];
         if (focused) {
           for (const a of this.agents) {
-            const btn = document.createElement('button');
+            const btn = keep.get(a.bin) ?? document.createElement('button');
             btn.className = 'terminal-agent-btn';
             btn.dataset.bin = a.bin;
             btn.innerHTML = agentIconHtml(a.id, a.label);
             btn.setAttribute('aria-label', `Launch ${a.label}`);
-            chips.appendChild(btn);
+            next.push(btn);
           }
         }
+        chips.replaceChildren(...next);
       }
       for (const btn of chips.querySelectorAll<HTMLElement>('.terminal-agent-btn')) {
         const label = this.agents.find((a) => a.bin === btn.dataset.bin)?.label ?? btn.dataset.bin;
