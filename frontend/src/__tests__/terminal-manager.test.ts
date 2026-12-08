@@ -576,6 +576,34 @@ describe('TerminalManager split grid', () => {
     expect(api.tmuxKillSession).toHaveBeenCalledWith(session);
   });
 
+  it('detachAll (local ↔ remote switch) drops every pane, keeps the sessions for the caller', async () => {
+    const mem = memoryStore();
+    const { mgr, host } = makeManager({ tmux: true, store: mem.store });
+    const onEmpty = vi.fn();
+    mgr.setOnEmpty(onEmpty);
+    await mgr.addTerminal();
+    await mgr.splitFocused('row');
+    const started = api.terminalStart.mock.calls.map((c) => c[4]);
+    const key = last(mem.saves)![0];
+    const sessions = mgr.detachAll();
+    expect(sessions).toEqual(started);
+    expect(mgr.count).toBe(0);
+    expect(mgr.hasPanes()).toBe(false);
+    expect(mgr.layout).toBeNull();
+    expect(cards(host)).toHaveLength(0);
+    // Each pty closes; the tmux sessions are not killed here (the caller
+    // stops them on the machine they live on) and the drawer is the
+    // cockpit's call, so no onEmpty.
+    expect(api.terminalClose).toHaveBeenCalledTimes(2);
+    expect(api.tmuxKillSession).not.toHaveBeenCalled();
+    expect(onEmpty).not.toHaveBeenCalled();
+    // The old workspace's layout is forgotten.
+    expect(last(mem.saves)).toEqual([key, null]);
+    // A pane opened afterwards starts fresh.
+    await mgr.addTerminal();
+    expect(mgr.count).toBe(1);
+  });
+
   it('pane header: live dot, process name, folder; remote panes show the host', async () => {
     const { mgr, host } = makeManager({ cwd: '/Users/me/Projects/app' });
     await mgr.addTerminal();

@@ -19,6 +19,12 @@ last_active_file?: string | null,
  */
 window_folder?: string | null, 
 /**
+ * The remote folder this window reconnects to at launch, as
+ * `ssh://host/abs/path` (window section, read-only for the frontend;
+ * see session.rs).
+ */
+window_remote_folder?: string | null, 
+/**
  * Recently opened folder roots (most-recent first), for the welcome
  * screen's quick-reopen. Capped by the frontend.
  */

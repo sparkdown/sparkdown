@@ -53,6 +53,10 @@ export const failingWrites = new Set<string>();
 
 export const invokeCalls: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
 export const quitCalls = { count: 0 };
+/** What `window_close_status` reports (this window's running terminals). */
+export const windowStatus: {
+  close: { busy: Array<Record<string, unknown>>; unsaved: string[] };
+} = { close: { busy: [], unsaved: [] } };
 /** Saved tabs per local folder (`folder_session`, session.rs folder sessions). */
 export const folderSessions = new Map<string, { open_files: string[]; active_file: string | null }>();
 const quitGate = { busy: false };
@@ -113,6 +117,8 @@ export const dialogResponses = {
   message: [] as Array<'Yes' | 'No' | 'Cancel'>,
   save: [] as Array<string | null>,
   open: [] as Array<string | null>,
+  /** Answers for ask() (Yes/No confirms), in order; default true. */
+  ask: [] as boolean[],
 };
 
 /** Options of every save() dialog shown (defaultPath etc.), in order. */
@@ -148,6 +154,7 @@ export function resetTauriMocks(): void {
   for (const k of Object.keys(changePrints)) delete changePrints[k];
   remoteVfs.clear();
   remote.session = null;
+  windowStatus.close = { busy: [], unsaved: [] };
   directories.clear();
   savedConfigs.length = 0;
   configOnDisk = null;
@@ -161,6 +168,7 @@ export function resetTauriMocks(): void {
   dialogResponses.save.length = 0;
   saveCalls.length = 0;
   dialogResponses.open.length = 0;
+  dialogResponses.ask.length = 0;
   messageLog.length = 0;
   eventHandlers.clear();
   dragDropHandler = null;
@@ -332,6 +340,10 @@ async function mockInvoke(cmd: string, args?: Record<string, unknown>): Promise<
       return true;
     case 'quit_status':
       return { busy: [], unsaved: [] };
+    case 'window_close_status':
+      return windowStatus.close;
+    case 'tmux_kill_local_window_sessions':
+      return [];
     case 'copy_text':
     case 'print_webview':
     case 'copy_file':
@@ -562,6 +574,10 @@ export const dialogMock = {
     return dialogResponses.save.shift() ?? null;
   },
   open: async () => dialogResponses.open.shift() ?? null,
+  ask: async (text: string) => {
+    messageLog.push(text);
+    return dialogResponses.ask.shift() ?? true;
+  },
 };
 
 /** Diagram themes asked of the stub preview, in order: `export:<theme>` for

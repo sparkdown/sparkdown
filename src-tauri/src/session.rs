@@ -41,6 +41,16 @@ pub struct Geometry {
     pub maximized: bool,
 }
 
+/// A remote window's display name (`host:/abs/path`, see
+/// routing::window_set_remote_folder) as the `ssh://host/abs/path` form the
+/// frontend reconnects with. The host part may carry `:port`, so the split is
+/// at the first `:/`.
+fn remote_spec_of_display(display: &str) -> Option<String> {
+    let i = display.find(":/")?;
+    let (host, path) = (&display[..i], &display[i + 1..]);
+    (!host.is_empty() && !host.contains('/')).then(|| format!("ssh://{host}{path}"))
+}
+
 /// One window's saved state.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WindowSession {
@@ -141,7 +151,12 @@ impl Default for Stored {
 }
 
 /// Window-local fields that are not shared preferences.
-const WINDOW_KEYS: &[&str] = &["last_open_files", "last_active_file", "window_folder"];
+const WINDOW_KEYS: &[&str] = &[
+    "last_open_files",
+    "last_active_file",
+    "window_folder",
+    "window_remote_folder",
+];
 
 fn prefs_of(cfg: &AppConfig) -> Map<String, Value> {
     let Value::Object(mut m) = serde_json::to_value(cfg).unwrap_or(Value::Null) else {
@@ -294,6 +309,14 @@ impl Stored {
         v.insert(
             "window_folder".into(),
             serde_json::to_value(folder).unwrap_or_default(),
+        );
+        let remote = w.and_then(|w| match &w.folder {
+            Some(FolderId::Remote { .. }) => w.display.as_deref().and_then(remote_spec_of_display),
+            _ => None,
+        });
+        v.insert(
+            "window_remote_folder".into(),
+            serde_json::to_value(remote).unwrap_or_default(),
         );
         serde_json::from_value(Value::Object(v)).unwrap_or_default()
     }
@@ -1559,6 +1582,37 @@ mod tests {
             Stored::parse(&s.to_json(), None).prefs.get("future_pref"),
             Some(&Value::from(7))
         );
+    }
+
+    #[test]
+    fn a_remote_window_reconnects_to_its_folder_at_launch() {
+        let mut s = Stored::default();
+        let remote = FolderId::Remote {
+            user: "u".into(),
+            hostname: "127.0.0.1".into(),
+            port: 22022,
+            path: "/srv/notes".into(),
+        };
+        s.apply_save(
+            "w-r",
+            None,
+            &AppConfig::default(),
+            Some((remote, Some("sd-direct:/srv/notes".into()))),
+        );
+        let cfg = s.config_for("w-r");
+        assert_eq!(
+            cfg.window_remote_folder.as_deref(),
+            Some("ssh://sd-direct/srv/notes")
+        );
+        assert_eq!(cfg.window_folder, None);
+        // A window section is never written back as a preference.
+        assert!(!prefs_of(&cfg).contains_key("window_remote_folder"));
+        assert_eq!(
+            remote_spec_of_display("me@host:2222:/a b/c").as_deref(),
+            Some("ssh://me@host:2222/a b/c")
+        );
+        assert_eq!(remote_spec_of_display("no-path"), None);
+        assert_eq!(remote_spec_of_display(":/x"), None);
     }
 
     #[test]

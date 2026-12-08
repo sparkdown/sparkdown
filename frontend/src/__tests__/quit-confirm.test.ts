@@ -101,3 +101,24 @@ describe('a failed job check never reads as "nothing running" (#99)', () => {
     expect(await quitStatusOrUnchecked(Promise.resolve(ok))).toEqual(ok);
   });
 });
+
+describe("local ↔ remote switch closes this window's terminals", () => {
+  it("asks only when something runs, and says the tmux sessions stop too", async () => {
+    const { originSwitchConfirmText } = await import("../app/lifecycle");
+    expect(originSwitchConfirmText({ busy: [], unsaved: ["x"] })).toBeNull();
+    const t = originSwitchConfirmText({
+      busy: [{ window: "repo", command: "grok", keeps_running: false }],
+      unsaved: [],
+    })!;
+    expect(t).toContain("A terminal in this window is still running");
+    expect(t).toContain("• grok");
+    expect(t).toContain("including tmux sessions");
+    expect(t.endsWith("Open it and stop them?")).toBe(true);
+    const u = originSwitchConfirmText({
+      busy: [{ window: "repo", command: "", unchecked: "timed out" }],
+      unsaved: [],
+    })!;
+    expect(u).toContain("Couldn't check this window's terminals");
+    expect(u.endsWith("Open it anyway?")).toBe(true);
+  });
+});

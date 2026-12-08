@@ -35,6 +35,12 @@ const terminalStub = vi.hoisted(() => ({
   earlySource: null as null | (() => string),
   /** What the new shell took from the type-ahead box. */
   taken: null as null | string,
+  /** tmux sessions of the panes the stub "has" (set by restoreOrCreate). */
+  sessions: [] as string[],
+  /** Every detachAll call, in order. */
+  detached: [] as string[][],
+  /** Called as restoreOrCreate starts. */
+  atRestore: null as null | (() => void),
 }));
 
 vi.mock('../terminal', () => ({
@@ -51,7 +57,13 @@ vi.mock('../terminal', () => ({
       terminalStub.earlySource = source;
     }
     hasPanes() {
-      return false;
+      return terminalStub.sessions.length > 0;
+    }
+    detachAll() {
+      const s = terminalStub.sessions;
+      terminalStub.sessions = [];
+      terminalStub.detached.push(s);
+      return s;
     }
     refitAll() {}
     setLayoutStore(store: typeof terminalStub.store) {
@@ -64,13 +76,16 @@ vi.mock('../terminal', () => ({
       return false;
     }
     async restoreOrCreate() {
+      terminalStub.atRestore?.();
       await terminalStub.gate;
       terminalStub.taken = terminalStub.earlySource?.() ?? null;
+      if (terminalStub.sessions.length === 0) terminalStub.sessions = ['sd-0000aaaa-bash-1'];
     }
   },
 }));
 
 import { folderSessions,
+  windowStatus,
   vfs,
   directories,
   savedConfigs,
@@ -1533,6 +1548,110 @@ describe('App integration', () => {
       expect(prints).toHaveLength(1);
       expect(prints[0].args).toEqual({ pdfPath: 'r.pdf' });
       window.dispatchEvent(new Event('afterprint'));
+    });
+
+    describe("a window's terminals when it switches machine", () => {
+      const panelHidden = () =>
+        document.getElementById('terminal-panel')?.classList.contains('hidden') ?? true;
+      const waitFor = async (pred: () => boolean) => {
+        for (let i = 0; i < 40 && !pred(); i++) await flush();
+        expect(pred()).toBe(true);
+      };
+      const idx = (cmd: string) => invokeCalls.findIndex((c) => c.cmd === cmd);
+
+      it('local → remote: local panes close, local sessions stop after the connect, drawer reopens on the host', async () => {
+        directories.add('/repo');
+        terminalStub.sessions = [];
+        terminalStub.detached = [];
+        const app = await startWithRemote();
+        await app.openFolder('/repo');
+        emitTauriEvent(MENU.TOGGLE_TERMINAL);
+        await waitFor(() => terminalStub.sessions.length === 1 && !panelHidden());
+        invokeCalls.length = 0;
+
+        await app.openFolder(REMOTE_ROOT);
+        await waitFor(() => terminalStub.sessions.length === 1);
+        expect(terminalStub.detached).toEqual([['sd-0000aaaa-bash-1']]);
+        // Local sessions are stopped on this machine, once the connect worked;
+        // nothing is sent to the host for them.
+        expect(idx('tmux_kill_local_window_sessions')).toBeGreaterThan(idx('remote_connect'));
+        expect(idx('tmux_kill_session')).toBe(-1);
+        // The drawer comes back with a fresh grid in the remote folder.
+        expect(panelHidden()).toBe(false);
+      });
+
+      it('remote → local: remote sessions stop on the host before the disconnect', async () => {
+        directories.add('/docs');
+        terminalStub.sessions = [];
+        terminalStub.detached = [];
+        const app = await startWithRemote();
+        await app.openFolder(REMOTE_ROOT);
+        emitTauriEvent(MENU.TOGGLE_TERMINAL);
+        await waitFor(() => terminalStub.sessions.length === 1 && !panelHidden());
+        terminalStub.sessions = ['sd-1111bbbb-bash-1', 'sd-1111bbbb-bash-2-a-grok'];
+        invokeCalls.length = 0;
+
+        await app.openFolder('/docs');
+        await waitFor(() => terminalStub.detached.length === 1);
+        expect(terminalStub.detached[0]).toEqual(['sd-1111bbbb-bash-1', 'sd-1111bbbb-bash-2-a-grok']);
+        const kills = invokeCalls.filter((c) => c.cmd === 'tmux_kill_session');
+        expect(kills.map((k) => k.args?.session)).toEqual(['sd-1111bbbb-bash-1', 'sd-1111bbbb-bash-2-a-grok']);
+        const lastKill = invokeCalls.lastIndexOf(kills[kills.length - 1]);
+        expect(lastKill).toBeLessThan(idx('remote_disconnect'));
+        expect(idx('tmux_kill_local_window_sessions')).toBe(-1);
+        expect(remote.session).toBeNull();
+      });
+
+      it('a restored remote window reconnects at launch; its terminals open on the host, never locally first', async () => {
+        terminalStub.sessions = [];
+        terminalStub.detached = [];
+        setConfigOnDisk({
+          theme: 'system',
+          last_open_files: [],
+          recent_folders: [],
+          terminal_visible: true,
+          terminal_height: 200,
+          window_remote_folder: REMOTE_ROOT,
+        });
+        document.body.innerHTML = APP_SHELL;
+        const app = new App();
+        liveApps.push(app);
+        installRemoteSessions(app);
+        let sessionAtTerminalOpen: unknown = 'not opened';
+        terminalStub.atRestore = () => {
+          sessionAtTerminalOpen = remote.session?.host ?? null;
+        };
+        await app.init();
+        await waitFor(() => terminalStub.sessions.length === 1);
+        expect(remote.session).toMatchObject({ host: 'dev', path: '/home/u/proj' });
+        expect(sessionAtTerminalOpen).toBe('dev');
+        // No local pane existed to be closed by the connect.
+        expect(terminalStub.detached.every((d) => d.length === 0)).toBe(true);
+        expect(panelHidden()).toBe(false);
+        terminalStub.atRestore = null;
+      });
+
+      it('a running program: Cancel keeps the terminals and stays local', async () => {
+        directories.add('/repo');
+        terminalStub.sessions = [];
+        terminalStub.detached = [];
+        const app = await startWithRemote();
+        await app.openFolder('/repo');
+        emitTauriEvent(MENU.TOGGLE_TERMINAL);
+        await waitFor(() => terminalStub.sessions.length === 1);
+        windowStatus.close = {
+          busy: [{ window: 'repo', command: 'sleep 300', keeps_running: false }],
+          unsaved: [],
+        };
+        dialogResponses.ask.push(false);
+
+        await app.openFolder(REMOTE_ROOT);
+        await flush();
+        expect(remote.session).toBeNull();
+        expect(idx('remote_connect')).toBe(-1);
+        expect(terminalStub.detached).toEqual([]);
+        expect(terminalStub.sessions).toEqual(['sd-0000aaaa-bash-1']);
+      });
     });
 
     it('connect closes clean local tabs; remote files then open from the host', async () => {

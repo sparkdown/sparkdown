@@ -26,7 +26,11 @@ import { HtmlScriptsController } from './app/html-scripts';
 import { DiffController } from './app/diff';
 import { ViewModeController } from './app/view-mode';
 import { DocumentController, type OpenFileOptions } from './app/documents';
-import { LifecycleController } from './app/lifecycle';
+import {
+  LifecycleController,
+  originSwitchConfirmText,
+  quitStatusOrUnchecked,
+} from './app/lifecycle';
 import { WorkspaceController } from './app/workspace';
 import { WelcomeController } from './app/welcome';
 import { AgentContextBridge } from './app/agent-context';
@@ -398,6 +402,9 @@ export class App {
     }
     // Session restore (#63): this window's folder, then its open files.
     const folder = routed ? null : this.config.window_folder;
+    // A remote window reconnects after it shows (the connect may ask for a
+    // key passphrase); its terminals open once it is connected, on the host.
+    const remoteFolder = routed || folder ? null : (this.config.window_remote_folder ?? null);
     const folderOpened = !!folder && (await api.isDirectory(folder).catch(() => false));
     if (folderOpened) {
       await this.workspace.openFolder(folder);
@@ -416,7 +423,7 @@ export class App {
       this.welcome.show();
     }
 
-    await this.cockpit.restore();
+    if (!remoteFolder) await this.cockpit.restore();
 
     // #214: Signal that the window is ready to show, right after DOM build.
     // WebKitGTK doesn't run rAF for hidden windows, so signal immediately.
@@ -426,6 +433,15 @@ export class App {
 
     this.ready = true;
     this.remoteHandler?.attach();
+    if (remoteFolder) {
+      void (async () => {
+        try {
+          await this.openFolder(remoteFolder);
+        } finally {
+          await this.cockpit.restore();
+        }
+      })();
+    }
     if (this.forwardedPaths.length > 0) {
       void this.openForwardedPaths(this.forwardedPaths.splice(0));
     }
@@ -717,9 +733,45 @@ export class App {
    *  tabs (DocumentController.prepareOriginSwitch), then clear the agent
    *  context where it lives while the old routing is still active. */
   async prepareOriginSwitch(target: string | null): Promise<boolean> {
+    if (!(await this.confirmTerminalsForOriginSwitch())) return false;
     if (!(await this.documents.prepareOriginSwitch(target))) return false;
     await this.agent.beginOriginSwitch();
+    // This window's terminals belong to the machine it is leaving: close
+    // them. Remote sessions are stopped now, while the window still routes
+    // to that host; local ones once the switch has worked (a failed connect
+    // reattaches them instead).
+    const sessions = this.cockpit.detachForOriginSwitch();
+    const from = await api.remoteSession().catch(() => null);
+    if (from) {
+      const stop = Promise.all(sessions.map((s) => api.tmuxKillSession(s).catch(() => undefined)));
+      this.cockpit.stoppingSessions(stop);
+      await stop;
+    } else {
+      this.stopLocalSessionsOnCommit = true;
+    }
     return true;
+  }
+
+  /** Set by prepareOriginSwitch when the window leaves a local folder. */
+  private stopLocalSessionsOnCommit = false;
+
+  /** Running programs in this window's terminals: ask before a switch
+   *  closes them. True = go ahead. */
+  private async confirmTerminalsForOriginSwitch(): Promise<boolean> {
+    if (!this.cockpit.hasTerminals()) return true;
+    const status = await quitStatusOrUnchecked(api.windowCloseStatus());
+    const text = originSwitchConfirmText(status);
+    if (!text) return true;
+    try {
+      return await ask(text, {
+        title: 'Terminals',
+        kind: 'warning',
+        okLabel: 'Close Terminals',
+        cancelLabel: 'Cancel',
+      });
+    } catch {
+      return false;
+    }
   }
 
   /** Remote sessions, after the backend switched: drop other-machine tabs
@@ -727,6 +779,10 @@ export class App {
    *  names a path on the old machine — workspace, watcher pin, JS trust. */
   commitOriginSwitch(target: string | null): void {
     this.documents.commitOriginSwitch(target);
+    if (this.stopLocalSessionsOnCommit) {
+      this.stopLocalSessionsOnCommit = false;
+      this.cockpit.stoppingSessions(api.tmuxKillLocalWindowSessions());
+    }
     this.workspace.resetForOriginSwitch();
     this.htmlScripts.reset();
     this.agent.endOriginSwitch();
@@ -738,6 +794,8 @@ export class App {
   /** Remote sessions: the backend switch failed after prepare. */
   cancelOriginSwitch(): void {
     this.agent.endOriginSwitch();
+    this.stopLocalSessionsOnCommit = false;
+    this.cockpit.cancelOriginSwitch();
   }
 
   /** Unsubscribe all Tauri event listeners. Called before exit. */

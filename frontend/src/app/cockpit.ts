@@ -37,6 +37,12 @@ export class CockpitController {
   private terminalsOnly = false;
   /** Which bottom-pane tab shows. */
   private bottomTab: BottomTab = 'terminals';
+  /** Set while a local ↔ remote switch has hidden the drawer: reopen it
+   *  (and Terminals Only) once the new folder is open, or on cancel. */
+  private switchReopen: { terminalsOnly: boolean } | null = null;
+  /** The old machine's sessions being stopped; a reopen waits for it, so
+   *  the new grid can't reattach a session that is about to go. */
+  private switchStop: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly ctx: AppContext,
@@ -68,9 +74,58 @@ export class CockpitController {
     return this.terminalsOnly;
   }
 
-  /** Root new shells at `dir` (null: no folder, e.g. after a disconnect). */
+  /** Root new shells at `dir` (null: no folder, e.g. after a disconnect).
+   *  A folder opened after a local ↔ remote switch brings the drawer back. */
   setCwd(dir: string | null): void {
     this.terminals?.setCwd(dir);
+    if (dir && this.switchReopen) this.reopenAfterSwitch();
+  }
+
+  /** Whether the window has any terminal pane. */
+  hasTerminals(): boolean {
+    return this.terminals?.hasPanes() ?? false;
+  }
+
+  /**
+   * Local ↔ remote switch, before the backend switches machine: drop every
+   * terminal pane of this window (their ptys close; tmux sessions are left
+   * for the caller to stop where they live) and hide the drawer until the
+   * new folder is open. Returns the panes' tmux sessions.
+   */
+  detachForOriginSwitch(): string[] {
+    const sessions = this.terminals?.detachAll() ?? [];
+    if (this.terminalVisible) {
+      this.switchReopen = { terminalsOnly: this.terminalsOnly };
+      if (this.terminalsOnly) {
+        this.terminalsOnly = false;
+        this.applyTerminalsOnlyLayout();
+      }
+      this.setDrawerVisible(false);
+      this.typeAhead.discard();
+    }
+    return sessions;
+  }
+
+  /** The old machine's sessions are being stopped (see switchStop). */
+  stoppingSessions(stop: Promise<unknown>): void {
+    this.switchStop = stop.catch(() => undefined);
+  }
+
+  /** The switch failed or was cancelled after detachForOriginSwitch: the
+   *  drawer comes back on this machine (tmux sessions not stopped yet are
+   *  reattached). */
+  cancelOriginSwitch(): void {
+    this.reopenAfterSwitch();
+  }
+
+  private reopenAfterSwitch(): void {
+    const reopen = this.switchReopen;
+    if (!reopen) return;
+    this.switchReopen = null;
+    void this.switchStop.then(async () => {
+      if (!this.terminalVisible) await this.toggleTerminal();
+      if (reopen.terminalsOnly && !this.terminalsOnly) await this.toggleTerminalsOnly();
+    });
   }
 
   applyTheme(): void {

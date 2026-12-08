@@ -185,6 +185,9 @@ export class RemoteSessions {
     const openPath = (path: string) => this.openResolvedPath(path, openResolved);
     const remote = parseRemoteRecent(dir);
     if (remote) {
+      // This page opens the session itself: attach() must not treat it as
+      // one that outlived a reload, even if it lands while connecting.
+      this.openedHere = true;
       try {
         await this.reopen(remote.host, remote.path, openPath);
       } catch (e) {

@@ -1710,6 +1710,33 @@ export class TerminalManager {
     if (hadFocus) this.focusActive();
   }
 
+  /**
+   * The window is switching between a local and a remote folder: drop every
+   * pane (closing its pty) without stopping its tmux session, and forget
+   * this workspace's layout. The caller stops the sessions where they live.
+   * Returns the panes' tmux sessions. No onEmpty: the cockpit decides what
+   * the drawer does next.
+   */
+  detachAll(): string[] {
+    const sessions: string[] = [];
+    for (const [id, pane] of this.panes) {
+      if (pane.sessionName) sessions.push(pane.sessionName);
+      this.searches.get(id)?.dispose();
+      pane.destroy();
+    }
+    for (const card of this.cards.values()) card.remove();
+    this.panes.clear();
+    this.meta.clear();
+    this.searches.clear();
+    this.cards.clear();
+    this.confirmingClose.clear();
+    this.tree = null;
+    this.focusedId = null;
+    this.render();
+    this.persist();
+    return sessions;
+  }
+
   /** Split the focused pane (right = 'row', down = 'column'). */
   splitFocused(dir: SplitDir): Promise<boolean> {
     return this.addTerminal({ split: { dir } });

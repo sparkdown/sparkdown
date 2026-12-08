@@ -286,6 +286,37 @@ export function closeFolderConfirmText(status: QuitStatus): string | null {
   return `${parts.join("\n\n")}\n\n${question}`;
 }
 
+/** A window switching between a local and a remote folder closes its
+ *  terminals (tmux sessions too): what to ask first, or null. */
+export function originSwitchConfirmText(status: QuitStatus): string | null {
+  const all = status.busy;
+  if (all.length === 0) return null;
+  const busy = all.filter((b) => !b.unchecked);
+  const unchecked = all.filter((b) => b.unchecked);
+  const parts: string[] = [];
+  if (busy.length) {
+    const lines = busy
+      .slice(0, 8)
+      .map((b) => `• ${b.command}`)
+      .join("\n");
+    const more = busy.length > 8 ? `\n…and ${busy.length - 8} more` : "";
+    const n =
+      busy.length === 1
+        ? "A terminal in this window is"
+        : `${busy.length} terminals in this window are`;
+    parts.push(
+      `${n} still running:\n\n${lines}${more}\n\nOpening the other folder closes this window's terminals and stops ${busy.length === 1 ? "it" : "them"}, including tmux sessions.`,
+    );
+  }
+  if (unchecked.length) {
+    parts.push(
+      `Couldn't check this window's terminals for running programs (${unchecked[0].unchecked}). Opening the other folder closes them.`,
+    );
+  }
+  const question = busy.length ? "Open it and stop them?" : "Open it anyway?";
+  return `${parts.join("\n\n")}\n\n${question}`;
+}
+
 export function quitConfirmText(status: QuitStatus): string | null {
   const { busy: all, unsaved } = status;
   if (all.length === 0) return null;

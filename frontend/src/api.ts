@@ -275,6 +275,10 @@ export const api = {
     invoke<void>("tmux_wheel", { session, lines }),
   tmuxKillSession: (session: string) =>
     invoke<void>("tmux_kill_session", { session }),
+  /** The local tmux sessions this window started, stopped on this machine
+   *  (a window that just switched to a remote folder). */
+  tmuxKillLocalWindowSessions: () =>
+    invoke<string[]>("tmux_kill_local_window_sessions"),
   terminalWrite: (id: string, data: string) =>
     invoke<void>("terminal_write", { id, data }),
   terminalResize: (id: string, cols: number, rows: number) =>

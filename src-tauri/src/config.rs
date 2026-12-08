@@ -31,6 +31,12 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_folder: Option<String>,
 
+    /// The remote folder this window reconnects to at launch, as
+    /// `ssh://host/abs/path` (window section, read-only for the frontend;
+    /// see session.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_remote_folder: Option<String>,
+
     /// Recently opened folder roots (most-recent first), for the welcome
     /// screen's quick-reopen. Capped by the frontend.
     #[serde(default)]
@@ -315,6 +321,7 @@ impl Default for AppConfig {
             last_open_files: vec![],
             last_active_file: None,
             window_folder: None,
+            window_remote_folder: None,
             recent_folders: vec![],
             terminal_visible: false,
             terminal_height: 200,

@@ -1362,6 +1362,43 @@ fn tmux_kill_session_impl(session: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A window switching from its local folder to a remote one: stop the local
+/// tmux sessions this window started (and only those), on this machine,
+/// whatever the window's routing says by now. The webview has already
+/// dropped the panes. Returns the sessions it stopped.
+#[tauri::command]
+pub async fn tmux_kill_local_window_sessions(
+    webview_window: tauri::WebviewWindow,
+) -> Result<Vec<String>, String> {
+    let label = webview_window.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        kill_local_window_sessions(&label, |s| {
+            if let Some(tmux) = tmux_path() {
+                let _ = crate::proc::command(tmux)
+                    .args(["kill-session", "-t", &format!("={s}")])
+                    .stdin(std::process::Stdio::null())
+                    .output();
+            }
+        })
+    })
+    .await
+    .map_err(|e| format!("tmux_kill_local_window_sessions task failed: {e}"))
+}
+
+/// The sessions `label` recorded (local ones only, see [`WindowSessions`]),
+/// each forgotten and handed to `kill`. Other windows' sessions stay.
+fn kill_local_window_sessions(label: &str, kill: impl Fn(&str)) -> Vec<String> {
+    let mine: Vec<String> = window_sessions()
+        .take(label)
+        .into_iter()
+        .filter(|s| validate_own_session(s).is_ok())
+        .collect();
+    for s in &mine {
+        kill(s);
+    }
+    mine
+}
+
 /// Forward user input (keystrokes) to terminal `id`.
 #[tauri::command]
 pub fn terminal_write(
@@ -2417,6 +2454,24 @@ mod tests {
             "the pane's own tty reads idle (the bug's precondition)"
         );
         assert_eq!(new, JobState::Busy("sleep".into()));
+    }
+
+    #[test]
+    fn local_switch_kills_only_this_windows_sessions() {
+        let a = "w-switch-test-a";
+        let b = "w-switch-test-b";
+        super::window_sessions().record("sd-aaaa-bash-1", a);
+        super::window_sessions().record("sd-aaaa-bash-2-a-grok", a);
+        super::window_sessions().record("sd-bbbb-bash-1", b);
+        let killed = std::sync::Mutex::new(Vec::new());
+        let stopped = super::kill_local_window_sessions(a, |s| {
+            killed.lock().unwrap().push(s.to_string());
+        });
+        assert_eq!(stopped, vec!["sd-aaaa-bash-1", "sd-aaaa-bash-2-a-grok"]);
+        assert_eq!(*killed.lock().unwrap(), stopped);
+        assert!(super::window_sessions().of(a).is_empty());
+        assert_eq!(super::window_sessions().of(b), vec!["sd-bbbb-bash-1"]);
+        super::window_sessions().forget("sd-bbbb-bash-1");
     }
 
     #[test]
