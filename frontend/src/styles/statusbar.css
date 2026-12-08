@@ -60,20 +60,77 @@ button.status-item:focus-visible {
 }
 
 /* Active file path. Truncates from the left so the file name stays visible;
-   click for copy options. The path absorbs all squeeze. */
+   click for copy options.
+   Narrow window: the items shrink in this order (flex-shrink weights, each
+   far apart so the next one only gives way once the previous is gone): the
+   path, then the counts (#status-counts drops whole items), then the update
+   chip's label down to a few letters and an ellipsis (its tooltip keeps the
+   full text), then the branch / host / agent labels. Shrinking is shared out
+   by weight times width, so the weights are far enough apart that a later
+   item loses less than a pixel's fraction (no stray ellipsis) while an
+   earlier one still has room to give. Ln/Col, Wrap and the chip's buttons
+   keep their size, so they stay visible down to the window's minimum width
+   (600 px). */
 #status-bar > .status-path {
   display: block;
   align-self: center;
   padding-right: 0;
   max-width: 420px;
   min-width: 0;
-  flex-shrink: 1;
+  flex-shrink: 1000000;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   direction: rtl; /* ellipsis on the left, keeping the file name visible */
   text-align: left;
   unicode-bidi: plaintext;
+}
+
+/* Words, reading time, chars, lines. The group can shrink to nothing: an
+   item that no longer fits wraps to a second line, which is cut off, so the
+   counts drop whole (lines first, then chars, reading time, words) instead
+   of being cut mid-word. */
+#status-bar > .status-counts {
+  flex-shrink: 10000;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: stretch;
+  justify-content: flex-end;
+  overflow: hidden;
+  padding: 0;
+  gap: 0;
+}
+
+/* A zero-width first item, so a count that no longer fits wraps to the
+   hidden second line instead of being cut mid-word on the first. */
+.status-counts::before {
+  content: '';
+  width: 0;
+  height: 100%;
+}
+
+.status-counts > * {
+  display: flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 9px;
+  white-space: nowrap;
+}
+
+/* The left items give way last, with an ellipsis. */
+#status-bar > .status-branch,
+#status-bar > .status-remote,
+#status-bar > .status-agent {
+  flex-shrink: 0.0001;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.status-branch-name,
+.status-agent-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .status-path.clickable:hover {
@@ -139,23 +196,30 @@ button.status-item:focus-visible {
   padding: 0 !important;
 }
 
-/* Update notice (updater.ts): a quiet chip, not a banner. */
-/* The label is short ("Update X available"), so the chip keeps its size and
-   the path absorbs the squeeze; it shrank before and its buttons then ran
-   over the counters in a narrow window. */
+/* Update notice (updater.ts): a quiet chip, not a banner. The chip box
+   itself takes no space (display: contents): its label and buttons sit in
+   the bar directly, so in a narrow window only the label shrinks, with an
+   ellipsis, and the buttons keep their size. The chip shrank as one box
+   before, and its buttons then ran over the counters. */
 #status-bar > .status-update {
-  gap: 6px;
+  display: contents;
   color: var(--fg);
-  max-width: 460px;
-  flex-shrink: 0;
-  min-width: 0;
+}
+
+#status-bar > .status-update.hidden {
+  display: none;
 }
 
 .status-update-label {
+  align-self: center;
+  padding-left: 9px;
+  max-width: 320px;
+  min-width: 5em;
+  flex-shrink: 100;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  min-width: 0;
+  color: var(--fg);
 }
 
 /* The chip's longer sentence (aria-describedby target): read out, not shown. */
@@ -170,6 +234,8 @@ button.status-item:focus-visible {
 
 .status-update-btn {
   flex-shrink: 0;
+  align-self: center;
+  margin-left: 6px;
   border: 1px solid var(--border);
   background: transparent;
   color: var(--fg);
@@ -179,6 +245,10 @@ button.status-item:focus-visible {
   padding: 1px 8px;
   border-radius: 10px;
   cursor: default;
+}
+
+.status-update-btn:last-child {
+  margin-right: 9px;
 }
 
 .status-update-btn:hover {

@@ -243,7 +243,9 @@
     </div>
 
     <!-- Status bar: workspace state on the left, the document counts
-         (words, chars, lines, Ln/Col, Wrap) on the right. -->
+         (words, chars, lines, Ln/Col, Wrap) on the right. In a narrow window
+         the counts in #status-counts drop off one by one (statusbar.css);
+         Ln/Col and Wrap stay. -->
     <div id="status-bar" role="status" aria-label="Editor status" aria-live="polite" aria-atomic="true">
       <span id="status-path" class="status-path" title="Click for path options">No file open</span>
       <i id="status-modified" class="status-dirty" aria-label="Saved"></i>
@@ -253,10 +255,12 @@
       <button type="button" id="status-agent" class="status-item status-agent hidden"><i class="status-agent-dot" aria-hidden="true"></i><span class="status-agent-label">Agent tools</span></button>
       <span class="status-spacer"></span>
       <span id="status-update" class="status-update hidden"></span>
-      <span id="status-words" class="status-num" aria-label="Word count">0 words</span>
-      <span id="status-reading-time" class="status-num" aria-label="Estimated reading time" title="Estimated from document word count at 200 words per minute">0 min read</span>
-      <span id="status-chars" class="status-num" aria-label="Character count">0 chars</span>
-      <span id="status-lines" class="status-num" aria-label="Line count">0 lines</span>
+      <span id="status-counts" class="status-counts">
+        <span id="status-words" class="status-num" aria-label="Word count">0 words</span>
+        <span id="status-reading-time" class="status-num" aria-label="Estimated reading time" title="Estimated from document word count at 200 words per minute">0 min read</span>
+        <span id="status-chars" class="status-num" aria-label="Character count">0 chars</span>
+        <span id="status-lines" class="status-num" aria-label="Line count">0 lines</span>
+      </span>
       <button type="button" id="status-cursor" class="status-item status-num">Ln 1, Col 1</button>
       <button type="button" id="status-wrap" class="status-item">Wrap: On</button>
     </div>

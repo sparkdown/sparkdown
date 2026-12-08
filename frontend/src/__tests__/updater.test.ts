@@ -257,15 +257,6 @@ describe('UpdateManager notice', () => {
     expect(buttons()).toEqual(['Dismiss']);
   });
 
-  it('keeps the chip whole in a narrow window: the path takes the squeeze, never the chip', async () => {
-    const fs: { readFileSync(p: string, enc: string): string } = await import('node:fs' as string);
-    const css = fs.readFileSync('src/styles/statusbar.css', 'utf8');
-    // A shrinking chip let its buttons run over the counters.
-    expect(css).toMatch(/#status-bar > \.status-update\s*\{[^}]*flex-shrink:\s*0/);
-    expect(css).toMatch(/\.status-update-btn\s*\{[^}]*flex-shrink:\s*0/);
-    expect(css).toMatch(/#status-bar > \.status-path\s*\{[^}]*flex-shrink:\s*1/);
-  });
-
   it('offers the release page when this install cannot update itself', async () => {
     const be = backend({
       update: { version: '2.1.0', install: 'manual', reason: 'cannot write to /Applications' },

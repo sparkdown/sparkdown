@@ -361,7 +361,9 @@ export class UpdateManager {
     chip.id = 'status-update';
     chip.className = 'status-update hidden';
     // Right side, before the counters: visible but out of the way.
-    bar.insertBefore(chip, document.getElementById('status-words'));
+    const counts =
+      document.getElementById('status-counts') ?? document.getElementById('status-words');
+    bar.insertBefore(chip, counts?.parentElement === bar ? counts : null);
     this.chip = chip;
     return chip;
   }
