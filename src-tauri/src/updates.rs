@@ -38,6 +38,23 @@ pub const FALLBACK_ENDPOINT: &str =
     "https://github.com/sparkdown/sparkdown/releases/latest/download/latest.json";
 /// Where "Download" sends users whose install can't update itself.
 pub const RELEASES_PAGE: &str = "https://github.com/sparkdown/sparkdown/releases/latest";
+/// Prefix of one release's page; the tag (`v0.4.9`) follows.
+pub const RELEASE_TAG_PAGE: &str = "https://github.com/sparkdown/sparkdown/releases/tag/";
+
+/// The release page of `version` (the "Full release notes" link and the
+/// "Download" button). Only a plain `X.Y.Z` names a tag here; anything else
+/// in the unsigned manifest gets the latest-release page.
+pub fn release_page_url(version: &str) -> String {
+    let plain = version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()));
+    if plain {
+        format!("{RELEASE_TAG_PAGE}v{version}")
+    } else {
+        RELEASES_PAGE.to_owned()
+    }
+}
 /// Allowed prefix for artifact URLs taken from `latest.json`. The manifest
 /// is unsigned, so pinning its per-platform `url` to the release host/path
 /// stops a modified manifest from pointing at a different host.
@@ -1329,11 +1346,11 @@ pub async fn update_check(
             }
         }
         Ok(Some(UpdateInfo {
+            release_url: release_page_url(&manifest.version),
             version: manifest.version,
             notes: manifest.notes,
             install,
             reason,
-            release_url: RELEASES_PAGE.to_owned(),
         }))
     })
     .await
@@ -1874,6 +1891,25 @@ mod tests {
         );
         assert_eq!(url_basename("https://host/"), None);
         assert_eq!(url_basename("https://host"), Some("host"));
+    }
+
+    #[test]
+    fn release_page_url_names_the_tag_of_a_plain_version() {
+        assert_eq!(
+            release_page_url("0.4.9"),
+            "https://github.com/sparkdown/sparkdown/releases/tag/v0.4.9"
+        );
+        for other in [
+            "0.4.9-rc.1",
+            "v0.4.9",
+            "0.4",
+            "0.4.9.1",
+            "0.4.9/../x",
+            "",
+            "1.2.3?x",
+        ] {
+            assert_eq!(release_page_url(other), RELEASES_PAGE, "{other}");
+        }
     }
 
     #[test]

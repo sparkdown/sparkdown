@@ -72,18 +72,25 @@ class Backend {
   downloads: Deferred<void>[] = [];
   installs: Deferred<void>[] = [];
   restartError: Error | null = null;
+  notes: string | null = null;
+  install: 'app' | 'manual' | 'package-manager' = 'app';
+  opened: string[] = [];
 
   constructor() {
-    invoke.mockImplementation(async (cmd: string) => {
+    invoke.mockImplementation(async (cmd: string, args?: { url?: string }) => {
       this.log.push(cmd);
+      if (cmd === 'open_external') {
+        this.opened.push(args?.url ?? '');
+        return undefined;
+      }
       switch (cmd) {
         case 'update_support':
           return { enabled: true, install: 'app', reason: null };
         case 'update_check':
           return {
             version: '9.9.9',
-            notes: null,
-            install: 'app',
+            notes: this.notes,
+            install: this.install,
             reason: null,
             release_url: 'https://github.com/o/r/releases/latest',
           };
@@ -391,5 +398,125 @@ describe('UpdateManager chip, end to end', () => {
     expect(host.beforeRestart).toHaveBeenCalled();
     expect(chipText()).toBe('Update failed: cannot relaunch: denied');
     expect(buttons()).toEqual(['Retry', 'Dismiss']);
+  });
+});
+
+// --------------------------------------------------------- release notes ----
+
+describe('UpdateManager release notes in the prompt', () => {
+  let be: Backend;
+  const NOTES = [
+    '## Highlights',
+    '- **Faster folders:** big folders open sooner.',
+    '- Files in new nested folders show up.',
+    '',
+    '**Before you update:** add your key to `ssh-agent`.',
+    '',
+    '## Fixed',
+    '- A long list of other changes.',
+  ].join('\n');
+  const dialog = () => document.querySelector<HTMLElement>('.update-notes');
+
+  beforeEach(() => {
+    invoke.mockReset();
+    listeners.clear();
+    document.body.innerHTML = `
+      <div id="status-bar">
+        <span id="status-path"></span>
+        <span id="status-words"></span>
+      </div>`;
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    be = new Backend();
+    be.notes = NOTES;
+  });
+
+  afterEach(() => {
+    document.querySelector('.update-notes-overlay')?.remove();
+    vi.restoreAllMocks();
+  });
+
+  it("the chip offers What's new, which shows the highlights and the full notes link", async () => {
+    const { host } = makeHost(be.log);
+    const mgr = new UpdateManager(host);
+    await mgr.check(false);
+    expect(buttons()).toEqual(["What's new", 'Install & Restart', 'Later']);
+    // The automatic check opens no dialog by itself.
+    expect(dialog()).toBeNull();
+
+    click("What's new");
+    const d = dialog();
+    expect(d).not.toBeNull();
+    expect(d!.getAttribute('role')).toBe('dialog');
+    expect(d!.querySelector('.update-notes-title')?.textContent).toBe('SparkDown 9.9.9 is available');
+    const body = d!.querySelector('.update-notes-body')!;
+    const items = [...body.querySelectorAll('li')].map((li) => li.textContent);
+    expect(items).toEqual(['Faster folders: big folders open sooner.', 'Files in new nested folders show up.']);
+    expect(body.textContent).toContain('Before you update: add your key to ssh-agent.');
+    // Only the Highlights section: the rest of the notes is left out.
+    expect(body.textContent).not.toContain('A long list of other changes.');
+
+    const link = d!.querySelector<HTMLAnchorElement>('.update-notes-link')!;
+    expect(link.textContent).toBe('Full release notes');
+    link.click();
+    await settle();
+    expect(be.opened).toEqual(['https://github.com/o/r/releases/latest']);
+    // The link leaves the dialog open, so the user can still decide.
+    expect(dialog()).not.toBeNull();
+  });
+
+  it('Install & Restart in the dialog closes it and downloads', async () => {
+    const { host } = makeHost(be.log);
+    const mgr = new UpdateManager(host);
+    await mgr.check(false);
+    click("What's new");
+    const install = [...dialog()!.querySelectorAll('button')].find((b) => b.textContent === 'Install & Restart')!;
+    install.click();
+    await settle();
+    expect(dialog()).toBeNull();
+    expect(be.count('update_download')).toBe(1);
+    be.downloads[0].resolve();
+    await settle();
+  });
+
+  it('Later in the dialog closes it and keeps the chip', async () => {
+    const { host } = makeHost(be.log);
+    const mgr = new UpdateManager(host);
+    await mgr.check(false);
+    click("What's new");
+    [...dialog()!.querySelectorAll('button')].find((b) => b.textContent === 'Later')!.click();
+    expect(dialog()).toBeNull();
+    expect(hidden()).toBe(false);
+    expect(be.count('update_download')).toBe(0);
+  });
+
+  it('a manual check that finds an update opens the dialog', async () => {
+    const { host } = makeHost(be.log);
+    await new UpdateManager(host).check(true);
+    expect(dialog()).not.toBeNull();
+    expect(dialog()!.textContent).toContain('Files in new nested folders show up.');
+  });
+
+  it('Escape closes the dialog', async () => {
+    const { host } = makeHost(be.log);
+    await new UpdateManager(host).check(true);
+    dialog()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(dialog()).toBeNull();
+  });
+
+  it('a build that cannot install itself gets Download in the dialog', async () => {
+    be.install = 'manual';
+    const { host } = makeHost(be.log);
+    await new UpdateManager(host).check(true);
+    const labels = [...dialog()!.querySelectorAll('button')].map((b) => b.textContent);
+    expect(labels).toEqual(['Download', 'Later']);
+  });
+
+  it('no notes: no What\'s new button and no dialog', async () => {
+    be.notes = null;
+    const { host } = makeHost(be.log);
+    await new UpdateManager(host).check(true);
+    expect(buttons()).toEqual(['Install & Restart', 'Later']);
+    expect(dialog()).toBeNull();
   });
 });

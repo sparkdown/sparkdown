@@ -373,3 +373,62 @@
   margin: 8px 0 0;
   flex-wrap: wrap;
 }
+
+/* Update prompt with the version's highlights (update-notes.ts): the
+   settings shell, with a short scrollable notes area. */
+.update-notes {
+  max-width: 480px;
+  padding: 20px 22px 18px;
+}
+
+.update-notes-title {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.update-notes-body {
+  max-height: min(40vh, 280px);
+  overflow-y: auto;
+  padding: 2px 8px 2px 2px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+  outline: none;
+}
+
+.update-notes-body:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent);
+  border-radius: var(--radius-sm);
+}
+
+.update-notes-body ul {
+  margin: 0 0 8px;
+  padding-left: 18px;
+}
+
+.update-notes-body li {
+  margin: 0 0 6px;
+}
+
+.update-notes-body p {
+  margin: 0 0 8px;
+}
+
+.update-notes-body .update-notes-heading {
+  font-weight: 600;
+}
+
+.update-notes-body code {
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+}
+
+.update-notes-link {
+  display: inline-block;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--accent);
+}

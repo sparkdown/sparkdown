@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from './window-events';
 import type { AppConfig } from './types/AppConfig';
+import { highlightsFromNotes, showUpdateNotes, type NotesAction } from './update-notes';
 
 /**
  * Auto-update UI. The work happens in Rust (src-tauri/src/updates.rs: system
@@ -10,6 +11,11 @@ import type { AppConfig } from './types/AppConfig';
  * status-bar chip; nothing downloads
  * until the user clicks Install, and the restart goes through the app's
  * unsaved-changes flow first (a Cancel there aborts the restart).
+ *
+ * When the manifest has notes (the version's Highlights), the chip offers
+ * "What's new": a short dialog with those highlights, a "Full release
+ * notes" link to the version's GitHub release, and the same choices as the
+ * chip. A manual check that finds an update opens that dialog right away.
  */
 
 /** Minimum time between automatic checks. */
@@ -99,6 +105,7 @@ interface ChipButton {
   onClick: () => void;
 }
 
+
 export class UpdateManager {
   private host: UpdaterHost;
   private chip: HTMLElement | null = null;
@@ -136,7 +143,10 @@ export class UpdateManager {
     }
     if (this.update) {
       // Already found (the chip may have been dismissed with Later).
-      if (manual) this.showAvailable();
+      if (manual) {
+        this.showAvailable();
+        this.showNotes();
+      }
       return;
     }
     this.busy = true;
@@ -163,6 +173,7 @@ export class UpdateManager {
       }
       this.update = update;
       this.showAvailable();
+      if (manual) this.showNotes();
     } catch (err) {
       console.warn('Update check failed:', err);
       if (manual) this.showChip("Couldn't check for updates.", [this.dismissButton()]);
@@ -221,30 +232,61 @@ export class UpdateManager {
   private showAvailable(): void {
     const update = this.update;
     if (!update) return;
-    if (canSelfInstall(update.install)) {
-      this.showChip(`Update ${update.version} available`, [
-        { label: 'Install & Restart', onClick: () => void this.installAndRestart() },
-        { label: 'Later', onClick: () => this.hide() },
-      ]);
-    } else if (update.install === 'package-manager') {
-      this.showChip(`Update ${update.version} available — update via your package manager`, [
-        this.dismissButton(),
-      ]);
-    } else {
-      // Windows, a read-only /Applications, a translocated app: point at the
-      // release page instead of asking for more privileges.
-      this.showChip(`Update ${update.version} available`, [
-        { label: 'Download', onClick: () => this.openReleasePage(update) },
-        { label: 'Later', onClick: () => this.hide() },
-      ]);
-      if (this.chip && update.reason) this.chip.title = `Can't install here: ${update.reason}`;
+    const notes: ChipButton[] = hasNotes(update)
+      ? [{ label: "What's new", onClick: () => this.showNotes() }]
+      : [];
+    const choices = this.choices(update);
+    this.showChip(choiceText(update), [
+      ...notes,
+      ...choices.map((c) => ({ label: c.label, onClick: c.onClick })),
+    ]);
+    if (this.chip && update.install === 'manual' && update.reason) {
+      this.chip.title = `Can't install here: ${update.reason}`;
     }
   }
 
-  private openReleasePage(update: UpdateInfo): void {
-    void invoke('open_external', { url: update.release_url }).catch((err) =>
+  /** What the user can do about `update`, for the chip and the notes dialog. */
+  private choices(update: UpdateInfo): NotesAction[] {
+    if (canSelfInstall(update.install)) {
+      return [
+        { label: 'Install & Restart', primary: true, onClick: () => void this.installAndRestart() },
+        { label: 'Later', onClick: () => this.hide() },
+      ];
+    }
+    if (update.install === 'package-manager') return [this.dismissButton()];
+    // Windows, a read-only /Applications, a translocated app: point at the
+    // release page instead of asking for more privileges.
+    return [
+      { label: 'Download', primary: true, onClick: () => this.openReleasePage(update) },
+      { label: 'Later', onClick: () => this.hide() },
+    ];
+  }
+
+  /** The highlights dialog for the found update (when it has notes). */
+  private showNotes(): void {
+    const update = this.update;
+    if (!update || !hasNotes(update)) return;
+    // The chip's buttons stay; the dialog's choices do the same things.
+    showUpdateNotes({
+      version: update.version,
+      notes: update.notes,
+      releaseUrl: update.release_url,
+      openUrl: (url) => this.openUrl(url),
+      actions: this.choices(update).map((c) =>
+        // Later in the dialog closes it and keeps the chip.
+        c.label === 'Later' ? { ...c, onClick: () => {} } : c,
+      ),
+    });
+  }
+
+  private openUrl(url: string): void {
+    void invoke('open_external', { url }).catch((err) =>
       console.error('Opening the release page failed:', err),
     );
+  }
+
+  private openReleasePage(update: UpdateInfo): void {
+    this.openUrl(update.release_url);
     this.hide();
   }
 
@@ -305,6 +347,16 @@ export class UpdateManager {
     this.chip = chip;
     return chip;
   }
+}
+
+function hasNotes(update: UpdateInfo): boolean {
+  return highlightsFromNotes(update.notes) !== '';
+}
+
+function choiceText(update: UpdateInfo): string {
+  return update.install === 'package-manager'
+    ? `Update ${update.version} available — update via your package manager`
+    : `Update ${update.version} available`;
 }
 
 function errorText(err: unknown): string {
