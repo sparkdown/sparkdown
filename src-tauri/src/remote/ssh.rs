@@ -1287,6 +1287,20 @@ pub(crate) fn decode_login_shell_command(s: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// ssh failed (255) because the other side closed the connection, not
+/// because the key was refused: the server's login grace time ran out while
+/// a passphrase dialog was open, or the link dropped meanwhile.
+fn connection_dropped_before_login(status: Option<i32>, stderr: &[u8]) -> bool {
+    if status != Some(255) {
+        return false;
+    }
+    let s = String::from_utf8_lossy(stderr).to_lowercase();
+    if s.contains("permission denied") {
+        return false;
+    }
+    s.contains("connection closed by") || s.contains("connection reset by")
+}
+
 fn ssh_exec(host: &str, remote_cmd: &str, stdin: Option<&[u8]>) -> Result<SshResult, String> {
     let dest = destination_args(host)?;
     // Single choke point: hand the script to `/bin/sh`, never the user's login
@@ -1297,7 +1311,6 @@ fn ssh_exec(host: &str, remote_cmd: &str, stdin: Option<&[u8]>) -> Result<SshRes
     let sh_arg = login_shell_command(&wrap_marked(remote_cmd));
     // The key-passphrase broker answers only while this call runs.
     let _ask_window = crate::askpass::current().map(|b| b.pending_guard());
-    let cmd = ssh_exec_command(&dest, &sh_arg);
     let timeout = if stdin.is_some() {
         SSH_WRITE_TIMEOUT
     } else {
@@ -1306,16 +1319,38 @@ fn ssh_exec(host: &str, remote_cmd: &str, stdin: Option<&[u8]>) -> Result<SshRes
     // The deadline stands still while the user is asked for a passphrase.
     let asking = crate::askpass::current();
     let paused = || asking.as_ref().is_some_and(|b| b.is_asking());
-    let out = match run_with_deadline_paused(cmd, stdin, timeout, &paused) {
-        Ok(out) => out,
-        Err(ExecError::Spawn(e)) => return Err(format!("failed to run ssh: {e}")),
-        Err(ExecError::Wait(e)) => return Err(format!("ssh wait: {e}")),
-        Err(ExecError::Timeout) => {
-            return Err(format!(
-                "SSH to '{host}' timed out after {}s; the connection may be half-open.",
-                timeout.as_secs()
-            ))
+    let mut retried = false;
+    let out = loop {
+        let answers_before = asking.as_ref().map_or(0, |b| b.dialog_answers());
+        let cmd = ssh_exec_command(&dest, &sh_arg);
+        let out = match run_with_deadline_paused(cmd, stdin, timeout, &paused) {
+            Ok(out) => out,
+            Err(ExecError::Spawn(e)) => return Err(format!("failed to run ssh: {e}")),
+            Err(ExecError::Wait(e)) => return Err(format!("ssh wait: {e}")),
+            Err(ExecError::Timeout) => {
+                return Err(format!(
+                    "SSH to '{host}' timed out after {}s; the connection may be half-open.",
+                    timeout.as_secs()
+                ))
+            }
+        };
+        // A passphrase typed after the server gave up waiting for the
+        // login (sshd's LoginGraceTime, 120 s): connect once more with the
+        // same passphrase instead of failing the user's answer.
+        let typed_in_dialog = asking
+            .as_ref()
+            .is_some_and(|b| b.dialog_answers() > answers_before);
+        if !retried
+            && typed_in_dialog
+            && connection_dropped_before_login(out.status.code(), &out.stderr)
+        {
+            retried = true;
+            if let Some(b) = &asking {
+                b.reuse_cached_passphrases();
+            }
+            continue;
         }
+        break out;
     };
     let status = out.status;
     let stdout_raw = out.stdout;
@@ -1841,6 +1876,27 @@ mod exec_tests {
     /// The deadline does not run while the passphrase dialog waits for the
     /// user: a restore whose dialog stayed open for 30 s timed out.
     #[cfg(unix)]
+    #[test]
+    fn a_dropped_connection_is_told_apart_from_a_refused_key() {
+        let drop = b"Connection closed by 127.0.0.1 port 22022\r\n";
+        assert!(connection_dropped_before_login(Some(255), drop));
+        assert!(connection_dropped_before_login(
+            Some(255),
+            b"Connection reset by 10.0.0.2 port 22"
+        ));
+        // The key was refused: asking again would not help.
+        assert!(!connection_dropped_before_login(
+            Some(255),
+            b"box@h: Permission denied (publickey).\nConnection closed by 1.2.3.4 port 22"
+        ));
+        assert!(!connection_dropped_before_login(Some(1), drop));
+        assert!(!connection_dropped_before_login(None, drop));
+        assert!(!connection_dropped_before_login(
+            Some(255),
+            b"ssh: Could not resolve hostname x"
+        ));
+    }
+
     #[test]
     fn the_deadline_stands_still_while_the_user_is_asked() {
         let asked_until = Instant::now() + Duration::from_millis(900);

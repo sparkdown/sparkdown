@@ -525,6 +525,9 @@ pub struct Broker {
     /// user). An ssh call's deadline does not run meanwhile, see
     /// [`Broker::is_asking`].
     asking: std::sync::atomic::AtomicUsize,
+    /// Passphrases the user has typed into a dialog so far (not counting
+    /// answers served from the cache).
+    dialog_answers: std::sync::atomic::AtomicUsize,
     /// Tests: make the peer check refuse every connection.
     #[cfg(test)]
     refuse_peers: std::sync::atomic::AtomicBool,
@@ -577,6 +580,7 @@ impl Broker {
             pending: std::sync::atomic::AtomicUsize::new(0),
             answering: Mutex::new(()),
             asking: std::sync::atomic::AtomicUsize::new(0),
+            dialog_answers: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             refuse_peers: std::sync::atomic::AtomicBool::new(false),
             cancelled: std::sync::atomic::AtomicBool::new(false),
@@ -749,6 +753,25 @@ impl Broker {
         self.asking.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
+    /// How many passphrases the user has typed into a dialog so far.
+    pub fn dialog_answers(&self) -> usize {
+        self.dialog_answers
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Let the next prompt for a cached passphrase get it straight away.
+    /// A passphrase typed into the dialog counts as "wrong" when ssh asks
+    /// again within [`RETRY_WINDOW`]; after a connection the server dropped
+    /// while the dialog was open, that second ask is the same passphrase
+    /// on a new connection, not a retry of a wrong one.
+    pub fn reuse_cached_passphrases(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            for (_, answered) in cache.values_mut() {
+                *answered = None;
+            }
+        }
+    }
+
     fn is_pending(&self) -> bool {
         self.pending.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
@@ -851,6 +874,8 @@ impl Broker {
         };
         match got {
             Some(pass) => {
+                self.dialog_answers
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if let Ok(mut cache) = self.cache.lock() {
                     cache.insert(
                         key.to_string(),
@@ -1056,6 +1081,33 @@ mod tests {
         answer_tx.send(()).unwrap();
         assert_eq!(t.join().unwrap().as_deref().map(|s| s.as_str()), Some("pw"));
         assert!(!b.is_asking(), "answered");
+    }
+
+    #[test]
+    fn a_passphrase_typed_once_is_reused_for_the_reconnect_without_asking_again() {
+        let (b, asked) = test_broker(Some("pw"));
+        assert_eq!(b.dialog_answers(), 0);
+        let first = b.passphrase_for("/k/id_ed25519").unwrap();
+        assert_eq!(first.as_str(), "pw");
+        assert_eq!(b.dialog_answers(), 1);
+        // The server dropped the connection while the dialog was open: the
+        // next ssh asks for the same key right away. Without the reset that
+        // looks like a wrong passphrase and opens the dialog again.
+        b.reuse_cached_passphrases();
+        let again = b.passphrase_for("/k/id_ed25519").unwrap();
+        assert_eq!(again.as_str(), "pw");
+        assert_eq!(asked.lock().unwrap().len(), 1, "the user was asked once");
+        assert_eq!(
+            b.dialog_answers(),
+            1,
+            "the second answer came from the cache"
+        );
+        // A third ask at once is a wrong-passphrase retry, as before.
+        let _ = b.passphrase_for("/k/id_ed25519");
+        assert_eq!(
+            asked.lock().unwrap().last().unwrap(),
+            "/k/id_ed25519 (retry)"
+        );
     }
 
     #[test]
