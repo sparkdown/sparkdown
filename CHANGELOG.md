@@ -49,7 +49,7 @@ the What's new page on sparkdown.dev are made from that section by
 
 ### Changed
 
-- **Old terminal sessions:** the tmux sessions of folders you closed stay until you open the folder again, as before. When SparkDown starts, it now also stops the ones that only sit at a shell prompt, that no window shows and that nothing has touched for 14 days, and, beyond 40 of those, the ones used longest ago. A session that runs a program is never stopped.
+- **Old terminal sessions:** the tmux sessions of folders you closed stay until you open the folder again, as before. When SparkDown starts, it now also stops the ones that only sit at a shell prompt, that no window shows and that nothing has touched for 14 days, and, beyond 40 of those, the ones used longest ago. A session that runs a program in any of its windows or panes is never stopped.
 - **File watching** uses notify 9.
 - **Libraries:** CodeMirror 6.44 (editor), marked 18.4, Mermaid 12.4.1, DOMPurify 3.5.1 and Vite 8.4.1. In the app's Rust side, interprocess 2.4.11 and sha2 0.11.3. The test suite uses serial_test 4, the release workflows use newer GitHub Actions, and the update server's tooling uses wrangler 4.171.1.
 

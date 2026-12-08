@@ -1366,11 +1366,12 @@ fn tmux_kill_session_impl(session: &str) -> Result<(), String> {
 /// opening the folder again reattaches them. Repeated opens of one folder
 /// reuse the same sessions, so they do not add up, but every folder ever
 /// opened leaves its own. Once per launch, the idle ones are cleaned up:
-/// a session goes when no window shows it, its program is only the shell at
-/// its prompt, and nothing happened in it for [`PRUNE_IDLE_AFTER_SECS`]; and
+/// a session goes when no window shows it, every pane of every window in it is
+/// only the shell at its prompt, and nothing happened in it for [`PRUNE_IDLE_AFTER_SECS`]; and
 /// beyond [`KEEP_IDLE_SESSIONS`] idle detached sessions, the least recently
-/// used go too. A session that runs a program (an agent, a build, an editor)
-/// is never touched, however old.
+/// used go too. A session that runs a program (an agent, a build, an editor) in
+/// any pane is never touched, however old. Just before each stop the
+/// selection is worked out again from a fresh listing.
 pub(crate) const PRUNE_IDLE_AFTER_SECS: i64 = 14 * 24 * 60 * 60;
 pub(crate) const KEEP_IDLE_SESSIONS: usize = 40;
 /// Wait after launch before the cleanup runs, so restored windows have
@@ -1383,8 +1384,16 @@ pub(crate) struct SessionRow {
     pub attached: bool,
     /// Unix seconds of the last activity in the session.
     pub activity: i64,
-    /// The program in the session's active pane.
-    pub command: String,
+    /// The program in every pane of every window of the session.
+    pub commands: Vec<String>,
+}
+
+impl SessionRow {
+    /// Every pane in every window is the shell at its prompt (and there is at
+    /// least one pane).
+    fn only_bare_shells(&self) -> bool {
+        !self.commands.is_empty() && self.commands.iter().all(|c| is_idle_shell(c))
+    }
 }
 
 fn is_idle_shell(command: &str) -> bool {
@@ -1400,9 +1409,7 @@ fn is_idle_shell(command: &str) -> bool {
 pub(crate) fn sessions_to_prune(rows: &[SessionRow], now: i64) -> Vec<String> {
     let mut idle: Vec<&SessionRow> = rows
         .iter()
-        .filter(|r| {
-            validate_own_session(&r.name).is_ok() && !r.attached && is_idle_shell(&r.command)
-        })
+        .filter(|r| validate_own_session(&r.name).is_ok() && !r.attached && r.only_bare_shells())
         .collect();
     idle.sort_by(|a, b| {
         a.activity
@@ -1417,19 +1424,68 @@ pub(crate) fn sessions_to_prune(rows: &[SessionRow], now: i64) -> Vec<String> {
         .collect()
 }
 
+/// One line per pane (`list-panes -a`): session name, attached clients,
+/// last activity, the pane's program; the panes of a session are grouped
+/// into one row.
 fn parse_session_rows(listing: &str) -> Vec<SessionRow> {
-    listing
-        .lines()
-        .filter_map(|line| {
-            let mut f = line.split('\t');
-            Some(SessionRow {
-                name: f.next()?.to_string(),
-                attached: f.next()?.trim() != "0",
-                activity: f.next()?.trim().parse().ok()?,
-                command: f.next().unwrap_or("").to_string(),
-            })
-        })
-        .collect()
+    let mut rows: Vec<SessionRow> = Vec::new();
+    for line in listing.lines() {
+        let mut f = line.split('\t');
+        let (Some(name), Some(attached), Some(activity)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let Ok(activity) = activity.trim().parse::<i64>() else {
+            continue;
+        };
+        let command = f.next().unwrap_or("").to_string();
+        match rows.iter_mut().find(|r| r.name == name) {
+            Some(row) => row.commands.push(command),
+            None => rows.push(SessionRow {
+                name: name.to_string(),
+                attached: attached.trim() != "0",
+                activity,
+                commands: vec![command],
+            }),
+        }
+    }
+    rows
+}
+
+/// Whether `name` is still to be stopped, going by a fresh listing: the
+/// whole selection (detached, only bare shells, old enough or beyond the
+/// cap) is worked out again, so a session that was attached, started a
+/// program or saw activity meanwhile, or that is no longer beyond the cap,
+/// stays.
+pub(crate) fn still_to_prune(fresh: &[SessionRow], name: &str, now: i64) -> bool {
+    sessions_to_prune(fresh, now).iter().any(|n| n == name)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Every pane of every window of every session on a tmux server (the
+/// default one, or the one on `-L socket`), grouped by session.
+fn list_session_rows(tmux: &std::path::Path, socket: Option<&str>) -> Option<Vec<SessionRow>> {
+    let mut cmd = crate::proc::command(tmux);
+    if let Some(socket) = socket {
+        cmd.args(["-L", socket]);
+    }
+    let out = cmd
+        .args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name}\t#{session_attached}\t#{session_activity}\t#{pane_current_command}",
+        ])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| parse_session_rows(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// The once-per-launch cleanup of this computer's idle sessions. Returns the
@@ -1438,33 +1494,17 @@ pub(crate) fn prune_idle_local_sessions() -> Vec<String> {
     let Some(tmux) = tmux_path() else {
         return vec![];
     };
-    let list = || {
-        let out = crate::proc::command(&tmux)
-            .args([
-                "list-sessions",
-                "-F",
-                "#{session_name}\t#{session_attached}\t#{session_activity}\t#{pane_current_command}",
-            ])
-            .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| parse_session_rows(&String::from_utf8_lossy(&out.stdout)))
-    };
+    let list = || list_session_rows(&tmux, None);
     let Some(rows) = list() else {
         return vec![];
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
     let mut stopped = Vec::new();
-    for name in sessions_to_prune(&rows, now) {
-        // Ask again just before: a window may have attached it meanwhile.
-        let still_idle = list()
-            .and_then(|now_rows| now_rows.into_iter().find(|r| r.name == name))
-            .is_some_and(|r| !r.attached && is_idle_shell(&r.command));
-        if !still_idle {
+    for name in sessions_to_prune(&rows, unix_now()) {
+        // Ask again just before, and work the selection out again from the
+        // fresh listing: a window may have attached the session, a program
+        // may have started in any of its panes, or it may have been used.
+        let still = list().is_some_and(|fresh| still_to_prune(&fresh, &name, unix_now()));
+        if !still {
             continue;
         }
         let killed = crate::proc::command(&tmux)
@@ -2489,7 +2529,7 @@ mod tests {
             name: name.into(),
             attached,
             activity: 10_000_000 - age_days * 24 * 60 * 60,
-            command: command.into(),
+            commands: vec![command.into()],
         }
     }
 
@@ -2532,9 +2572,12 @@ mod tests {
     }
 
     #[test]
-    fn the_session_listing_is_read_field_by_field() {
+    fn the_session_listing_has_one_row_per_session_with_every_panes_program() {
         let rows = parse_session_rows(
-            "sd-aaaaaaaa-bash-1\t0\t1700000000\tbash\nbroken line\nsd-b-zsh-2\t1\t5\t\n",
+            "sd-aaaaaaaa-bash-1\t0\t1700000000\tbash\n\
+             broken line\n\
+             sd-aaaaaaaa-bash-1\t0\t1700000000\tsleep\n\
+             sd-b-zsh-2\t1\t5\t\n",
         );
         assert_eq!(
             rows,
@@ -2543,16 +2586,119 @@ mod tests {
                     name: "sd-aaaaaaaa-bash-1".into(),
                     attached: false,
                     activity: 1_700_000_000,
-                    command: "bash".into()
+                    commands: vec!["bash".into(), "sleep".into()],
                 },
                 SessionRow {
                     name: "sd-b-zsh-2".into(),
                     attached: true,
                     activity: 5,
-                    command: "".into()
+                    commands: vec!["".into()],
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_program_in_any_pane_keeps_the_session() {
+        let now = 10_000_000;
+        let mut split = sess_row("sd-aaaaaaaa-bash-1", false, 30, "bash");
+        split.commands.push("sleep".into()); // a split or another window
+        let plain = sess_row("sd-bbbbbbbb-bash-1", false, 30, "bash");
+        let mut two_shells = sess_row("sd-cccccccc-bash-1", false, 30, "bash");
+        two_shells.commands.push("-zsh".into());
+        let no_panes = SessionRow {
+            commands: vec![],
+            ..sess_row("sd-dddddddd-bash-1", false, 30, "bash")
+        };
+        let mut gone = sessions_to_prune(&[split, plain, two_shells, no_panes], now);
+        gone.sort();
+        assert_eq!(gone, vec!["sd-bbbbbbbb-bash-1", "sd-cccccccc-bash-1"]);
+    }
+
+    #[test]
+    fn the_check_before_the_stop_works_the_selection_out_again() {
+        let now = 10_000_000;
+        let name = "sd-aaaaaaaa-bash-1";
+        let old = sess_row(name, false, 20, "bash");
+        assert!(still_to_prune(std::slice::from_ref(&old), name, now));
+        // Attached since.
+        let attached = sess_row(name, true, 20, "bash");
+        assert!(!still_to_prune(&[attached], name, now));
+        // A program in a second pane since.
+        let mut busy = old.clone();
+        busy.commands.push("sleep".into());
+        assert!(!still_to_prune(&[busy], name, now));
+        // Used since: younger than the limit now.
+        let mut used = old.clone();
+        used.activity = now - 60;
+        assert!(!still_to_prune(&[used], name, now));
+        // Gone from the listing.
+        assert!(!still_to_prune(&[], name, now));
+        // Chosen only by the cap: once the others are gone it is under it.
+        let capped: Vec<SessionRow> = (0..KEEP_IDLE_SESSIONS as i64 + 1)
+            .map(|i| {
+                let mut r = sess_row(&format!("sd-{i:08x}-bash-1"), false, 1, "bash");
+                r.activity -= i; // the last one is the oldest
+                r
+            })
+            .collect();
+        let oldest = format!("sd-{:08x}-bash-1", KEEP_IDLE_SESSIONS);
+        assert!(still_to_prune(&capped, &oldest, now));
+        assert!(!still_to_prune(&capped[..KEEP_IDLE_SESSIONS], &oldest, now));
+        let mut under = capped.clone();
+        under.pop();
+        assert!(!still_to_prune(&under, &oldest, now));
+    }
+
+    /// The listing against the real tmux binary, on a private throwaway
+    /// server (`-L`): a session whose split pane runs a program is not
+    /// chosen; one with only shells is. Skipped where tmux is not installed.
+    #[test]
+    fn real_tmux_a_split_pane_program_keeps_its_session() {
+        let Some(tmux) = tmux_path() else { return };
+        let sock = format!("sdprune-{}", std::process::id());
+        let run = |args: &[&str]| {
+            crate::proc::command(&tmux)
+                .args(["-L", &sock, "-f", "/dev/null"])
+                .args(args)
+                .output()
+        };
+        let made = run(&[
+            "new-session",
+            "-d",
+            "-s",
+            "sd-aaaaaaaa-sh-1",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "sh",
+        ]);
+        if !made.as_ref().is_ok_and(|o| o.status.success()) {
+            return; // no usable tmux server here (e.g. sandboxed CI)
+        }
+        let _ = run(&["split-window", "-t", "=sd-aaaaaaaa-sh-1:", "sleep 300"]);
+        let _ = run(&[
+            "new-session",
+            "-d",
+            "-s",
+            "sd-bbbbbbbb-sh-1",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "sh",
+        ]);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let rows = list_session_rows(&tmux, Some(&sock));
+        let _ = run(&["kill-server"]);
+        let rows = rows.expect("list-panes");
+        let split = rows.iter().find(|r| r.name == "sd-aaaaaaaa-sh-1").unwrap();
+        assert_eq!(split.commands.len(), 2, "{split:?}");
+        assert!(split.commands.iter().any(|c| c == "sleep"), "{split:?}");
+        // Far in the future: everything is old enough.
+        let gone = sessions_to_prune(&rows, i64::MAX / 2);
+        assert_eq!(gone, vec!["sd-bbbbbbbb-sh-1"]);
     }
 
     /// Closing a terminal must not type Enter + Ctrl-D into the client still
