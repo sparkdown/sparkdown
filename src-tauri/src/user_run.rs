@@ -8,7 +8,7 @@ use crate::commands::AppError;
 use crate::windows::FolderId;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -675,6 +675,32 @@ pub fn hooks_for_save<'a>(
         .collect()
 }
 
+/// How often and how long [`spawn_retrying_busy`] waits for a script's last
+/// writer to let go: up to about a second in all.
+const BUSY_RETRIES: u32 = 40;
+const BUSY_WAIT: Duration = Duration::from_millis(25);
+
+/// `cmd.spawn()`, trying again while the program is "Text file busy"
+/// (ETXTBSY). A script that was just written, by SparkDown's save or by an
+/// agent, can still be open for writing in a child another thread is
+/// starting at that moment: that child holds a copy of the descriptor until
+/// its own exec a moment later, and an exec of the script fails until then.
+/// Any other error, and a program that stays busy, is returned as before.
+fn spawn_retrying_busy(cmd: &mut Command) -> std::io::Result<Child> {
+    let mut tries = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < BUSY_RETRIES =>
+            {
+                tries += 1;
+                std::thread::sleep(BUSY_WAIT);
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Run `argv` in `cwd` for up to `timeout`. Stdin is discarded. The first
 /// element is the program; the rest are arguments. No shell is started.
 pub fn run_argv(
@@ -720,7 +746,7 @@ pub fn run_argv(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_retrying_busy(&mut cmd) {
         Ok(c) => c,
         Err(e) => {
             return RunOutcome {
@@ -1475,6 +1501,77 @@ mod tests {
                 "{out:?}"
             );
         }
+    }
+
+    /// A script still open for writing makes its exec fail with "Text file
+    /// busy"; the run waits for the writer instead of reporting an error.
+    #[cfg(unix)]
+    #[test]
+    fn run_argv_waits_for_a_script_that_is_still_being_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("late.sh");
+        let mut f = fs::File::create(&script).unwrap();
+        writeln!(f, "#!/bin/sh\necho started").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        // Without the retry this is the exec error from the field.
+        let mut probe = crate::proc::command(&script);
+        let err = probe.spawn().expect_err("busy while open for writing");
+        assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(f);
+        });
+        let out = run_argv(
+            "Late",
+            &[script.to_string_lossy().into_owned()],
+            dir.path(),
+            Duration::from_secs(5),
+            &[],
+        );
+        writer.join().unwrap();
+        assert_eq!(out.error, None);
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.output.contains("started"));
+    }
+
+    /// Many threads each write a script and run it right away, while the
+    /// others start their own children: the race behind the "Text file busy"
+    /// failure. Every run must start.
+    #[cfg(unix)]
+    #[test]
+    fn run_argv_starts_scripts_written_and_run_by_many_threads_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let base = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    let mut failures = Vec::new();
+                    for i in 0..20 {
+                        let script = base.join(format!("s{t}-{i}.sh"));
+                        let mut f = fs::File::create(&script).unwrap();
+                        writeln!(f, "#!/bin/sh\necho ok").unwrap();
+                        drop(f);
+                        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+                        let out = run_argv(
+                            "Many",
+                            &[script.to_string_lossy().into_owned()],
+                            &base,
+                            Duration::from_secs(10),
+                            &[],
+                        );
+                        if out.error.is_some() || out.exit_code != Some(0) {
+                            failures.push(format!("{t}/{i}: {:?} {:?}", out.error, out.exit_code));
+                        }
+                    }
+                    failures
+                })
+            })
+            .collect();
+        let failures: Vec<String> = threads
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[cfg(unix)]
