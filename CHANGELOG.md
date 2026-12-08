@@ -16,14 +16,15 @@ the What's new page on sparkdown.dev are made from that section by
 
 ### Highlights
 
-- **Update prompt:** when an update is ready, What's new shows its highlights and a link to the full release notes, so you can decide before you install it.
+- **Update prompt:** when an update is ready, What's new shows its highlights and a link to the full release notes, so you can decide before you install it. **Check for Updates…** always asks again, so a newer version or new notes show without a restart.
 - **Agents on remote hosts:** once you install SparkDown's tools for an agent on a host, its chip starts the agent without asking again, also after you reopen the window or restart SparkDown. When the install fails, SparkDown says why.
+- **Local and remote folders in one window:** when a window switches from a local folder to a remote one, or back, its old terminals close instead of staying behind. A remote window you had open reconnects to its folder when you start SparkDown again.
 - **Files in new nested folders** show up in the explorer, for example after `mkdir -p notes/2026/december` in a terminal, both when you open the folder and while it's open.
 - **Up-to-date parts:** newer versions of the editor, the Markdown, Mermaid and HTML libraries behind the preview, and the file-watching library.
 
 ### Added
 
-- **Update prompt:** the update chip in the status bar has a **What's new** button. It opens a short, scrollable list of the new version's highlights, a **Full release notes** link that opens that version's GitHub release in your browser, and the same choices as the chip (Install & Restart, or Download, and Later). **Check for Updates…** opens it right away when it finds an update. The notes are shown as plain text.
+- **Update prompt:** the update chip in the status bar has a **What's new** button. It opens a short, scrollable list of the new version's highlights, a **Full release notes** link that opens that version's GitHub release in your browser, and the same choices as the chip (Install & Restart, or Download, and Later). **Check for Updates…** opens it right away when it finds an update. The notes are shown as plain text. The link opens the page in your browser, also from the keyboard (Enter or Space).
 - **Release notes:** every version in this changelog opens with Highlights, and the GitHub release, the update prompt and the What's new page on sparkdown.dev are made from them.
 
 ### Fixed
@@ -31,11 +32,17 @@ the What's new page on sparkdown.dev are made from that section by
 - **Agents on remote hosts:** **Install** in the "Give … SparkDown's tools?" prompt, and in Settings → Agents, ran on this computer instead of the host when the remote folder was open in any window but the first one. The prompt then came back on every chip click. It now installs on the host. When the agent reports success but its config file on the host still doesn't list SparkDown, the prompt shows a message that names the file and the host.
 - **Explorer:** files inside a folder created together with its parent (`mkdir -p docs/new`) could stay hidden, and later changes in that folder were missed. They now show up, both when a folder is first opened and while it's open.
 - **Settings → Agents:** **Remove** for an agent also runs on the host when the remote folder is open in another window.
+- **Terminals:** when a window opened a remote folder after a local one, or a local folder after a remote one, the old folder's terminals stayed open next to the new ones. They now close, together with this window's tmux sessions (other windows' sessions and your own tmux server are left alone). When one is still running, SparkDown asks first, and Cancel keeps the folder and its terminals.
+- **Remote windows after a restart:** a window that had a remote folder open came back on the welcome screen, and after you reconnected a terminal from this computer (`bash ~`) could stay in it. The window now reconnects to its folder at launch, and its terminals open on the host.
+- **Update chip:** the chip's text ("update via your package manager") was cut off in narrower windows. It now reads "Update … available", and the full text is in its tooltip.
+- **Check for Updates…** showed the update it had found earlier, with its old notes, until you restarted SparkDown. Each check now asks the server again.
+- **Closing windows (Windows and Linux):** closing every window at once, for example with the taskbar's "Close all windows", left SparkDown running in the background with no window. It now quits. Each window still asks about its unsaved changes and running terminals first. On macOS SparkDown stays in the Dock as before.
+- **Preview:** a Mermaid diagram label with an HTML id that SparkDown also uses, such as `<span id='status-bar'>`, was cut off. It now shows in full.
 
 ### Changed
 
 - **File watching** uses notify 9.
-- **Libraries:** CodeMirror 6.44 (editor), marked 18.4, Mermaid 12.4.1, DOMPurify 3.5.1 and Vite 8.4.1. In the app's Rust side, interprocess 2.4.11 and sha2 0.11.3. The test suite uses serial_test 4, and the release workflows use newer GitHub Actions.
+- **Libraries:** CodeMirror 6.44 (editor), marked 18.4, Mermaid 12.4.1, DOMPurify 3.5.1 and Vite 8.4.1. In the app's Rust side, interprocess 2.4.11 and sha2 0.11.3. The test suite uses serial_test 4, the release workflows use newer GitHub Actions, and the update server's tooling uses wrangler 4.171.1.
 
 ## [0.4.8] — 2026-12-07
 
