@@ -231,6 +231,15 @@ export function showUpdateNotes(opts: UpdateNotesOptions): UpdateNotesHandle {
     }
   }
   dialog.addEventListener('keydown', onKey);
+  // Focus rings only after keyboard use: WebKitGTK also matched
+  // :focus-visible on the link once the window got its focus back from
+  // the browser the link had opened with a mouse click.
+  const markInput = (how: 'keyboard' | 'pointer') => () => {
+    dialog.dataset.input = how;
+  };
+  dialog.addEventListener('keydown', markInput('keyboard'), true);
+  dialog.addEventListener('pointerdown', markInput('pointer'), true);
+  dialog.addEventListener('mousedown', markInput('pointer'), true);
   overlay.addEventListener('mousedown', (e) => {
     if (e.target === overlay) close();
   });

@@ -480,6 +480,37 @@ describe('UpdateManager release notes in the prompt', () => {
     expect(dialog()).not.toBeNull();
   });
 
+  it('the release notes link shows a focus ring for keyboard focus only', async () => {
+    const fs: { readFileSync(p: string, enc: string): string } = await import('node:fs' as string);
+    const style = document.createElement('style');
+    style.textContent = fs.readFileSync('src/styles/settings.css', 'utf8');
+    document.head.appendChild(style);
+    const { host } = makeHost(be.log);
+    await new UpdateManager(host).check(false);
+    click("What's new");
+    const d = dialog()!;
+    const link = d.querySelector<HTMLElement>('.update-notes-link')!;
+    const ring = () => getComputedStyle(link).outlineStyle;
+    // A mouse click: no ring, also when focus comes back to the link later
+    // (the window gets its focus back from the browser it opened).
+    link.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    link.focus();
+    link.click();
+    link.blur();
+    link.focus();
+    expect(d.dataset.input).toBe('pointer');
+    expect(ring()).not.toBe('solid');
+    // Tab to it: the ring is drawn (by :focus-visible, under data-input).
+    link.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    expect(d.dataset.input).toBe('keyboard');
+    const css = style.textContent;
+    expect(css).toMatch(/\.update-notes-link:focus\s*\{\s*outline:\s*none/);
+    expect(css).toMatch(
+      /\.update-notes\[data-input='keyboard'\] \.update-notes-link:focus-visible\s*\{[^}]*outline:\s*2px solid/,
+    );
+    style.remove();
+  });
+
   it('Install & Restart in the dialog closes it and downloads', async () => {
     const { host } = makeHost(be.log);
     const mgr = new UpdateManager(host);
