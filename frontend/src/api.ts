@@ -119,6 +119,10 @@ export const api = {
   /** Open Folder routing (#62): where `dir` opens. `here` = this window
    *  opens it. A bare path is a folder on this computer unless `onHost`
    *  (a path on this window's remote session); `ssh://host/path` is remote. */
+  /** Like routeFolder, for a folder that opens in this window itself: only
+   *  an already-open folder answers "focused"; never a new window. */
+  routeFolderInPlace: (dir: string) =>
+    invoke<{ action: "here" } | { action: "focused"; label: string }>("route_folder_in_place", { dir }),
   routeFolder: (dir: string, newWindow = false, onHost = false) =>
     invoke<FolderRoute>("route_folder", { dir, newWindow, onHost }),
   /** #66: for each recent spec, the number of the window that has it open. */
@@ -274,6 +278,9 @@ export const api = {
    *  the screen app), 0 leaves copy mode. Never types at a shell prompt. */
   tmuxWheel: (session: string, lines: number) =>
     invoke<void>("tmux_wheel", { session, lines }),
+  /** Have tmux draw an existing session again on its attached clients. */
+  tmuxRedrawSession: (session: string) =>
+    invoke<void>("tmux_redraw_session", { session }),
   tmuxKillSession: (session: string) =>
     invoke<void>("tmux_kill_session", { session }),
   /** The local tmux sessions this window started, stopped on this machine

@@ -1362,6 +1362,168 @@ fn tmux_kill_session_impl(session: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Sessions of folders that are not open any more stay in tmux on purpose:
+/// opening the folder again reattaches them. Repeated opens of one folder
+/// reuse the same sessions, so they do not add up, but every folder ever
+/// opened leaves its own. Once per launch, the idle ones are cleaned up:
+/// a session goes when no window shows it, its program is only the shell at
+/// its prompt, and nothing happened in it for [`PRUNE_IDLE_AFTER_SECS`]; and
+/// beyond [`KEEP_IDLE_SESSIONS`] idle detached sessions, the least recently
+/// used go too. A session that runs a program (an agent, a build, an editor)
+/// is never touched, however old.
+pub(crate) const PRUNE_IDLE_AFTER_SECS: i64 = 14 * 24 * 60 * 60;
+pub(crate) const KEEP_IDLE_SESSIONS: usize = 40;
+/// Wait after launch before the cleanup runs, so restored windows have
+/// reattached what they show.
+pub(crate) const PRUNE_DELAY_SECS: u64 = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionRow {
+    pub name: String,
+    pub attached: bool,
+    /// Unix seconds of the last activity in the session.
+    pub activity: i64,
+    /// The program in the session's active pane.
+    pub command: String,
+}
+
+fn is_idle_shell(command: &str) -> bool {
+    let c = command.trim().trim_start_matches('-');
+    matches!(
+        c,
+        "bash" | "zsh" | "fish" | "sh" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "pwsh"
+    )
+}
+
+/// Which of the sessions to stop (see [`PRUNE_IDLE_AFTER_SECS`]), oldest
+/// first.
+pub(crate) fn sessions_to_prune(rows: &[SessionRow], now: i64) -> Vec<String> {
+    let mut idle: Vec<&SessionRow> = rows
+        .iter()
+        .filter(|r| {
+            validate_own_session(&r.name).is_ok() && !r.attached && is_idle_shell(&r.command)
+        })
+        .collect();
+    idle.sort_by(|a, b| {
+        a.activity
+            .cmp(&b.activity)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let over = idle.len().saturating_sub(KEEP_IDLE_SESSIONS);
+    idle.iter()
+        .enumerate()
+        .filter(|(i, r)| *i < over || now - r.activity >= PRUNE_IDLE_AFTER_SECS)
+        .map(|(_, r)| r.name.clone())
+        .collect()
+}
+
+fn parse_session_rows(listing: &str) -> Vec<SessionRow> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.split('\t');
+            Some(SessionRow {
+                name: f.next()?.to_string(),
+                attached: f.next()?.trim() != "0",
+                activity: f.next()?.trim().parse().ok()?,
+                command: f.next().unwrap_or("").to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The once-per-launch cleanup of this computer's idle sessions. Returns the
+/// sessions it stopped.
+pub(crate) fn prune_idle_local_sessions() -> Vec<String> {
+    let Some(tmux) = tmux_path() else {
+        return vec![];
+    };
+    let list = || {
+        let out = crate::proc::command(&tmux)
+            .args([
+                "list-sessions",
+                "-F",
+                "#{session_name}\t#{session_attached}\t#{session_activity}\t#{pane_current_command}",
+            ])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| parse_session_rows(&String::from_utf8_lossy(&out.stdout)))
+    };
+    let Some(rows) = list() else {
+        return vec![];
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut stopped = Vec::new();
+    for name in sessions_to_prune(&rows, now) {
+        // Ask again just before: a window may have attached it meanwhile.
+        let still_idle = list()
+            .and_then(|now_rows| now_rows.into_iter().find(|r| r.name == name))
+            .is_some_and(|r| !r.attached && is_idle_shell(&r.command));
+        if !still_idle {
+            continue;
+        }
+        let killed = crate::proc::command(&tmux)
+            .args(["kill-session", "-t", &format!("={name}")])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if killed {
+            stopped.push(name);
+        }
+    }
+    stopped
+}
+
+/// Make tmux draw this session on every client attached to it again
+/// (`refresh-client`). A pane that reattaches to a session that already
+/// exists (after a switch, a handoff, a restore) asks for this once its
+/// layout has settled, so it never stays blank until the next restart.
+#[tauri::command]
+pub async fn tmux_redraw_session(
+    webview_window: tauri::WebviewWindow,
+    session: String,
+) -> Result<(), String> {
+    validate_own_session(&session)?;
+    crate::windows::spawn_scoped(webview_window.label().to_string(), move || {
+        tmux_redraw_session_impl(&session)
+    })
+    .await
+    .map_err(|e| format!("tmux_redraw_session task failed: {e}"))?
+}
+
+fn tmux_redraw_session_impl(session: &str) -> Result<(), String> {
+    if crate::remote::is_active() {
+        return crate::remote::tmux_redraw_session(session);
+    }
+    let Some(tmux) = tmux_path() else {
+        return Ok(());
+    };
+    let listed = crate::proc::command(&tmux)
+        .args([
+            "list-clients",
+            "-t",
+            &format!("={session}"),
+            "-F",
+            "#{client_name}",
+        ])
+        .output()
+        .map_err(|e| format!("tmux list-clients: {e}"))?;
+    for client in String::from_utf8_lossy(&listed.stdout).lines() {
+        let client = client.trim();
+        if client.is_empty() {
+            continue;
+        }
+        let _ = crate::proc::command(&tmux)
+            .args(["refresh-client", "-t", client])
+            .output();
+    }
+    Ok(())
+}
+
 /// A window leaving its remote folder: the programs still running in these
 /// tmux sessions on its host, so the switch can ask before it stops them.
 #[tauri::command]
@@ -2322,6 +2484,77 @@ fn eof_char_off(tty: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
+    fn sess_row(name: &str, attached: bool, age_days: i64, command: &str) -> SessionRow {
+        SessionRow {
+            name: name.into(),
+            attached,
+            activity: 10_000_000 - age_days * 24 * 60 * 60,
+            command: command.into(),
+        }
+    }
+
+    #[test]
+    fn only_old_idle_detached_sessions_are_cleaned_up() {
+        let now = 10_000_000;
+        let rows = vec![
+            sess_row("sd-aaaaaaaa-bash-1", false, 20, "bash"), // old and idle: goes
+            sess_row("sd-aaaaaaaa-bash-2", false, 3, "bash"),  // recent: stays
+            sess_row("sd-bbbbbbbb-bash-1", true, 40, "bash"),  // a window shows it
+            sess_row("sd-cccccccc-bash-1", false, 40, "claude"), // runs a program
+            sess_row("sd-dddddddd-zsh-1", false, 15, "-zsh"),  // login shell, idle: goes
+            sess_row("work", false, 90, "bash"),               // not ours
+        ];
+        let mut gone = sessions_to_prune(&rows, now);
+        gone.sort();
+        assert_eq!(gone, vec!["sd-aaaaaaaa-bash-1", "sd-dddddddd-zsh-1"]);
+    }
+
+    #[test]
+    fn beyond_the_cap_the_least_recently_used_idle_sessions_go() {
+        let now = 10_000_000;
+        let rows: Vec<SessionRow> = (0..KEEP_IDLE_SESSIONS as i64 + 3)
+            .map(|i| sess_row(&format!("sd-{i:08x}-bash-1"), false, 1, "bash"))
+            .enumerate()
+            .map(|(i, mut r)| {
+                r.activity -= i as i64; // later ones are older
+                r
+            })
+            .collect();
+        let gone = sessions_to_prune(&rows, now);
+        assert_eq!(gone.len(), 3);
+        let last = KEEP_IDLE_SESSIONS + 2;
+        assert!(gone.contains(&format!("sd-{last:08x}-bash-1")));
+        // Busy and attached sessions do not count towards the cap.
+        let mut busy = rows.clone();
+        busy.extend((0..10).map(|i| sess_row(&format!("sd-ffff{i:04x}-bash-1"), false, 1, "vim")));
+        busy.extend((0..10).map(|i| sess_row(&format!("sd-eeee{i:04x}-bash-1"), true, 1, "bash")));
+        assert_eq!(sessions_to_prune(&busy, now).len(), 3);
+    }
+
+    #[test]
+    fn the_session_listing_is_read_field_by_field() {
+        let rows = parse_session_rows(
+            "sd-aaaaaaaa-bash-1\t0\t1700000000\tbash\nbroken line\nsd-b-zsh-2\t1\t5\t\n",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                SessionRow {
+                    name: "sd-aaaaaaaa-bash-1".into(),
+                    attached: false,
+                    activity: 1_700_000_000,
+                    command: "bash".into()
+                },
+                SessionRow {
+                    name: "sd-b-zsh-2".into(),
+                    attached: true,
+                    activity: 5,
+                    command: "".into()
+                },
+            ]
+        );
+    }
+
     /// Closing a terminal must not type Enter + Ctrl-D into the client still
     /// running in its pty (a tmux client would hand them to the pane's shell).
     #[cfg(unix)]

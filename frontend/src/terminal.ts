@@ -142,6 +142,9 @@ function openTerminalUrl(url: string): void {
   void api.openExternal(url).catch((err) => console.error('Failed to open link:', err));
 }
 
+/** How long a reattached pane waits for its layout before it asks tmux to draw again. */
+const REATTACH_REDRAW_MS = 300;
+
 /** Window events after which every pane draws again (see redrawOnWebviewChanges). */
 const REDRAW_WINDOW_EVENTS = ['afterprint', 'focus', 'blur', 'pageshow'] as const;
 
@@ -609,6 +612,20 @@ export class TerminalPane {
 
   refitSoon(): void {
     requestAnimationFrame(() => this.refit());
+  }
+
+  /**
+   * A pane attached to a tmux session that already existed. Once its cell
+   * has its final size, draw every row and have tmux draw the session
+   * again: output that arrived while the drawer was still coming
+   * back could otherwise leave the pane blank until the app restarted.
+   */
+  redrawAfterReattach(session: string): void {
+    setTimeout(() => {
+      if (this.disposed) return;
+      this.redraw();
+      void api.tmuxRedrawSession?.(session)?.catch(() => {});
+    }, REATTACH_REDRAW_MS);
   }
 
   applyTheme(): void {
@@ -1505,7 +1522,7 @@ export class TerminalManager {
     const idBySession = new Map<string, string>();
     let first = true;
     for (const session of paneIds(sessionTree)) {
-      const { id, pane, start } = this.createPane(this.metaForSession(session), session, null);
+      const { id, pane, start } = this.createPane(this.metaForSession(session), session, null, true);
       // The first pane is the focused one: it gets the keys typed so far.
       if (first && this.earlyInput) pane.takeEarlyInput = this.earlyInput;
       first = false;
@@ -1586,7 +1603,7 @@ export class TerminalManager {
    *  focus stays where it was. */
   private async attachSession(session: string): Promise<void> {
     await this.remoteReady;
-    const { id, start } = this.createPane(this.metaForSession(session), session, null);
+    const { id, start } = this.createPane(this.metaForSession(session), session, null, true);
     const order = paneIds(this.tree);
     const target = order[order.length - 1];
     this.tree = this.tree && target ? splitPane(this.tree, target, id, 'row') : leaf(id);
@@ -1674,6 +1691,7 @@ export class TerminalManager {
     meta: PaneMeta,
     session: string,
     launch: string | null,
+    reattach = false,
   ): { id: string; pane: TerminalPane; start: () => Promise<void> } {
     const id = `term-${++this.seq}`;
     const pane = new TerminalPane(
@@ -1710,6 +1728,7 @@ export class TerminalManager {
     const start = async () => {
       if (!this.panes.has(id)) return;
       await pane.init(hostEl, meta.cwd, this.useTmux ? session : null, launch);
+      if (reattach && this.useTmux) pane.redrawAfterReattach(session);
       this.renderHeaders();
     };
     return { id, pane, start };

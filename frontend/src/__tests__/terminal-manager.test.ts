@@ -28,6 +28,7 @@ const api = vi.hoisted(() => ({
   tmuxMoveSessions: vi.fn(async (_from: string, _to: string) => [] as string[]),
   tmuxSessionsHandedOn: vi.fn(async () => false),
   tmuxKillSession: vi.fn(async (_session: string) => {}),
+  tmuxRedrawSession: vi.fn(async (_session: string) => {}),
   tmuxSendKeys: vi.fn(async (_session: string, _text: string) => {}),
   tmuxWheel: vi.fn(async (_session: string, _lines: number) => {}),
   detectAgents: vi.fn(
@@ -181,6 +182,7 @@ vi.mock('@xterm/xterm', () => ({
       terms.all.push(this);
     }
     loadAddon() {}
+    refresh() {}
     onBell() {}
     attachCustomKeyEventHandler(h: (e: KeyboardEvent) => boolean) {
       this.keyHandler = h;
@@ -824,6 +826,29 @@ describe('TerminalManager layout persistence + restore', () => {
     // New panes continue after the highest restored number.
     await second.mgr.splitFocused('row');
     expect(last(api.terminalStart.mock.calls)![4]).toMatch(/-bash-4$/);
+  });
+
+  it('a pane that reattaches to a surviving session asks tmux to draw it again; a new one does not', async () => {
+    vi.useFakeTimers();
+    let mgr: ReturnType<typeof makeManager>['mgr'] | null = null;
+    try {
+      api.tmuxRedrawSession.mockClear();
+      api.tmuxSessions.mockImplementation(async () => ['sd-ab12cd34-bash-1']);
+      const { mgr: m } = makeManager({ tmux: true, cwd: '/w' });
+      mgr = m;
+      await mgr.restoreOrCreate();
+      expect(api.tmuxRedrawSession).not.toHaveBeenCalled(); // after the layout settles
+      await vi.advanceTimersByTimeAsync(400);
+      expect(api.tmuxRedrawSession.mock.calls.map((c) => c[0])).toHaveLength(1);
+      // A fresh shell (nothing to redraw) never asks.
+      api.tmuxRedrawSession.mockClear();
+      await mgr.splitFocused('row');
+      await vi.advanceTimersByTimeAsync(400);
+      expect(api.tmuxRedrawSession).not.toHaveBeenCalled();
+    } finally {
+      mgr?.detachAll();
+      vi.useRealTimers();
+    }
   });
 
   it('restore with a missing session: its pane is dropped and the split collapses', async () => {

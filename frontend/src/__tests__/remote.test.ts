@@ -348,6 +348,53 @@ describe('remote sessions UI', () => {
     });
   });
 
+  describe('the dialog with an absolute path', () => {
+    const fillAndConnect = async (inPlaceAnswer: unknown, newWindow: boolean) => {
+      let connected: unknown = null;
+      invoke.mockImplementation(async (...args: unknown[]) => {
+        const cmd = args[0] as string;
+        if (cmd === 'ssh_config_hosts') return [{ alias: 'dev', hostname: 'dev.example', user: 'u', port: null, password_only: false }];
+        if (cmd === 'remote_session') return connected;
+        if (cmd === 'route_folder_in_place') return inPlaceAnswer;
+        if (cmd === 'route_folder') return { action: 'new', label: 'w-2' };
+        if (cmd === 'remote_connect') {
+          const a = args[1] as { host: string; path: string };
+          connected = { host: a.host, path: a.path };
+          return connected;
+        }
+        return null;
+      });
+      const remote = installRemoteSessions(app);
+      await remote.openDialog();
+      (document.getElementById('remote-host') as HTMLSelectElement).value = 'dev';
+      (document.getElementById('remote-path') as HTMLInputElement).value = '/srv/site';
+      (document.getElementById('remote-new-window') as HTMLInputElement).checked = newWindow;
+      (document.querySelector('.remote-btn-primary') as HTMLButtonElement).click();
+      await vi.waitFor(() => expect(document.getElementById('remote-path')).toBeNull());
+    };
+    const called = (cmd: string) => invoke.mock.calls.filter((c) => c[0] === cmd);
+
+    it('switches this window in place (with its prompts) unless "Open in new window" is on', async () => {
+      await fillAndConnect({ action: 'here' }, false);
+      expect(called('route_folder_in_place')).toHaveLength(1);
+      expect(called('route_folder')).toHaveLength(0);
+      expect(called('remote_connect')).toHaveLength(1);
+      expect(switches[0]).toBe('prepare:dev');
+    });
+
+    it('a folder another window already has is focused, not connected again', async () => {
+      await fillAndConnect({ action: 'focused', label: 'w-3' }, false);
+      expect(called('remote_connect')).toHaveLength(0);
+    });
+
+    it('"Open in new window" still asks for a new window', async () => {
+      await fillAndConnect({ action: 'here' }, true);
+      expect(called('route_folder')).toHaveLength(1);
+      expect(called('route_folder_in_place')).toHaveLength(0);
+      expect(called('remote_connect')).toHaveLength(0);
+    });
+  });
+
   it('a malformed typed host is refused before calling the backend', async () => {
     const remote = installRemoteSessions(app);
     await remote.openDialog();

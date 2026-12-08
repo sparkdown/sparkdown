@@ -660,6 +660,18 @@ fn main() {
         .setup(|app| {
             let handle = app.handle().clone();
 
+            // Idle sessions of folders closed long ago: see terminal.rs.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(terminal::PRUNE_DELAY_SECS));
+                let gone = terminal::prune_idle_local_sessions();
+                if !gone.is_empty() {
+                    eprintln!(
+                        "stopped {} idle terminal sessions of closed folders",
+                        gone.len()
+                    );
+                }
+            });
+
             let app_menu = menu::build_menu(&handle)?;
             app.manage(HtmlJsMenuItem(app_menu.allow_html_js));
             app.manage(menu::CloseFolderItem(app_menu.close_folder.clone()));
@@ -812,6 +824,7 @@ fn main() {
             windows::window_set_dirty,
             windows::windows_list,
             routing::route_folder,
+            routing::route_folder_in_place,
             routing::window_take_open,
             routing::window_numbers_for,
             routing::window_set_remote_folder,
@@ -869,6 +882,7 @@ fn main() {
             terminal::tmux_sessions,
             terminal::tmux_send_keys,
             terminal::tmux_kill_session,
+            terminal::tmux_redraw_session,
             terminal::tmux_kill_local_window_sessions,
             terminal::tmux_move_sessions,
             terminal::tmux_sessions_handed_on,

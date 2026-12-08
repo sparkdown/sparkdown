@@ -37,6 +37,19 @@ pub fn decide(reg: &Registry, caller: Option<&str>, folder: &FolderId) -> Route 
     decide_with(reg, caller, folder, false)
 }
 
+/// The routing for a folder the user asked to open in the asking window
+/// itself (the remote dialog with "Open in new window" off): a folder that
+/// is already open in a window just focuses it, anything else opens here,
+/// replacing what this window shows (the caller asks first about its
+/// terminals and unsaved tabs). Never a new window.
+pub fn decide_in_place(reg: &Registry, caller: Option<&str>, folder: &FolderId) -> Route {
+    match reg.find_folder(folder) {
+        Some(open_in) if caller == Some(open_in.as_str()) => Route::Here,
+        Some(open_in) => Route::Focused(open_in),
+        None => Route::Here,
+    }
+}
+
 /// `decide`, optionally forcing a new window (#66 "Open in New Window"):
 /// an empty caller is skipped, but a folder that is already open still
 /// just focuses its window (one folder, one window).
@@ -231,6 +244,30 @@ pub async fn route_folder(
     .map_err(|e| e.to_string())?
 }
 
+/// `route_folder` for a request that stays in the asking window: see
+/// [`decide_in_place`]. Answers `here` for anything it cannot resolve, so the
+/// caller's own open reports the error.
+#[tauri::command]
+pub async fn route_folder_in_place(
+    app: AppHandle,
+    webview_window: tauri::WebviewWindow,
+    dir: String,
+) -> Result<Route, String> {
+    let label = webview_window.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok((folder, _, _)) = folder_for(Some(&label), &dir, false) else {
+            return Ok(Route::Here);
+        };
+        let route = decide_in_place(&windows::registry(), Some(&label), &folder);
+        if let Route::Focused(other) = &route {
+            focus(&app, other);
+        }
+        Ok(route)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// For each recent-folder spec (a local path or `ssh://host/path`), the
 /// 1-based number of the window that has it open (Window menu order), or
 /// null (#66: recents mark open folders).
@@ -399,6 +436,28 @@ mod tests {
             Route::Focused("w-1".into())
         );
         assert_eq!(decide(&r, Some("w-1"), &a), Route::Here);
+    }
+
+    #[test]
+    fn an_in_place_open_never_makes_a_new_window() {
+        let r = reg_with(&[("w-1", Some("/p/a")), ("w-2", Some("/p/b"))]);
+        let a = FolderId::Local {
+            path: "/p/a".into(),
+        };
+        let c = FolderId::Local {
+            path: "/p/c".into(),
+        };
+        // A window that shows a folder: the default routing opens another
+        // window, an in-place open stays.
+        assert!(matches!(decide(&r, Some("w-2"), &c), Route::New(_)));
+        assert_eq!(decide_in_place(&r, Some("w-2"), &c), Route::Here);
+        // A folder open in another window is still that window's: focus it.
+        assert_eq!(
+            decide_in_place(&r, Some("w-2"), &a),
+            Route::Focused("w-1".into())
+        );
+        // Its own folder: nothing to do.
+        assert_eq!(decide_in_place(&r, Some("w-1"), &a), Route::Here);
     }
 
     #[test]

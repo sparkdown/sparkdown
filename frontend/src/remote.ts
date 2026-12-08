@@ -564,7 +564,9 @@ export class RemoteSessions {
         return;
       }
       // One window per folder (#62): if it is open elsewhere that window
-      // is focused; if this window is in use a new window connects.
+      // is focused. "Open in new window" decides the rest, for `~` and
+      // absolute paths alike: off, this window switches to the host (after
+      // the Terminals / unsaved-tabs prompts); on, a new window connects.
       // A `~`-relative path is only known after the connect; that case is
       // caught when the window reports its folder (windowSetRemoteFolder).
       const typedPath = pathInput.value.trim();
@@ -572,11 +574,12 @@ export class RemoteSessions {
         showError('To open in a new window, give the absolute remote folder path (e.g. /home/me/project).');
         return;
       }
-      const route = typedPath.startsWith('/')
-        ? await api
-            .routeFolder(formatRemoteRecent(alias, typedPath), newWin.checked)
-            .catch(() => ({ action: 'here' as const }))
-        : ({ action: 'here' } as const);
+      const spec = formatRemoteRecent(alias, typedPath);
+      const route = !typedPath.startsWith('/')
+        ? ({ action: 'here' } as const)
+        : newWin.checked
+          ? await api.routeFolder(spec, true).catch(() => ({ action: 'here' as const }))
+          : await api.routeFolderInPlace(spec).catch(() => ({ action: 'here' as const }));
       if (route.action !== 'here') {
         this.closeDialog();
         return;

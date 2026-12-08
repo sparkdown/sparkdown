@@ -2359,6 +2359,23 @@ pub fn tmux_kill_session(session: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The shell line that makes tmux on the host draw `session` again on every
+/// client attached to it.
+fn tmux_redraw_command(session: &str) -> String {
+    format!(
+        "tmux list-clients -t ={} -F '#{{client_name}}' 2>/dev/null | while IFS= read -r c; do tmux refresh-client -t \"$c\" 2>/dev/null; done",
+        shell_quote(session)
+    )
+}
+
+pub fn tmux_redraw_session(session: &str) -> Result<(), String> {
+    let Some(sess) = current_session() else {
+        return Ok(());
+    };
+    let _ = ssh_run(&sess.host, &tmux_redraw_command(session));
+    Ok(())
+}
+
 /// Serializes tests that touch the process-global remote session. Shared
 /// with commands.rs tests: a session left set (even briefly) reroutes local
 /// read_file/list_directory through the remote transport mid-test.
@@ -2373,6 +2390,15 @@ mod tests {
     use super::*;
 
     use super::TEST_SESSION_LOCK as TEST_LOCK;
+
+    #[test]
+    fn the_redraw_line_targets_exactly_one_session_and_each_of_its_clients() {
+        let line = tmux_redraw_command("sd-ab12-bash-1");
+        assert!(line.starts_with("tmux list-clients -t ="), "{line}");
+        assert!(line.contains("sd-ab12-bash-1"), "{line}");
+        assert!(line.contains("-F '#{client_name}'"), "{line}");
+        assert!(line.contains("refresh-client -t \"$c\""), "{line}");
+    }
 
     #[test]
     fn busy_pane_commands_lists_only_this_windows_running_programs() {

@@ -330,6 +330,10 @@ async function mockInvoke(cmd: string, args?: Record<string, unknown>): Promise<
     case 'route_folder':
       if (folderRoute.reply) return folderRoute.reply;
       throw new Error('tauri-mocks: unmocked command "route_folder"');
+    case 'route_folder_in_place':
+      // The core only answers "focused" for a folder another window has open.
+      if (folderRoute.reply && folderRoute.reply.action === 'focused') return folderRoute.reply;
+      return { action: 'here' };
     case 'remember_recent_folder': {
       const entry = args?.entry as string;
       const drop = (args?.drop as string[]) ?? [];
@@ -383,6 +387,8 @@ async function mockInvoke(cmd: string, args?: Record<string, unknown>): Promise<
     case 'terminal_resize':
     case 'terminal_close':
     case 'tmux_send_keys':
+    case 'tmux_redraw_session':
+      return null;
     case 'tmux_kill_session':
     case 'agent_context_update':
     case 'agent_context_clear':
