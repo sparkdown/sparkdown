@@ -507,7 +507,7 @@ fn run_session(
         return;
     }
     // The frontend may have listed the tree before these folders appeared.
-    if !late.is_empty() {
+    if !late.is_empty() && generation.load(Ordering::SeqCst) == my_gen {
         emit(late_dir_changes(late));
     }
     if RECURSIVE_ROOT {
