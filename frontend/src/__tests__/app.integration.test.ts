@@ -1655,6 +1655,53 @@ describe('App integration', () => {
         expect(panelHidden()).toBe(false);
       });
 
+      it('a window with no folder that takes a local folder closes its no-folder terminals and starts the folder\'s', async () => {
+        directories.add('/repo');
+        terminalStub.sessions = [];
+        terminalStub.detached = [];
+        const app = await startWithRemote();
+        emitTauriEvent(MENU.TOGGLE_TERMINAL);
+        await waitFor(() => terminalStub.sessions.length === 1 && !panelHidden());
+        const noFolder = [...terminalStub.sessions];
+        invokeCalls.length = 0;
+
+        await app.openFolder('/repo');
+        await waitFor(() => terminalStub.sessions.length === 1 && !panelHidden());
+        // The no-folder shell was closed and its session stopped; a bare shell
+        // needs no question. The drawer is open again, for the folder.
+        expect(terminalStub.detached).toEqual([noFolder]);
+        expect(
+          invokeCalls.filter((c) => c.cmd === 'tmux_kill_session').map((c) => c.args?.session),
+        ).toEqual(noFolder);
+        expect(idx('tmux_kill_session')).toBeLessThan(idx('remember_recent_folder'));
+        expect(invokeCalls.some((c) => c.cmd === 'remote_connect')).toBe(false);
+      });
+
+      it('with a program running in that terminal it asks first, and Cancel leaves the window as it was', async () => {
+        directories.add('/repo');
+        terminalStub.sessions = [];
+        terminalStub.detached = [];
+        const app = await startWithRemote();
+        emitTauriEvent(MENU.TOGGLE_TERMINAL);
+        await waitFor(() => terminalStub.sessions.length === 1 && !panelHidden());
+        windowStatus.close = { busy: [{ window: '', command: 'sleep', keeps_running: false }], unsaved: [] };
+        messageLog.length = 0;
+        invokeCalls.length = 0;
+        dialogResponses.ask.push(false);
+        try {
+          await app.openFolder('/repo');
+          await flush();
+          expect(terminalStub.detached).toEqual([]);
+          expect(invokeCalls.filter((c) => c.cmd === 'tmux_kill_session')).toEqual([]);
+          expect(terminalStub.sessions).toHaveLength(1);
+          expect(document.getElementById('terminal-panel')?.classList.contains('hidden')).toBe(false);
+          // The folder did not open.
+          expect(invokeCalls.some((c) => c.cmd === 'remember_recent_folder')).toBe(false);
+        } finally {
+          windowStatus.close = { busy: [], unsaved: [] };
+        }
+      });
+
       it('remote → local: remote sessions stop on the host before the disconnect', async () => {
         directories.add('/docs');
         terminalStub.sessions = [];

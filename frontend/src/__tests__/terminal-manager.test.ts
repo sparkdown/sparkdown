@@ -1330,6 +1330,43 @@ describe('TerminalManager agent launch', () => {
     expect(api.terminalStart.mock.calls[0][4]).toBeNull();
   });
 
+  it('a click that races a switch starts over: the install check and the shim come from the same machine', async () => {
+    // The first shim answer is the old machine's (none), and it arrives after
+    // the window moved to the host; the launch must not go on with it.
+    let release!: (v: typeof SHIM | null) => void;
+    api.mcpShimCommand.mockImplementationOnce(() => new Promise((r) => (release = r)));
+    api.mcpShimCommand.mockImplementation(async () => SHIM);
+    api.mcpAgentInstalled.mockImplementation(async () => false);
+    const { mgr, host } = await managerWithAgents(false);
+    (host.querySelector('.terminal-agent-btn[data-bin="grok"]') as HTMLElement).click();
+    await flush();
+    mgr.setCwd('/remote/proj'); // the switch finishes while the check is out
+    release(null);
+    await flush();
+    await flush();
+    expect(api.mcpShimCommand).toHaveBeenCalledTimes(2);
+    // Second round: shim present, grok not installed → the install prompt is
+    // what runs now (the dialog is in the DOM), not a silent launch.
+    expect(api.mcpAgentInstalled).toHaveBeenCalledWith('grok');
+    expect(document.querySelector('.mcp-prompt')).not.toBeNull();
+    expect(api.terminalStart).not.toHaveBeenCalled();
+  });
+
+  it('a late agent scan of the machine the window left does not replace the new one', async () => {
+    let releaseOld!: (v: typeof agents) => void;
+    api.detectAgents.mockImplementationOnce(() => new Promise((r) => (releaseOld = r)));
+    api.detectAgents.mockImplementation(async () => [agents[0]]);
+    const { mgr, host } = makeManager({ tmux: false });
+    await mgr.addTerminal();
+    mgr.setCwd('/remote/proj'); // a new scan, answered at once
+    await flush();
+    releaseOld(agents); // the first scan answers last
+    await flush();
+    await flush();
+    const chips = [...host.querySelectorAll<HTMLElement>('.terminal-agent-btn')].map((b) => b.dataset.bin);
+    expect(chips).toEqual(['claude']);
+  });
+
   it('no shim: no install check, file-bridge prompt fallback', async () => {
     const { host } = await managerWithAgents();
     await clickAgent(host, 'claude');

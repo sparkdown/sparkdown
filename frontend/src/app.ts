@@ -722,6 +722,7 @@ export class App {
       .catch(() => ({ action: 'here' as const }));
     if (route.action !== 'here') return;
     const openResolved = async (path: string) => {
+      if (!(await this.closeNoFolderTerminals())) return;
       await this.workspace.openFolder(path);
       await this.restoreFolderTabs(path);
     };
@@ -773,6 +774,25 @@ export class App {
     } else {
       this.stopLocalSessionsOnCommit = true;
     }
+    return true;
+  }
+
+  /**
+   * A window with no folder takes one: its terminals (rooted at `~`, in
+   * sessions of the window with no folder) would stay next to the folder's
+   * own and never be found again after a restart. Like a switch between
+   * this computer and a host, they close (after asking when a program is
+   * running) and the folder's sessions open in their place. False = the
+   * user cancelled; the folder does not open.
+   */
+  private async closeNoFolderTerminals(): Promise<boolean> {
+    if (!this.cockpit.hasTerminals() || this.ctx.workspaceRoot) return true;
+    if (await api.remoteSession().catch(() => null)) return true; // a connect did this already
+    if (!(await this.confirmTerminalsForOriginSwitch('open'))) return false;
+    const sessions = this.cockpit.detachForOriginSwitch();
+    const stop = Promise.all(sessions.map((s) => api.tmuxKillSession(s).catch(() => undefined)));
+    this.cockpit.stoppingSessions(stop);
+    await stop;
     return true;
   }
 

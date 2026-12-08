@@ -1313,14 +1313,22 @@ export class TerminalManager {
    *  (the chips launch them in the REMOTE shell), so the startup scan of
    *  the local machine must not stick. */
   private refreshAgents(): void {
+    // Scans can answer out of order (a slow one for the machine the window
+    // just left): only the latest one counts.
+    const scan = ++this.agentScan;
     void api
       .detectAgents()
       .then((list) => {
+        if (scan !== this.agentScan) return;
         this.agents = list.filter((a) => a.found);
         this.renderHeaders();
       })
       .catch(() => {});
   }
+  private agentScan = 0;
+  /** Counts the times this window changed machine or folder (setCwd), so a
+   *  launch that read its inputs across one can start over. */
+  private machineEpoch = 0;
 
   /**
    * Launch an agent CLI as the shell's foreground process (already
@@ -1336,6 +1344,21 @@ export class TerminalManager {
    * it and presses Enter (or clears it) at that prompt.
    */
   async launchAgent(bin: string): Promise<void> {
+    // The checks below (shim, install state, shell) all describe the machine
+    // this window is on. A click right after a switch or a reopen can see
+    // them change under it: the shim of one machine with the install state of
+    // the other, which starts the agent with no question or not at all. So:
+    // wait for the window's remote state first, and start over once if the
+    // machine changed while the checks ran.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await this.remoteReady;
+      const epoch = this.machineEpoch;
+      const done = await this.launchAgentOnce(bin, () => epoch !== this.machineEpoch);
+      if (done !== 'changed') return;
+    }
+  }
+
+  private async launchAgentOnce(bin: string, changed: () => boolean): Promise<'done' | 'changed'> {
     const agentId = this.agents.find((a) => a.bin === bin)?.id ?? bin;
     // Resolve the launch command BEFORE opening the terminal: it is baked into
     // the shell invocation, so it must be known up front. The backend picks
@@ -1351,8 +1374,9 @@ export class TerminalManager {
       shim && !injectable ? await api.mcpAgentInstalled(bin).catch(() => false) : false;
     // Not installed, no launch flag: ask once whether to install (a
     // persistent change to the agent's own config needs consent).
+    if (changed()) return 'changed';
     if (shim && !installed && PROMPT_INSTALL_BINS.has(bin) && !this.promptStore?.isDismissed(bin)) {
-      if (this.prompting) return; // one prompt at a time
+      if (this.prompting) return 'done'; // one prompt at a time
       this.prompting = true;
       try {
         const label = this.agents.find((a) => a.bin === bin)?.label ?? bin;
@@ -1370,6 +1394,7 @@ export class TerminalManager {
     // (even from Windows) → POSIX. Asked per launch: it follows the remote
     // session.
     const shell = await api.launchShell().catch(() => 'posix' as const);
+    if (changed()) return 'changed';
     const launch = agentLaunchCommand(bin, {
       shim,
       installed,
@@ -1380,10 +1405,11 @@ export class TerminalManager {
       const target = this.active();
       target?.paste(launch);
       target?.focus();
-      return;
+      return 'done';
     }
     await this.addTerminal({ agentId, launch, split: { dir: this.autoDir() } });
     this.active()?.focus();
+    return 'done';
   }
 
   /** Split direction for an agent launch: along the focused pane's longer side. */
@@ -1452,6 +1478,7 @@ export class TerminalManager {
     const changed = cwd !== this.cwd;
     this.cwd = cwd;
     if (changed) {
+      this.machineEpoch++;
       // A local folder and a remote one may have different login shells.
       this.shellName = '';
       this.refreshAgents();
@@ -1822,6 +1849,7 @@ export class TerminalManager {
    * the drawer does next.
    */
   detachAll(): string[] {
+    this.machineEpoch++;
     const sessions: string[] = [];
     for (const [id, pane] of this.panes) {
       if (pane.sessionName) sessions.push(pane.sessionName);
