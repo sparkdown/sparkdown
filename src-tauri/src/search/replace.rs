@@ -720,11 +720,12 @@ pub async fn replace_undo(
     webview_window: tauri::WebviewWindow,
     batch_id: u64,
 ) -> Result<Vec<FileOutcome>, AppError> {
-    if crate::remote::is_active() {
-        return Err(AppError::Other(REMOTE_MESSAGE.into()));
-    }
     let label = webview_window.label().to_string();
     crate::windows::spawn_scoped(label.clone(), move || {
+        // In the window's scope: an async command body has none.
+        if crate::remote::is_active() {
+            return Err(AppError::Other(REMOTE_MESSAGE.into()));
+        }
         let batch = {
             let mut store = undo_store().lock().unwrap_or_else(|e| e.into_inner());
             match store.get(&label) {

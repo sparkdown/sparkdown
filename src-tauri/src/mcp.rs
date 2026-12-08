@@ -1336,6 +1336,23 @@ pub async fn mcp_install_agent(
     webview_window: tauri::WebviewWindow,
     bin: String,
 ) -> Result<String, String> {
+    install_agent_in(webview_window.label().to_string(), bin).await
+}
+
+/// [`mcp_install_agent`] for the window `label`. All of it, including the
+/// choice between this machine and the remote host, runs inside that
+/// window's scope: an async command body has no scope, so a remote folder
+/// in any window but the first one was taken for a local one there. The
+/// install then ran the agent's CLI on this machine, and the check before
+/// the next launch (which reads the host's config) kept asking again.
+pub(crate) async fn install_agent_in(label: String, bin: String) -> Result<String, String> {
+    crate::windows::spawn_scoped(label, move || install_agent_blocking(&bin))
+        .await
+        .map_err(|e| format!("install task failed: {e}"))?
+}
+
+/// See [`mcp_install_agent`]. Blocking; call it in the window's scope.
+fn install_agent_blocking(bin: &str) -> Result<String, String> {
     let (exe, remote) = shim_for_target()?;
     if !remote && !std::path::Path::new(&exe).is_file() {
         // The running binary was removed or replaced (#32): writing its old
@@ -1344,7 +1361,7 @@ pub async fn mcp_install_agent(
             "SparkDown's own program ({exe}) is gone, probably updated or moved. Restart SparkDown, then install again."
         ));
     }
-    if let Some(agent) = json_file_agent(&bin) {
+    if let Some(agent) = json_file_agent(bin) {
         // Same program + args as the session ShimCommand: the remote shim
         // script takes none.
         let args = if remote {
@@ -1352,29 +1369,41 @@ pub async fn mcp_install_agent(
         } else {
             vec![SHIM_FLAG.to_string()]
         };
-        return crate::windows::spawn_scoped(webview_window.label().to_string(), move || {
-            json_install(agent, &exe, &args, remote)
-        })
-        .await
-        .map_err(|e| format!("install task failed: {e}"))?
-        .map(|_| format!("Installed the SparkDown MCP server for {bin}."));
+        return json_install(agent, &exe, &args, remote)
+            .map(|_| format!("Installed the SparkDown MCP server for {bin}."));
     }
-    let (add, remove) = agent_mcp_commands(&bin, &exe)
+    let (add, remove) = agent_mcp_commands(bin, &exe)
         .ok_or_else(|| format!("{bin} has no MCP install command SparkDown knows"))?;
-    let agent = bin.clone();
-    crate::windows::spawn_scoped(webview_window.label().to_string(), move || {
-        // Repair (#32): an existing entry (maybe pointing at a deleted
-        // binary) is removed first, since most `mcp add` refuse to replace.
-        // Each CLI call is stopped after CLI_TIMEOUT (#49); the best-effort
-        // remove before a repair gets less, so a Repair ends within ~30 s.
-        if agent_status_blocking(&agent).installed {
-            let _ = run_agent_cli(&remove, remote, REPAIR_REMOVE_TIMEOUT);
-        }
-        run_agent_cli(&add, remote, CLI_TIMEOUT)
-    })
-    .await
-    .map_err(|e| format!("install task failed: {e}"))?
-    .map(|_| format!("Installed the SparkDown MCP server for {bin}."))
+    // Repair (#32): an existing entry (maybe pointing at a deleted
+    // binary) is removed first, since most `mcp add` refuse to replace.
+    // Each CLI call is stopped after CLI_TIMEOUT (#49); the best-effort
+    // remove before a repair gets less, so a Repair ends within ~30 s.
+    if agent_status_blocking(bin).installed {
+        let _ = run_agent_cli(&remove, remote, REPAIR_REMOVE_TIMEOUT);
+    }
+    run_agent_cli(&add, remote, CLI_TIMEOUT)?;
+    // On a host, the CLI exiting 0 is not the whole story: the launch check
+    // reads the agent's config file there. When that file still does not
+    // list SparkDown (the CLI wrote elsewhere, for example under its own
+    // home variable), say so now instead of asking again at the next launch.
+    if remote && !agent_status_blocking(bin).installed {
+        return Err(not_listed_message(
+            bin,
+            agent_mcp_config(bin).map(|(rel, _)| rel),
+            crate::remote::current_session().map(|s| s.host).as_deref(),
+        ));
+    }
+    Ok(format!("Installed the SparkDown MCP server for {bin}."))
+}
+
+/// The install error when the agent CLI succeeded but its config file on
+/// the host does not list SparkDown.
+fn not_listed_message(bin: &str, rel: Option<&str>, host: Option<&str>) -> String {
+    let file = rel.map_or_else(|| "its config file".to_string(), |r| format!("~/{r}"));
+    let host = host.map_or_else(String::new, |h| format!(" on {h}"));
+    format!(
+        "{bin} reported success, but SparkDown is not listed in {file}{host}. Check that {bin} uses that file there, then install again."
+    )
 }
 
 /// Remove SparkDown from `bin`'s MCP config.
@@ -1383,24 +1412,26 @@ pub async fn mcp_uninstall_agent(
     webview_window: tauri::WebviewWindow,
     bin: String,
 ) -> Result<String, String> {
-    // Removal needs no shim path; do not fail just because the forward is down.
-    let remote = crate::remote::is_active();
-    if let Some(agent) = json_file_agent(&bin) {
-        return crate::windows::spawn_scoped(webview_window.label().to_string(), move || {
-            json_uninstall(agent, remote)
-        })
-        .await
-        .map_err(|e| format!("uninstall task failed: {e}"))?
-        .map(|_| format!("Removed the SparkDown MCP server from {bin}."));
-    }
-    let (_add, remove) = agent_mcp_commands(&bin, "")
-        .ok_or_else(|| format!("{bin} has no MCP config SparkDown manages"))?;
+    // In the window's scope, like the install: it decides local or remote.
     crate::windows::spawn_scoped(webview_window.label().to_string(), move || {
-        run_agent_cli(&remove, remote, CLI_TIMEOUT)
+        uninstall_agent_blocking(&bin)
     })
     .await
     .map_err(|e| format!("uninstall task failed: {e}"))?
-    .map(|_| format!("Removed the SparkDown MCP server from {bin}."))
+}
+
+/// See [`mcp_uninstall_agent`]. Blocking; call it in the window's scope.
+fn uninstall_agent_blocking(bin: &str) -> Result<String, String> {
+    // Removal needs no shim path; do not fail just because the forward is down.
+    let remote = crate::remote::is_active();
+    if let Some(agent) = json_file_agent(bin) {
+        return json_uninstall(agent, remote)
+            .map(|_| format!("Removed the SparkDown MCP server from {bin}."));
+    }
+    let (_add, remove) = agent_mcp_commands(bin, "")
+        .ok_or_else(|| format!("{bin} has no MCP config SparkDown manages"))?;
+    run_agent_cli(&remove, remote, CLI_TIMEOUT)
+        .map(|_| format!("Removed the SparkDown MCP server from {bin}."))
 }
 
 /// Format of an agent's user-scope MCP config file.
@@ -3739,6 +3770,47 @@ fn roundtrip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Tauri command body runs with no window scope. The install must still
+    /// pick the target (this machine or the host) for the window that asked:
+    /// here a window with a remote session but no agent forward, which must
+    /// end in the forward error and never in a local install attempt.
+    #[test]
+    fn install_picks_the_target_in_the_asking_windows_scope() {
+        let label = "w-install-target-test";
+        {
+            let _scope = crate::windows::enter(label);
+            crate::remote::set_session_for_test(Some(crate::remote::RemoteSession {
+                host: "sd-test-host".into(),
+                path: "/proj".into(),
+                home: String::new(),
+            }));
+        }
+        assert_eq!(
+            crate::windows::current_label(),
+            crate::windows::DEFAULT_LABEL
+        );
+        let result =
+            tauri::async_runtime::block_on(install_agent_in(label.into(), "no-such-agent".into()));
+        {
+            let _scope = crate::windows::enter(label);
+            crate::remote::set_session_for_test(None);
+        }
+        let err = result.expect_err("no forward on the host, so no install");
+        assert!(
+            err.contains("remote MCP forward"),
+            "the install took the window for a local one: {err}"
+        );
+    }
+
+    #[test]
+    fn not_listed_message_names_the_file_and_host() {
+        let m = not_listed_message("grok", Some(".grok/config.toml"), Some("sd-direct"));
+        assert!(m.contains("~/.grok/config.toml on sd-direct"), "{m}");
+        assert!(m.starts_with("grok reported success"), "{m}");
+        let m = not_listed_message("x", None, None);
+        assert!(m.contains("its config file."), "{m}");
+    }
 
     #[test]
     fn random_token_is_32_hex_and_independent_draws() {
