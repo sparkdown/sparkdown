@@ -8,6 +8,38 @@
 # The release gate (it holds the scenario pin) and the release path.
 /scripts/release-gate.sh @paulovitorjp
 /scripts/release.sh @paulovitorjp
+/scripts/check-gate-pass.py @paulovitorjp
+/scripts/release-tag.sh @paulovitorjp
+/scripts/check-release-versions.py @paulovitorjp
+/.github/workflows/release-gate.yml @paulovitorjp
+/.github/workflows/release-gate-ledger.yml @paulovitorjp
+/scripts/check-release-gate.sh @paulovitorjp
+/scripts/check-pending-release.sh @paulovitorjp
+/scripts/scan-secrets.py @paulovitorjp
+/scripts/ci-apt-install.sh @paulovitorjp
+/scripts/package-macos.sh @paulovitorjp
+/scripts/sign-macos-updater.sh @paulovitorjp
+/.github/workflows/rules.yml @paulovitorjp
+/.cursor/skills/verify-sparkdown/scripts/ @paulovitorjp
+
+# What the gate and the checker rely on: the fix-test rule, the ledger
+# scripts and file, the CI workflow that runs the rule, their tests, and this
+# file. (main has no branch rules, so CODEOWNERS only requests a review;
+# scripts/check-gate-pass.py checks the run itself, see docs/rules.md.)
+/scripts/check-fix-tests.py @paulovitorjp
+/scripts/ledger-append.py @paulovitorjp
+/scripts/ledger_common.py @paulovitorjp
+/scripts/ledger-check.py @paulovitorjp
+/docs/release-ledger.tsv @paulovitorjp
+/.github/workflows/ci.yml @paulovitorjp
+/.github/CODEOWNERS @paulovitorjp
+/scripts/tests/check_fix_tests_test.py @paulovitorjp
+/scripts/tests/check-fix-tests.sh @paulovitorjp
+/scripts/tests/ledger_test.py @paulovitorjp
+/scripts/tests/ledger.sh @paulovitorjp
+/scripts/tests/rules_test.py @paulovitorjp
+/scripts/tests/rules.sh @paulovitorjp
+/scripts/tests/fixtures/gate-pass/ @paulovitorjp
 /.github/workflows/linux-package.yml @paulovitorjp
 /.github/workflows/macos-package.yml @paulovitorjp
 /.github/workflows/windows-package.yml @paulovitorjp

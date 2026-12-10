@@ -12,6 +12,9 @@ import re
 HEADER = "date\tactor\tdecision\tevidence"
 COLUMNS = HEADER.split("\t")
 DEFAULT_PATH = "docs/release-ledger.tsv"
+# The Strict release gate workflow writes its PASS rows to DEFAULT_PATH on this
+# branch (only that file is on it), so main does not move after a gate run.
+GATE_LEDGER_BRANCH = "release-gate-ledger"
 # 2026-12-09T20:54:04-06:00 or ...Z
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
 

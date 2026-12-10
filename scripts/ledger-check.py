@@ -2,6 +2,13 @@
 """Check that the release ledger is append-only and well formed.
 
     ledger-check.py --base REF [--head REF|WORKTREE] [--file docs/release-ledger.tsv]
+    ledger-check.py --branch release-gate-ledger [--head REF|WORKTREE]
+
+With --branch, the earlier version is the branch as last fetched from GitHub
+(refs/remotes/origin/BRANCH; a branch that does not exist there yet has no
+earlier version) and the later one is --head, by default the files on disk.
+The Strict release gate workflow uses it on the release-gate-ledger branch
+before it pushes a row.
 
 Compares the ledger at BASE with the ledger at HEAD (a commit, or WORKTREE
 for the files on disk). It fails when an existing line changed or was
@@ -37,22 +44,38 @@ def read_at(repo, rev, path):
 
 def main(argv):
     ap = argparse.ArgumentParser(description="Check the release ledger is append-only.")
-    ap.add_argument("--base", required=True, help="the earlier commit (the PR base or the push's before commit)")
-    ap.add_argument("--head", default="HEAD", help="the later commit, or WORKTREE for the working tree")
+    ap.add_argument("--base", help="the earlier commit (the PR base or the push's before commit)")
+    ap.add_argument("--branch", help=f"check the ledger on this branch (e.g. {lc.GATE_LEDGER_BRANCH}): "
+                                     "the earlier version is origin/BRANCH")
+    ap.add_argument("--head", help="the later commit, or WORKTREE for the working tree "
+                                   "(default HEAD; WORKTREE with --branch)")
     ap.add_argument("--file", default=lc.DEFAULT_PATH)
     args = ap.parse_args(argv)
+    if bool(args.base) == bool(args.branch):
+        ap.error("give exactly one of --base and --branch")
+    if args.head is None:
+        args.head = "WORKTREE" if args.branch else "HEAD"
     repo = git(os.getcwd(), "rev-parse", "--show-toplevel").stdout.decode().strip()
+    if args.branch:
+        ref = f"refs/remotes/origin/{args.branch}"
+        if git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode != 0:
+            print(f"{args.branch} is not on origin yet: checking the format only")
+            args.base = None
+        else:
+            args.base = ref
 
-    if git(repo, "rev-parse", "--verify", "--quiet", f"{args.base}^{{commit}}").returncode != 0:
+    if args.base is not None and git(repo, "rev-parse", "--verify", "--quiet", f"{args.base}^{{commit}}").returncode != 0:
         print(f"ERROR: base {args.base!r} is not a commit here (a shallow clone? use fetch-depth: 0)")
         return 2
     # Compare with the merge base, so main moving on after the branch was cut does not count.
-    if args.head != "WORKTREE":
+    if args.base is None:
+        base = None
+    elif args.head != "WORKTREE" and not args.branch:
         mb = git(repo, "merge-base", args.base, args.head)
         base = mb.stdout.decode().strip() if mb.returncode == 0 else args.base
     else:
         base = args.base
-    old = read_at(repo, base, args.file)
+    old = read_at(repo, base, args.file) if base else None
     new = read_at(repo, args.head, args.file)
 
     problems = []

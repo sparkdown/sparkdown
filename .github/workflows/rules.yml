@@ -119,5 +119,4 @@ jobs:
       - name: Refuse while pending-release items are open
         env:
           GH_TOKEN: ${{ github.token }}
-          SPARKDOWN_REPO: ${{ github.repository }}
         run: bash scripts/check-pending-release.sh

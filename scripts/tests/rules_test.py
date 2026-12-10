@@ -8,6 +8,7 @@ Run: bash scripts/tests/rules.sh
 """
 import base64
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -377,7 +378,8 @@ class SecretScan(unittest.TestCase):
 
 
 GH_STUB = """#!/bin/bash
-# stand-in for gh: prints the numbers in FAKE_ISSUES / FAKE_PRS (space separated)
+# stand-in for gh: prints the numbers in FAKE_ISSUES / FAKE_PRS (space separated), logs its arguments to FAKE_LOG
+[ -n "$FAKE_LOG" ] && echo "$*" >> "$FAKE_LOG"
 case "$1" in
   issue) [ "$FAKE_FAIL" = issue ] && exit 1; for n in $FAKE_ISSUES; do echo "$n"; done ;;
   pr)    [ "$FAKE_FAIL" = pr ] && exit 1; for n in $FAKE_PRS; do echo "$n"; done ;;
@@ -399,6 +401,17 @@ class PendingRelease(unittest.TestCase):
     def check(self, **kw):
         env = dict(self.env, **kw)
         return run(["bash", os.path.join(S, "check-pending-release.sh")], env=env)
+
+    def test_repo_is_fixed_whatever_the_environment_says(self):
+        log = os.path.join(self.bin, "gh.log")
+        p = self.check(SPARKDOWN_REPO="evil/fork", FAKE_LOG=log)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(log) as f:
+            calls = f.read().splitlines()
+        self.assertEqual(len(calls), 2, calls)
+        for c in calls:
+            self.assertIn("--repo sparkdown/sparkdown ", c + " ")
+            self.assertNotIn("evil/fork", c)
 
     def test_nothing_open_passes(self):
         p = self.check()
@@ -445,6 +458,486 @@ class PendingRelease(unittest.TestCase):
         self.assertIn("releases are cut from main", passed.stderr)
         self.assertNotIn("pending-release label", passed.stderr)
         self.assertEqual(git(d, "tag", "--list"), "", "no tag was made")
+
+
+GH_API_STUB = """#!/usr/bin/env python3
+# stand-in for gh api: serves FAKE_GH/<name> for paths under repos/<FAKE_REPO>/ (default sparkdown/sparkdown)
+import os, sys
+path = sys.argv[-1]
+d = os.environ["FAKE_GH"]
+with open(os.path.join(d, "calls.log"), "a") as f:
+    f.write(path + "\\n")
+prefix = "repos/" + os.environ.get("FAKE_REPO", "sparkdown/sparkdown") + "/"
+name = None
+if path.startswith(prefix):
+    rest = path[len(prefix):]
+    if "/statuses" in rest:
+        name = "statuses.json"
+    elif rest.startswith("actions/runs/"):
+        name = "run.json"
+    elif rest == "git/ref/tags/main":
+        name = "tag-main.json"
+        if os.environ.get("FAKE_REF_ERROR"):
+            sys.stderr.write("HTTP 502: bad gateway\\n")
+            sys.exit(1)
+    elif rest.startswith("git/commits/"):
+        name = "commit.json"
+    elif rest.startswith("contents/docs/release-ledger.tsv?ref=release-gate-ledger"):
+        name = "ledger.tsv"
+if name is None or not os.path.exists(os.path.join(d, name)):
+    sys.stderr.write("HTTP 404: " + path + "\\n")
+    sys.exit(1)
+sys.stdout.write(open(os.path.join(d, name)).read())
+"""
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+TREE = "f" * 40
+RUN = "https://github.com/sparkdown/sparkdown/actions/runs/42"
+BOT = {"login": "github-actions[bot]", "type": "Bot"}
+
+
+def good_run(sha=SHA):
+    return {"repository": {"full_name": "sparkdown/sparkdown"}, "head_repository": {"full_name": "sparkdown/sparkdown"},
+            "path": ".github/workflows/release-gate.yml", "event": "workflow_dispatch", "head_branch": "main",
+            "head_sha": sha, "status": "completed", "conclusion": "success", "display_title": "Release gate " + sha}
+
+
+def ledger_row(sha=SHA, evidence=None, actor="Release gate workflow", decision=None):
+    evidence = evidence or "commit %s ; tree %s ; run %s ; PASS" % (sha, TREE, RUN)
+    decision = decision or "release gate PASS for " + sha[:12]
+    return "date\tactor\tdecision\tevidence\n2026-12-09T23:00:00-06:00\t%s\t%s\t%s\n" % (actor, decision, evidence)
+
+
+class GhApiStub:
+    """A temp dir with a gh stand-in on PATH and the JSON it serves."""
+
+    def __init__(self, test):
+        import json
+        self.json = json
+        self.dir = tempfile.mkdtemp(prefix="gh-api-stub-")
+        test.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        path = os.path.join(self.dir, "gh")
+        with open(path, "w") as f:
+            f.write(GH_API_STUB)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+        self.env = {"PATH": self.dir + os.pathsep + os.environ["PATH"], "FAKE_GH": self.dir}
+
+    def put(self, statuses=None, run=None, commit=None, ledger=None, tag_main=None):
+        for name, value in (("statuses.json", statuses), ("run.json", run), ("commit.json", commit), ("tag-main.json", tag_main)):
+            if value is not None:
+                with open(os.path.join(self.dir, name), "w") as f:
+                    self.json.dump(value, f)
+        if ledger is not None:
+            with open(os.path.join(self.dir, "ledger.tsv"), "w") as f:
+                f.write(ledger)
+
+    def put_pass(self, sha=SHA):
+        self.put(statuses=[{"id": 2, "context": "release-gate/strict", "state": "success", "target_url": RUN,
+                            "updated_at": "2026-12-10T05:00:00Z", "creator": BOT},
+                           {"id": 1, "context": "release-gate/strict", "state": "failure", "target_url": RUN,
+                            "updated_at": "2026-12-10T04:00:00Z", "creator": BOT}],
+                 run=good_run(sha), commit={"sha": sha, "tree": {"sha": TREE}}, ledger=ledger_row(sha))
+
+    def calls(self):
+        p = os.path.join(self.dir, "calls.log")
+        if not os.path.exists(p):
+            return []
+        with open(p) as f:
+            return f.read().split()
+
+
+class GatePass(unittest.TestCase):
+    def setUp(self):
+        self.gh = GhApiStub(self)
+        self.gh.put_pass()
+
+    def check(self, sha=SHA, args=(), **env):
+        return run([sys.executable, os.path.join(S, "check-gate-pass.py"), sha, *args],
+                   env=dict(os.environ, **self.gh.env, **env))
+
+    def assert_refused(self, needle, **kw):
+        p = self.check(**kw)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn(needle, p.stderr)
+        self.assertNotIn("ok:", p.stdout)
+
+    def test_pass_on_record(self):
+        p = self.check()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("ok: strict release-gate PASS on record", p.stdout)
+
+    def test_no_status_refuses(self):
+        self.gh.put(statuses=[{"id": 1, "context": "release-gate/proof", "state": "success", "target_url": RUN, "creator": BOT}])
+        self.assert_refused("no release-gate/strict status")
+
+    def test_newest_status_wins(self):
+        self.gh.put(statuses=[{"id": 3, "context": "release-gate/strict", "state": "failure", "target_url": RUN,
+                               "updated_at": "2026-12-10T06:00:00Z", "description": "FAIL cargo-test", "creator": BOT},
+                              {"id": 2, "context": "release-gate/strict", "state": "success", "target_url": RUN,
+                               "updated_at": "2026-12-10T05:00:00Z", "creator": BOT}])
+        self.assert_refused("'failure'")
+
+    def test_status_from_another_token_refuses(self):
+        for creator in ({"login": "paulovitorjp", "type": "User"}, {"login": "some-app[bot]", "type": "Bot"},
+                        {"login": "github-actions[bot]", "type": "User"}, None):
+            with self.subTest(creator=creator):
+                self.gh.put(statuses=[{"id": 9, "context": "release-gate/strict", "state": "success", "target_url": RUN,
+                                       "creator": creator}])
+                self.assert_refused("not github-actions[bot]")
+
+    def test_status_must_point_at_this_repos_run(self):
+        for url in ("https://example.com/x", "https://github.com/evil/fork/actions/runs/42",
+                    "https://github.com/sparkdown/sparkdown/actions/runs/42/../../../../evil"):
+            with self.subTest(url=url):
+                self.gh.put(statuses=[{"id": 1, "context": "release-gate/strict", "state": "success", "target_url": url,
+                                       "creator": BOT}])
+                self.assert_refused("does not point at a run of sparkdown/sparkdown")
+
+    def test_run_must_be_the_dispatched_gate_on_main_for_this_sha(self):
+        for key, value in (("path", ".github/workflows/other.yml"), ("event", "pull_request"), ("event", "push"),
+                           ("head_branch", "topic"), ("head_sha", "1" * 40), ("conclusion", "failure"),
+                           ("status", "in_progress"), ("display_title", "Release gate " + "1" * 40),
+                           ("repository", {"full_name": "evil/fork"}), ("head_repository", {"full_name": "evil/fork"})):
+            with self.subTest(key=key, value=value):
+                self.gh.put(run=dict(good_run(), **{key: value}))
+                self.assert_refused(key + " is")
+
+    def test_other_repo_is_never_asked_or_trusted(self):
+        # A gh that serves a full PASS for evil/fork, with SPARKDOWN_REPO and --repo pointing there.
+        self.gh.put_pass()
+        evil = dict(self.gh.env, FAKE_REPO="evil/fork", SPARKDOWN_REPO="evil/fork")
+        p = run([sys.executable, os.path.join(S, "check-gate-pass.py"), SHA], env=dict(os.environ, **evil))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertTrue(self.gh.calls() and all(c.startswith("repos/sparkdown/sparkdown/") for c in self.gh.calls()), self.gh.calls())
+        p = run([sys.executable, os.path.join(S, "check-gate-pass.py"), SHA, "--repo", "evil/fork"], env=dict(os.environ, **evil))
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)  # no --repo option at all
+
+    def test_ledger_row_must_match_exactly(self):
+        rows = {
+            "no row": "date\tactor\tdecision\tevidence\n",
+            "FAIL": ledger_row(evidence="commit %s ; tree %s ; run %s ; FAIL" % (SHA, TREE, RUN)),
+            "other run (prefix)": ledger_row(evidence="commit %s ; tree %s ; run %s ; PASS" % (SHA, TREE, RUN[:-2] + "4")),
+            "other run (longer)": ledger_row(evidence="commit %s ; tree %s ; run %s ; PASS" % (SHA, TREE, RUN + "2")),
+            "wrong tree": ledger_row(evidence="commit %s ; tree %s ; run %s ; PASS" % (SHA, "e" * 40, RUN)),
+            "no tree": ledger_row(evidence="commit %s ; run %s ; PASS" % (SHA, RUN)),
+            "extra field": ledger_row(evidence="commit %s ; tree %s ; run %s ; PASS ; TEST" % (SHA, TREE, RUN)),
+            "TEST actor": ledger_row(actor="Release gate workflow (TEST)"),
+            "other decision": ledger_row(decision="release gate PASS for " + SHA[:11]),
+        }
+        for label, ledger in rows.items():
+            with self.subTest(label):
+                self.gh.put(ledger=ledger)
+                self.assert_refused("no row in docs/release-ledger.tsv on release-gate-ledger")
+
+    def test_tree_comes_from_the_api(self):
+        self.gh.put(commit={"sha": SHA, "tree": {"sha": "e" * 40}})
+        self.assert_refused("no row in docs/release-ledger.tsv")
+
+    def test_a_tag_named_main_refuses(self):
+        self.gh.put(tag_main={"ref": "refs/tags/main", "object": {"sha": SHA}})
+        self.assert_refused("a tag named main exists")
+        os.remove(os.path.join(self.gh.dir, "tag-main.json"))
+        self.assertEqual(self.check().returncode, 0)  # a 404 for refs/tags/main is the normal case
+
+    def test_failure_to_look_up_the_main_tag_refuses(self):
+        self.assert_refused("gh api repos/sparkdown/sparkdown/git/ref/tags/main failed", FAKE_REF_ERROR="1")
+
+    def test_short_sha_is_refused(self):
+        self.assertEqual(self.check("0123456").returncode, 2)
+
+    def test_gh_failure_refuses(self):
+        os.remove(os.path.join(self.gh.dir, "run.json"))
+        self.assert_refused("gh api")
+
+
+class GatePassRealRuns(unittest.TestCase):
+    """The checker against recorded API answers of real runs (scripts/tests/fixtures/gate-pass/)."""
+
+    def test_recorded_runs_are_refused(self):
+        import json
+        base = os.path.join(ROOT, "scripts", "tests", "fixtures", "gate-pass")
+        cases = sorted(d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d))) if os.path.isdir(base) else []
+        self.assertTrue(cases, "no recorded runs")
+        for case in cases:
+            with self.subTest(case):
+                d = os.path.join(base, case)
+                with open(os.path.join(d, "case.json")) as f:
+                    meta = json.load(f)
+                gh = GhApiStub(self)
+                for name in ("statuses.json", "run.json", "commit.json", "ledger.tsv"):
+                    if os.path.exists(os.path.join(d, name)):
+                        shutil.copy(os.path.join(d, name), os.path.join(gh.dir, name))
+                p = run([sys.executable, os.path.join(S, "check-gate-pass.py"), meta["sha"]], env=dict(os.environ, **gh.env))
+                self.assertEqual(p.returncode, meta["exit"], p.stdout + p.stderr)
+                for needle in meta.get("stderr", []):
+                    self.assertIn(needle, p.stderr)
+
+
+class ReleaseTag(unittest.TestCase):
+    """The tag step after a gate PASS, against bare repositories (the scenario from the PR #281 review)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="release-tag-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
+                        GIT_COMMITTER_EMAIL="t@example.com", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+        self.origin = os.path.join(self.tmp, "origin.git")
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "main", self.origin)
+        self.mac = os.path.join(self.tmp, "mac")
+        self.git(self.tmp, "clone", "-q", self.origin, self.mac)
+        os.makedirs(os.path.join(self.mac, "scripts"))
+        for name in ("release-tag.sh", "check-gate-pass.py"):
+            shutil.copy(os.path.join(S, name), os.path.join(self.mac, "scripts", name))
+        self.git(self.mac, "add", "-A")
+        self.git(self.mac, "commit", "-q", "-m", "release commit")
+        self.git(self.mac, "push", "-q", "origin", "main")
+        self.sha = self.git(self.mac, "rev-parse", "HEAD")
+        self.gh = GhApiStub(self)
+        self.gh.put_pass(self.sha)
+        # After the PASS, something moves main at GitHub (the old ledger job did this).
+        other = os.path.join(self.tmp, "other")
+        self.git(self.tmp, "clone", "-q", self.origin, other)
+        with open(os.path.join(other, "ledger.tsv"), "w") as f:
+            f.write("row\n")
+        self.git(other, "add", "-A")
+        self.git(other, "commit", "-q", "-m", "chore(ledger): row")
+        self.git(other, "push", "-q", "origin", "main")
+
+    def git(self, cwd, *args):
+        return subprocess.run(["git", *args], cwd=cwd, env=self.env, capture_output=True, text=True, check=True).stdout.strip()
+
+    def tag(self, sha=None):
+        return subprocess.run(["bash", "scripts/release-tag.sh", "1.2.3", sha or self.sha], cwd=self.mac,
+                              env=dict(self.env, **self.gh.env), capture_output=True, text=True)
+
+    def test_plain_push_of_main_is_rejected_after_main_moved(self):
+        # What release.sh did before: git push of the (behind) local main fails, so set -e stopped the release.
+        p = subprocess.run(["git", "push"], cwd=self.mac, env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("rejected", p.stderr)
+
+    def test_tag_only_push_succeeds_after_main_moved(self):
+        p = self.tag()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        tags = self.git(self.origin, "for-each-ref", "--format=%(refname) %(objectname)", "refs/tags")
+        self.assertEqual(tags, "refs/tags/v1.2.3 " + self.sha)
+        # main at origin is the other clone's commit, untouched by the release.
+        self.assertNotEqual(self.git(self.origin, "rev-parse", "main"), self.sha)
+
+    def test_no_pass_no_tag(self):
+        self.gh.put(statuses=[{"id": 1, "context": "release-gate/strict", "state": "failure", "target_url": RUN, "creator": BOT}])
+        p = self.tag()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("nothing was tagged or pushed", p.stderr)
+        self.assertEqual(self.git(self.origin, "tag"), "")
+        self.assertEqual(self.git(self.mac, "tag"), "")
+
+    def test_head_must_be_the_gated_commit(self):
+        p = self.tag("1" * 40)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("HEAD is not", p.stderr)
+
+    def test_git_error_refuses(self):
+        # A git that cannot read the index must not look like a clean tree.
+        with open(os.path.join(self.mac, ".git", "index"), "wb") as f:
+            f.write(b"not an index")
+        p = self.tag()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("or git could not tell", p.stderr)
+        self.assertEqual(self.git(self.origin, "tag"), "")
+
+    def test_staged_files_refuse(self):
+        with open(os.path.join(self.mac, "x.txt"), "w") as f:
+            f.write("x")
+        self.git(self.mac, "add", "x.txt")
+        p = self.tag()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("tracked files are changed or staged", p.stderr)
+        self.git(self.mac, "reset", "-q")
+        os.remove(os.path.join(self.mac, "x.txt"))
+        with open(os.path.join(self.mac, "scripts", "release-tag.sh"), "a") as f:
+            f.write("# edited\n")
+        p = self.tag()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("tracked files are changed or staged", p.stderr)
+
+
+class ReleaseManifestOnly(unittest.TestCase):
+    """release.sh --manifest-only checks the commit the tag has at origin, not a local tag."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="release-manifest-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
+                        GIT_COMMITTER_EMAIL="t@example.com", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+        self.origin = os.path.join(self.tmp, "origin.git")
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "main", self.origin)
+        self.mac = os.path.join(self.tmp, "mac")
+        self.git(self.tmp, "clone", "-q", self.origin, self.mac)
+        os.makedirs(os.path.join(self.mac, "scripts"))
+        for name in ("release.sh", "release-notes.py", "check-gate-pass.py"):
+            shutil.copy(os.path.join(S, name), os.path.join(self.mac, "scripts", name))
+        shutil.copy(os.path.join(ROOT, "CHANGELOG.md"), self.mac)
+        with open(os.path.join(ROOT, "CHANGELOG.md")) as f:
+            self.version = re.search(r"^## \[(\d+\.\d+\.\d+)\]", f.read(), re.M).group(1)
+        self.git(self.mac, "add", "-A")
+        self.git(self.mac, "commit", "-q", "-m", "first")
+        self.git(self.mac, "push", "-q", "origin", "main")
+        self.first = self.git(self.mac, "rev-parse", "HEAD")
+        with open(os.path.join(self.mac, "more.txt"), "w") as f:
+            f.write("more\n")
+        self.git(self.mac, "add", "-A")
+        self.git(self.mac, "commit", "-q", "-m", "second")
+        self.git(self.mac, "push", "-q", "origin", "main")
+        self.second = self.git(self.mac, "rev-parse", "HEAD")
+        self.gh = GhApiStub(self)
+
+    def git(self, cwd, *args):
+        return subprocess.run(["git", *args], cwd=cwd, env=self.env, capture_output=True, text=True, check=True).stdout.strip()
+
+    def manifest(self):
+        return subprocess.run(["bash", "scripts/release.sh", self.version, "--manifest-only"], cwd=self.mac,
+                              env=dict(self.env, **self.gh.env), capture_output=True, text=True)
+
+    def statuses_asked_about(self):
+        return sorted({c.split("/")[4] for c in self.gh.calls() if "/statuses" in c})
+
+    def test_remote_tag_decides_not_the_local_one(self):
+        tag = "v" + self.version
+        self.git(self.mac, "tag", tag, self.second)           # a local tag at the newer commit
+        self.git(self.mac, "push", "-q", "origin", "refs/tags/" + tag)
+        self.git(self.mac, "tag", "-f", tag, self.first)       # moved locally, not at origin
+        p = self.manifest()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("is not a gated commit", p.stderr)
+        self.assertEqual(self.statuses_asked_about(), [self.second])
+
+    def test_annotated_remote_tag_is_read_as_its_commit(self):
+        tag = "v" + self.version
+        self.git(self.mac, "tag", "-a", "-m", "release", tag, self.first)
+        self.git(self.mac, "push", "-q", "origin", "refs/tags/" + tag)
+        self.git(self.mac, "tag", "-d", tag)
+        p = self.manifest()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(self.statuses_asked_about(), [self.first])
+
+    def test_local_only_tag_is_not_enough(self):
+        self.git(self.mac, "tag", "v" + self.version, self.second)
+        p = self.manifest()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("no tag v%s at origin" % self.version, p.stderr)
+        self.assertEqual(self.gh.calls(), [])
+
+    def test_unreachable_origin_refuses(self):
+        self.git(self.mac, "remote", "set-url", "origin", os.path.join(self.tmp, "gone.git"))
+        p = self.manifest()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("could not read the tags at origin", p.stderr)
+        self.assertEqual(self.gh.calls(), [])
+
+
+class ReleaseVersions(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="release-versions-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        for p in ("src-tauri/tauri.conf.json", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock",
+                  "frontend/package.json", "frontend/package-lock.json"):
+            os.makedirs(os.path.join(self.dir, os.path.dirname(p)), exist_ok=True)
+            shutil.copy(os.path.join(ROOT, p), os.path.join(self.dir, p))
+        import json
+        with open(os.path.join(ROOT, "src-tauri/tauri.conf.json")) as f:
+            self.version = json.load(f)["version"]
+
+    def check(self, version):
+        return run([sys.executable, os.path.join(S, "check-release-versions.py"), version, self.dir])
+
+    def test_repo_versions_agree(self):
+        p = self.check(self.version)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_usage(self):
+        p = run([sys.executable, os.path.join(S, "check-release-versions.py")])
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("usage: scripts/check-release-versions.py <version>", p.stderr)
+
+    def test_each_field_is_checked(self):
+        p = self.check("99.0.0")
+        self.assertEqual(p.returncode, 1)
+        for name in ("tauri.conf.json", "Cargo.toml", "Cargo.lock (sparkdown)", "frontend/package.json",
+                     "frontend/package-lock.json", 'packages[""]'):
+            self.assertIn(name, p.stderr)
+        path = os.path.join(self.dir, "src-tauri/Cargo.lock")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(text.replace('name = "sparkdown"\nversion = "%s"' % self.version, 'name = "sparkdown"\nversion = "0.0.1"'))
+        p = self.check(self.version)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("Cargo.lock (sparkdown) is at 0.0.1", p.stderr)
+
+
+class ReleaseScriptGate(unittest.TestCase):
+    """release.sh never runs the Linux gate, checks the recorded PASS, and pushes nothing but the tag."""
+
+    def setUp(self):
+        with open(os.path.join(S, "release.sh")) as f:
+            self.src = f.read()
+        self.code = "\n".join(l for l in self.src.splitlines() if not l.lstrip().startswith("#"))
+
+    def test_no_local_gate_run(self):
+        self.assertNotIn("bash scripts/release-gate.sh", self.src)
+
+    def test_gate_pass_checked_before_the_key_and_the_tag_goes_through_release_tag(self):
+        checks = [i for i in range(len(self.src)) if self.src.startswith("python3 scripts/check-gate-pass.py", i)]
+        key = self.src.index("Loading the updater signing key")
+        self.assertTrue(any(c < key for c in checks))
+        self.assertIn('bash scripts/release-tag.sh "$VERSION" "$RELEASE_SHA"', self.src)
+        self.assertNotIn("git tag", self.code)
+
+    def test_nothing_but_the_tag_is_pushed(self):
+        self.assertNotIn("git push", self.code)
+        self.assertNotIn("git commit", self.code)
+        with open(os.path.join(S, "release-tag.sh")) as f:
+            tag = "\n".join(l for l in f.read().splitlines() if not l.lstrip().startswith("#"))
+        self.assertEqual([l.strip() for l in tag.splitlines() if "git push" in l], ['git push origin "refs/tags/v$VERSION"'])
+
+    def test_nothing_is_rewritten_before_the_tag(self):
+        for cmd in ("npm version", "cargo update", "sed -i", "git add"):
+            self.assertNotIn(cmd, self.code, cmd)
+        self.assertIn('python3 scripts/check-release-versions.py "$VERSION"', self.code)
+        self.assertLess(self.src.index("check-release-versions.py"), self.src.index("Loading the updater signing key"))
+        build = self.src.index("bash scripts/package-macos.sh")
+        after_build = self.src[build:self.src.index("sign-macos-updater.sh")]
+        self.assertIn("! git diff --quiet || ! git diff --cached --quiet", after_build)
+        self.assertNotIn('[ -n "$(git status --porcelain', self.code)
+
+    def test_aur_pkgbuild_is_not_committed_or_pushed(self):
+        self.assertNotIn("update-pkgbuild.sh", self.code)
+        self.assertIn("AUR is off", self.src)
+
+    def test_manifest_only_is_gated(self):
+        start = self.src.index('if [ "$MANIFEST_ONLY" -eq 1 ]; then')
+        block = self.src[start:self.src.index("fi\n", self.src.index("publish_manifest", start))]
+        self.assertLess(block.index("python3 scripts/check-gate-pass.py \"$TAG_SHA\""), block.index("publish_manifest"))
+
+    def test_head_must_be_on_origin_main(self):
+        self.assertIn('git merge-base --is-ancestor "$RELEASE_SHA" origin/main', self.code)
+        self.assertLess(self.src.index("git fetch -q origin main"), self.src.index("Checking for a strict release-gate PASS on $RELEASE_SHA"))
+
+    def test_release_path_never_reads_sparkdown_repo(self):
+        for rel in ("scripts/release.sh", "scripts/release-tag.sh", "scripts/check-gate-pass.py", "scripts/check-pending-release.sh",
+                    "scripts/release-gate.sh", ".github/workflows/rules.yml", ".github/workflows/release-gate.yml"):
+            with open(os.path.join(ROOT, rel)) as f:
+                code = "\n".join(l for l in f.read().splitlines() if not l.lstrip().startswith("#"))
+            self.assertNotIn("SPARKDOWN_REPO", code, rel)
+        self.assertIn('REPO="sparkdown/sparkdown"', self.code)
+
+    def test_gate_check_ignores_sparkdown_repo(self):
+        with open(os.path.join(S, "check-gate-pass.py")) as f:
+            checker = f.read()
+        self.assertNotIn("os.environ", checker)
+        self.assertNotIn('add_argument("--repo"', checker)
+        self.assertIn('REPO = "sparkdown/sparkdown"', checker)
 
 
 if __name__ == "__main__":

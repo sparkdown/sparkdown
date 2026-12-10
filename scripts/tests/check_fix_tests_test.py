@@ -173,6 +173,53 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(cft.eval_cargo("running 0 tests\n", 0, ["t"])[0], "error")        # filter matched nothing
         self.assertEqual(cft.eval_cargo("test a::t ... ignored\n", 0, ["t"])[0], "error")  # ignored does not count
 
+    def test_cargo_ran_failures_need_an_assertion(self):
+        def out(msg_new, msg_old=None):
+            first = "thread 'a::t' panicked at " + ("'" + msg_old + "', src/a.rs:3:5" if msg_old else "src/a.rs:3:5:\n" + msg_new)
+            return "test a::t ... FAILED\n\nfailures:\n\n---- a::t stdout ----\n" + first + "\n\nfailures:\n    a::t\n"
+        for label, text in (("assert_eq", out("assertion `left == right` failed\n  left: 1\n right: 2")),
+                            ("assert_ne", out("assertion `left != right` failed")),
+                            ("assert", out("assertion failed: x > 1")),
+                            ("debug_assert", out("assertion failed: x > 1")),
+                            ("assert_eq with a message", out("assertion `left == right` failed: the sum\n  left: 1")),
+                            ("older cargo assert", out("", "assertion failed: x > 1")),
+                            ("older cargo assert_eq", out("", "assertion failed: `(left == right)`\n  left: `1`")),
+                            ("coloured", out("\x1b[1massertion `left == right` failed\x1b[0m"))):
+            with self.subTest(label):
+                self.assertEqual(cft.cargo_ran_failures(text, ["t"]), ["t"])
+        for label, text in (("unwrap on None", out("called `Option::unwrap()` on a `None` value")),
+                            ("unwrap on Err", out("called `Result::unwrap()` on an `Err` value: ParseIntError")),
+                            ("expect", out("no such value: Os")),
+                            ("index", out("index out of bounds: the len is 1 but the index is 5")),
+                            ("todo", out("not yet implemented")),
+                            ("unimplemented", out("not implemented")),
+                            ("panic", out("something went wrong")),
+                            ("assert with its own message", out("the sum is wrong")),
+                            ("a later line says assertion", out("something went wrong\nassertion: not a failed assert")),
+                            ("old cargo, unwrap", out("", "called `Option::unwrap()` on a `None` value"))):
+            with self.subTest(label):
+                self.assertEqual(cft.cargo_ran_failures(text, ["t"]), [])
+        no_panic = "test a::t ... FAILED\n\nfailures:\n\n---- a::t stdout ----\nsome output\n\nfailures:\n    a::t\n"
+        self.assertEqual(cft.cargo_ran_failures(no_panic, ["t"]), [])
+        self.assertEqual(cft.cargo_ran_failures("error[E0425]: cannot find function\n  --> src/lib.rs:1:1\n", ["t"]), [])
+
+    def test_vitest_ran_failures_need_an_assertion_error(self):
+        def rep(msg):
+            return {"testResults": [{"assertionResults": [{"status": "failed", "fullName": "t", "failureMessages": [msg]}]}]}
+        self.assertEqual(cft.vitest_ran_failures(rep("AssertionError: expected 3 to be 4 // Object.is equality")), ["t"])
+        self.assertEqual(cft.vitest_ran_failures(rep("TypeError: twice is not a function")), [])
+        self.assertEqual(cft.vitest_ran_failures({"testResults": [{"status": "failed", "assertionResults": []}]}), [])
+
+    def test_script_ran_failure(self):
+        self.assertTrue(cft.script_ran_failure("t.sh", 1, ""))
+        self.assertFalse(cft.script_ran_failure("t.sh", 2, ""))
+        self.assertFalse(cft.script_ran_failure("t.sh", 1, "t.sh: line 1: foo: command not found\n"))
+        self.assertTrue(cft.script_ran_failure("t.py", 1, "...\nFAILED (failures=1)\n"))
+        self.assertTrue(cft.script_ran_failure("t.py", 1, "...\nFAILED (failures=1, errors=1)\n"))
+        self.assertFalse(cft.script_ran_failure("t.py", 1, "...\nFAILED (errors=1)\n"))
+        self.assertFalse(cft.script_ran_failure("t.py", 1, "ModuleNotFoundError: No module named 'x'\n"))
+        self.assertTrue(cft.script_ran_failure("t.py", 1, "Traceback ...\nAssertionError\n"))
+
 
 # ------------------------------------------------------------ end to end
 
@@ -267,12 +314,89 @@ class ShellRepoTest(unittest.TestCase):
         code, out = self.run_range()
         self.assertEqual(code, 0, out)
 
-    def test_opt_out_is_allowed_and_logged_loudly(self):
-        self.fix(message="fix: wording in a comment\n\nNo-Test-Reason: comment-only change", test=False)
+    def test_opt_out_is_allowed_without_code_and_listed_at_the_end(self):
+        self.r.write("docs/notes.md", "fixed wording\n")
+        self.r.write("README.md", "readme\n")
+        sha = self.r.commit("fix: wording in the docs\n\nNo-Test-Reason: docs-only change")
         code, out = self.run_range()
         self.assertEqual(code, 0, out)
         self.assertIn("NO-TEST OPT-OUT", out)
-        self.assertIn("comment-only change", out)
+        self.assertIn(f"NO-TEST OPT-OUT {sha} fix: wording in the docs -- Reason: docs-only change", out.splitlines()[-1])
+
+    def test_opt_out_with_a_change_that_is_not_documentation_fails(self):
+        for path in ("scripts/lib.sh", "src-tauri/src/main.rs", "frontend/src/a.ts", "worker/src/index.ts",
+                     ".github/workflows/x.yml", "packaging/linux/build.sh", "frontend/package.json",
+                     "frontend/package-lock.json", "frontend/vite.config.ts", "frontend/index.html", "website/index.html",
+                     "e2e/lib/flow.py", ".cursor/skills/verify-sparkdown/scripts/verify.py", ".github/dependabot.yml"):
+            with self.subTest(path=path):
+                self.r.write(path, "changed %s\n" % path)
+                self.r.write("docs/notes.md", "and docs %s\n" % path)
+                self.r.commit("fix: change %s\n\nNo-Test-Reason: says it is not code" % path)
+                code, out = self.run_range()
+                self.assertEqual(code, 1, out)
+                self.assertIn("No-Test-Reason is allowed only when every changed path is documentation", out)
+                self.assertIn(path, out)
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+
+    def test_opt_out_is_allowed_for_every_documentation_path(self):
+        for path in ("docs/a/b.txt", "README.md", "CHANGELOG.md", "frontend/NOTES.md", "website/whats-new/index.html"):
+            with self.subTest(path=path):
+                self.r.write(path, "changed %s\n" % path)
+                self.r.commit("fix: wording in %s\n\nNo-Test-Reason: documentation only" % path)
+                code, out = self.run_range()
+                self.assertEqual(code, 0, out)
+                self.assertIn("NO-TEST OPT-OUT", out)
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+
+    def test_opt_out_on_an_older_commit_keeps_the_earlier_rule(self):
+        sha = self.fix(message="fix: wording in a comment\n\nNo-Test-Reason: comment-only change", test=False)
+        code, out = self.run_range("--run-failure-since", sha)
+        self.assertEqual(code, 0, out)
+        self.assertIn("NO-TEST OPT-OUT", out)
+
+    NEEDS_A_TEST = ["src-tauri/src/a.rs", "frontend/src/a.ts", "worker/src/i.ts", "scripts/a.py", ".github/workflows/w.yml",
+                    "packaging/linux/build.sh", "packaging/aur/PKGBUILD", "frontend/package.json", "frontend/package-lock.json",
+                    "frontend/vite.config.ts", "frontend/index.html", "website/index.html", "website/download.js",
+                    "e2e/lib/flow.py", ".cursor/skills/verify-sparkdown/scripts/verify.py", ".cursor/rules/x.mdc",
+                    ".github/CODEOWNERS", ".github/dependabot.yml", "Cargo.toml", "package.json", "LICENSE"]
+    NO_CODE = ["docs/a.md", "docs/x.tsv", "docs/sub/dir/y.png", "README.md", "scripts/README.md", "CHANGELOG.md",
+               "frontend/README.md", "website/whats-new/index.html", "website/whats-new/a/b.json"]
+
+    def test_code_paths(self):
+        self.assertEqual(cft.code_paths(self.NO_CODE + self.NEEDS_A_TEST), self.NEEDS_A_TEST)
+        self.assertEqual(cft.code_paths(self.NO_CODE), [])
+        self.assertEqual(cft.code_paths(["website/whats-newer/x.html", "website/whats-new", "docs", "mydocs/a.txt", "a.md.txt"]),
+                         ["website/whats-newer/x.html", "website/whats-new", "docs", "mydocs/a.txt", "a.md.txt"])
+
+    def test_script_test_that_crashes_on_the_parent_does_not_count(self):
+        cases = {
+            "scripts/tests/t_syntax.sh": 'if then\n',                       # syntax error
+            "scripts/tests/t_missing.sh": 'no_such_command_here\nexit 1\n',  # command not found
+            "scripts/tests/t_exit2.sh": 'exit 2\n',                         # exit status other than 1
+            "scripts/tests/t_import.py": 'import no_such_module_here\n',    # ImportError
+            "scripts/tests/t_errors.py": ('import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n'
+                                          '        raise RuntimeError("boom")\nunittest.main()\n'),  # an error, not a failure
+        }
+        for path, text in cases.items():
+            with self.subTest(path=path):
+                self.r.write("scripts/lib.sh", self.LIB_FIXED)
+                # Passes on the fix (the fix commit's version of the file is the one that runs on both).
+                self.r.write(path, text)
+                self.r.commit("fix: accept leading zeros")
+                code, out = self.run_range()
+                self.assertEqual(code, 1, out)
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+
+    def test_python_test_that_fails_an_assertion_counts(self):
+        self.r.write("scripts/lib.sh", self.LIB_FIXED)
+        self.r.write("scripts/tests/t_plus.py", (
+            "import subprocess, unittest\nclass T(unittest.TestCase):\n    def test_leading_zero(self):\n"
+            "        out = subprocess.run(['bash', '-c', '. scripts/lib.sh; add 08 1'], capture_output=True, text=True).stdout\n"
+            "        self.assertEqual(out.strip(), '9')\nunittest.main()\n"))
+        self.r.commit("fix: accept leading zeros")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("PASS  fails on the parent, passes on the fix", out)
 
     def test_opt_out_needs_a_reason(self):
         self.fix(message="fix: x\n\nNo-Test-Reason:", test=False)
@@ -366,6 +490,9 @@ class RustRepoTest(unittest.TestCase):
         return self.r.check("--range", f"{self.base}..HEAD", env={"CARGO_TARGET_DIR": self.target})
 
     def test_rust_fix_with_a_failing_test_passes(self):
+        # The parent wraps (an assertion fails there); a + b would panic on overflow, which is not an assertion.
+        self.r.write("crate/src/lib.rs", self.lib("a.wrapping_add(b)", ""))
+        self.base = self.r.commit("feat: wrapping add")
         self.r.write("crate/src/lib.rs", self.lib("a.saturating_add(b)", "\n    #[test]\n    fn saturates() { assert_eq!(add(i32::MAX, 1), i32::MAX); }\n"))
         self.r.commit("fix: adding at the limit saturates")
         code, out = self.run_check()
@@ -374,13 +501,47 @@ class RustRepoTest(unittest.TestCase):
         self.assertIn("failing on the parent: saturates", out)
         self.assertIn("rust crate: PASSED", out)
 
-    def test_rust_test_that_does_not_compile_on_the_parent_counts_as_failing(self):
-        self.r.write("crate/src/lib.rs", self.lib("a + b", "\n    #[test]\n    fn doubles() { assert_eq!(double(2), 4); }\n",
-                                                  "pub fn double(a: i32) -> i32 { a * 2 }\n"))
+    DOUBLE_TEST = "\n    #[test]\n    fn doubles() { assert_eq!(double(2), 4); }\n"
+    DOUBLE_FN = "pub fn double(a: i32) -> i32 { a * 2 }\n"
+
+    def test_rust_test_that_only_fails_to_compile_on_the_parent_fails_the_check(self):
+        self.r.write("crate/src/lib.rs", self.lib("a + b", self.DOUBLE_TEST, self.DOUBLE_FN))
         self.r.commit("fix: add double")
         code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("rust crate: FAILED (does not compile)", out)
+        self.assertIn("no test runs and fails on an assertion on the parent", out)
+
+    def test_compile_failure_next_to_a_test_that_runs_and_fails_passes(self):
+        # The Rust test does not compile on the parent, and a shell test in the same commit runs there and fails.
+        self.r.write("crate/src/lib.rs", self.lib("a + b", self.DOUBLE_TEST, self.DOUBLE_FN))
+        self.r.write("scripts/tests/t_double.sh", 'grep -q "pub fn double" crate/src/lib.rs\n')
+        self.r.commit("fix: add double, with a script check")
+        code, out = self.run_check()
         self.assertEqual(code, 0, out)
-        self.assertIn("does not compile", out)
+        self.assertIn("rust crate: FAILED (does not compile)", out)
+        self.assertIn("script scripts/tests/t_double.sh: FAILED", out)
+        self.assertIn("PASS  fails on the parent, passes on the fix", out)
+
+    def test_older_commit_with_only_a_compile_failure_keeps_the_earlier_rule(self):
+        self.r.write("crate/src/lib.rs", self.lib("a + b", self.DOUBLE_TEST, self.DOUBLE_FN))
+        old = self.r.commit("fix: add double")
+        code, out = self.r.check("--range", f"{self.base}..HEAD", "--run-failure-since", old,
+                                 env={"CARGO_TARGET_DIR": self.target})
+        self.assertEqual(code, 0, out)
+        self.assertIn("allowed for commits from before the run-failure rule", out)
+
+    def test_rust_test_that_only_panics_in_unwrap_on_the_parent_fails_the_check(self):
+        parse = "pub fn parse(s: &str) -> Option<i32> { %s }\n"
+        test = "\n    #[test]\n    fn parses() { assert_eq!(parse(\"5\").unwrap(), 5); }\n"
+        self.r.write("crate/src/lib.rs", self.lib("a + b", "", parse % "let _ = s; None"))
+        self.base = self.r.commit("feat: parse")
+        self.r.write("crate/src/lib.rs", self.lib("a + b", test, parse % "s.parse().ok()"))
+        self.r.commit("fix: parse numbers")
+        code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("rust crate: FAILED", out)
+        self.assertIn("no test runs and fails on an assertion on the parent", out)
 
     def test_rust_test_that_passes_on_the_parent_fails_the_check(self):
         self.r.write("crate/src/lib.rs", self.lib("a + b", "\n    #[test]\n    fn adds_zero() { assert_eq!(add(0, 0), 0); }\n"))
@@ -410,6 +571,24 @@ class VitestRepoTest(unittest.TestCase):
         code, out = self.r.check("--range", f"{self.base}..HEAD")
         self.assertEqual(code, 0, out)
         self.assertIn("failing on the parent: caps at 100", out)
+
+    def test_vitest_file_that_only_fails_to_load_on_the_parent_fails_the_check(self):
+        self.r.write("pkg/src/twice.ts", "export const twice = (a: number) => a * 2;\n")
+        self.r.write("pkg/src/twice.test.ts", "import { expect, test } from 'vitest';\nimport { twice } from './twice';\ntest('twice', () => expect(twice(2)).toBe(4));\n")
+        self.r.commit("fix: add twice")
+        code, out = self.r.check("--range", f"{self.base}..HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn("no test runs and fails on an assertion on the parent", out)
+
+    def test_vitest_test_that_throws_a_type_error_on_the_parent_fails_the_check(self):
+        self.r.write("pkg/src/add.ts", "export const add = (a: number, b: number) => a + b;\nexport const half = (a: number) => a / 2;\n")
+        self.r.write("pkg/src/half.test.ts", "import { expect, test } from 'vitest';\nimport * as m from './add';\n"
+                     "test('halves', () => expect((m as any).half(4)).toBe(2));\n")
+        self.r.commit("fix: add half")
+        code, out = self.r.check("--range", f"{self.base}..HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn("vitest pkg: FAILED", out)
+        self.assertIn("no test runs and fails on an assertion on the parent", out)
 
     def test_vitest_test_that_passes_on_the_parent_fails_the_check(self):
         self.r.write("pkg/src/add.ts", "export const add = (a: number, b: number) => b + a;\n")
