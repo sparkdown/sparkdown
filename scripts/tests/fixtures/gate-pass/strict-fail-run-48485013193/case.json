@@ -1,0 +1,8 @@
+{
+  "sha": "12a690156b1739b78bf522df6642f3c2ff97dd91",
+  "exit": 1,
+  "stderr": [
+    "newest release-gate/strict status on 12a690156b1739b78bf522df6642f3c2ff97dd91 is 'failure'"
+  ],
+  "about": "a real workflow_dispatch of release-gate.yml (from the PR #282 branch, so not a release run) on main's tip 12a6901: strict status failure, no ledger row; the checker refuses"
+}

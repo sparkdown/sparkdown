@@ -1,0 +1,9 @@
+{
+  "sha": "12a690156b1739b78bf522df6642f3c2ff97dd91",
+  "exit": 1,
+  "stderr": [
+    "head_branch is 'tooling/gate-pass-record-v2', expected 'main'",
+    "head_sha is '933a3ae"
+  ],
+  "about": "run 48485013193's real JSON with its strict status edited to success: the run itself (dispatched from a branch, head_sha not the gated commit) is still refused"
+}
