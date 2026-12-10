@@ -400,6 +400,13 @@ step secret-scan secret_scan
 echo
 echo "================ GATE SUMMARY @ ${FULL_SHA:0:12} ================"
 printf '%s\n' "${RESULTS[@]}"
+# Every No-Test-Reason opt-out that fix-tests accepted, by commit.
+if [ -f "$LOGS/fix-tests.log" ] && grep -q '^NO-TEST OPT-OUT ' "$LOGS/fix-tests.log"; then
+  echo "fix-tests opt-outs (No-Test-Reason):"
+  grep '^NO-TEST OPT-OUT ' "$LOGS/fix-tests.log" | sed 's/^/  /'
+else
+  echo "fix-tests opt-outs (No-Test-Reason): none"
+fi
 echo "total: $(( $(date +%s) - START ))s   logs: $LOGS"
 if [ $FAILED -ne 0 ]; then
   [ ${#PENDING[@]} -gt 0 ] && echo "PENDING: ${PENDING[*]}"

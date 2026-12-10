@@ -43,15 +43,39 @@ Then, in a temporary git worktree (your checkout is not touched):
    are taken from the fix commit; for Rust only the hunks inside test code
    (`#[cfg(test)]` modules and `#[test]` fns, or a `tests/` directory) are
    applied, so the fix itself is not;
-2. run them: **at least one must fail**. A Rust test that does not compile on
-   the parent (it uses the API the fix adds) counts as failing;
+2. run them: **at least one must run and fail on an assertion**. The check
+   reads this from the runners' output, not from exit codes alone:
+   - cargo: a test reported `test <name> ... FAILED` whose
+     `---- <name> stdout ----` section shows `panicked at` (an `assert!`,
+     `assert_eq!` or a panic in the test);
+   - vitest: a test the JSON report lists as `failed` with an
+     `AssertionError` in its failure messages (what `expect()` throws);
+   - a script test: exit status 1 and no crash in the output (a syntax error,
+     a missing command or file, an unbound variable, an import error); for
+     Python, unittest's `FAILED (failures=N` or an `AssertionError`.
+   These do not count by themselves: a Rust test that does not compile on the
+   parent (it uses the API the fix adds), a vitest file that does not load, a
+   test that throws some other error (`TypeError: x is not a function`), an
+   import error, `FAILED (errors=N)` with no failures, or any other exit
+   status. They are fine next to a test that does fail on an assertion, for
+   example a vitest or script test in the same commit, or a Rust test in
+   another crate;
 3. check out the fix commit and run them again: **all must pass**.
 
 The check fails when a fix commit changes no test, when every test already
-passes on the parent, or when a test fails on the fix commit. It reports the
+passes on the parent, when the only failures on the parent are compile or load
+failures (`no test runs and fails on an assertion on the parent`), when a
+No-Test-Reason commit changes code (below), or when a test fails on
+the fix commit. It reports the
 test names that fail on the parent. A run that gives no verdict (for example a
 missing tool, or a Rust test name that did not run) is reported as an error,
 exit status 2, and also fails the job.
+
+The assertion rule and the code-path limit on No-Test-Reason apply to fix commits that are not ancestors of
+`12a690156b1739b78bf522df6642f3c2ff97dd91` (main when the rule came in,
+`RUN_FAILURE_SINCE` in the script). Older commits are not rechecked: for them a
+compile-only failure or a crash on the parent still counts, and the run
+prints a note saying so, and No-Test-Reason is accepted for any change. `--run-failure-since <sha>` moves the cutoff (the tests use it).
 
 A vitest file runs as a whole: one failing test in a changed file is enough on
 the parent. Rust tests are chosen by name, so keep names unique.
@@ -60,9 +84,16 @@ the parent. Rust tests are chosen by name, so keep names unique.
 
 `No-Test-Reason: <text>` in the commit message (or, for a pull request checked
 as one change, in the pull request description) skips the check for that
-commit. The text is required, and the run prints `NO-TEST OPT-OUT` with the
-reason and a warning annotation in CI. Use it for fixes a test cannot show:
-wording, packaging, a comment, a CI file.
+commit, but only when the change touches no code. Code is anything under
+`src-tauri/`, `frontend/src/`, `scripts/`, `worker/` or `.github/workflows/`,
+except Markdown files; `docs/` and `*.md` anywhere are not code
+(`CODE_PREFIXES` in the script). A No-Test-Reason commit that changes code
+fails and names the code files. The text is required, and the run prints
+`NO-TEST OPT-OUT` with the reason and a warning annotation in CI. At the end,
+a passing run lists every opt-out it accepted, one line each:
+`NO-TEST OPT-OUT <sha> <subject> -- Reason: <text>`; the release gate's
+summary repeats those lines under "fix-tests opt-outs". Use it for fixes a
+test cannot show: wording in docs, a comment in a Markdown file.
 
 ## Where it runs
 
@@ -72,8 +103,11 @@ wording, packaging, a comment, a CI file.
   them. A pull request without fix commits passes right away.
 - **The release gate:** `scripts/release-gate.sh` runs
   `check-fix-tests.py --since-last-tag` after the Rust tests, so every fix
-  commit since the last release tag is checked. `scripts/release.sh` runs the
-  gate (`--release`) before anything is built, so a failure stops the release.
+  commit since the last release tag is checked. The gate runs in the
+  **Strict release gate** workflow (`.github/workflows/release-gate.yml`) on
+  the commit to release; `scripts/release.sh` refuses to build or tag without
+  its recorded PASS (`scripts/check-gate-pass.py`), so a failure stops the
+  release.
 - **By hand:**
 
       python3 scripts/check-fix-tests.py --since-last-tag

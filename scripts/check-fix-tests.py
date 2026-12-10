@@ -230,6 +230,68 @@ def eval_vitest(report, exit_code):
 COMPILE_ERR_RE = re.compile(r"^error(?:\[E\d+\])?:[^\n]*\n\s*--> (?:\S*/)?(?:src|tests)/", re.M)
 TEST_LINE_RE = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", re.M)
 
+# Fix commits that are not ancestors of this commit (main when the rule came
+# in) need at least one test that runs on the parent and fails on an assertion
+# there, and may use No-Test-Reason only when they change no code. For them a
+# Rust test that does not compile, a test file that does not load, an import
+# error or a crash does not count by itself. Older commits keep the earlier
+# rules and are not rechecked.
+RUN_FAILURE_SINCE = "12a690156b1739b78bf522df6642f3c2ff97dd91"
+
+# What "code" means for No-Test-Reason: anything under these paths, except
+# Markdown files. docs/ and *.md anywhere are not code.
+CODE_PREFIXES = ("src-tauri/", "frontend/src/", "scripts/", "worker/", ".github/workflows/")
+
+
+def code_paths(paths):
+    """The paths in the list that count as code (see CODE_PREFIXES)."""
+    return [p for p in paths if p.startswith(CODE_PREFIXES) and not p.endswith(".md") and not p.startswith("docs/")]
+
+
+PANIC_RE = re.compile(r"panicked at")
+
+
+def cargo_ran_failures(output, names):
+    """Named tests that cargo ran, reported FAILED and that panicked (an assert! or a panic in the test).
+    A compile error runs nothing, so it gives none."""
+    output = ANSI_RE.sub("", output)
+    failed = {p for p, res in TEST_LINE_RE.findall(output) if res == "FAILED"}
+    sections = {}
+    for m in re.finditer(r"^---- (\S+) stdout ----\n(.*?)(?=^---- \S+ stdout ----$|^failures:$|\Z)", output, re.M | re.S):
+        sections[m.group(1)] = m.group(2)
+    return sorted({p.rsplit("::", 1)[-1] for p in failed if PANIC_RE.search(sections.get(p, ""))} & set(names))
+
+
+ASSERTION_RE = re.compile(r"\bAssertionError\b")
+
+
+def vitest_ran_failures(report):
+    """Tests vitest ran that failed on an assertion (AssertionError, what expect() throws).
+    A file that did not load, or a test that threw some other error (TypeError, ReferenceError), gives none."""
+    if not isinstance(report, dict):
+        return []
+    return [a.get("fullName") or a.get("title") for r in report.get("testResults") or []
+            for a in r.get("assertionResults", []) if a.get("status") == "failed"
+            and any(ASSERTION_RE.search(m or "") for m in a.get("failureMessages") or [])]
+
+
+UNITTEST_FAILURES_RE = re.compile(r"^FAILED \((?:[^)]*, )?failures=\d+", re.M)
+SCRIPT_CRASH_RE = re.compile(r"syntax error|command not found|unbound variable|No such file or directory|"
+                             r"ModuleNotFoundError|ImportError|SyntaxError|NameError|Segmentation fault|core dumped")
+
+
+def script_ran_failure(path, code, output):
+    """True when a script test ran and failed on what it checks: exit status 1 and, for Python,
+    unittest's "FAILED (failures=N" or an AssertionError. A crash (syntax error, missing
+    command, import error, a signal) does not count."""
+    if code != 1:
+        return False
+    if UNITTEST_FAILURES_RE.search(output):
+        return True
+    if path.endswith(".py"):
+        return bool(re.search(r"^AssertionError", output, re.M)) and not SCRIPT_CRASH_RE.search(output)
+    return not SCRIPT_CRASH_RE.search(output)
+
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -393,7 +455,7 @@ class Runner:
                         data = json.load(f)
                 except ValueError:
                     pass
-            out.append((f"vitest {pkg or '.'}", *eval_vitest(data, code), log))
+            out.append((f"vitest {pkg or '.'}", *eval_vitest(data, code), log, bool(vitest_ran_failures(data))))
         for crate, c in sorted(tests.rust.items()):
             for path, text in (c["files"].items() if overlay else []):
                 with open(os.path.join(self.wt, path), "w") as f:
@@ -401,12 +463,13 @@ class Runner:
             names = sorted(set(c["names"]))
             code, output, log = self.run(["cargo", "test", "--locked", "--"] + names, os.path.join(self.wt, crate),
                                          {"CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_TERM_COLOR": "never"})
-            out.append((f"rust {crate}", *eval_cargo(output, code, names), log))
+            out.append((f"rust {crate}", *eval_cargo(output, code, names), log, bool(cargo_ran_failures(output, names))))
         for f in tests.scripts:
             argv = ["bash", f] if f.endswith(".sh") else [sys.executable, f]
-            code, _, log = self.run(argv, self.wt)
+            code, output, log = self.run(argv, self.wt)
             status = "passed" if code == 0 else ("error" if code in (126, 127) else "failed")
-            out.append((f"script {f}", status, [f] if status == "failed" else [], f"exit {code}", log))
+            out.append((f"script {f}", status, [f] if status == "failed" else [], f"exit {code}", log,
+                        status == "failed" and script_ran_failure(f, code, output)))
         return out
 
 
@@ -423,6 +486,16 @@ def short(sha):
     return sha[:9]
 
 
+def needs_run_failure(repo, sha, since):
+    """True unless sha is an ancestor of since (a commit from before the rule)."""
+    if not since:
+        return True
+    if subprocess.run(["git", "-C", repo, "cat-file", "-e", since + "^{commit}"], capture_output=True).returncode != 0:
+        print(f"   note: {since[:12]} (the run-failure cutoff) is not in this clone; the commit is checked as a new one")
+        return True
+    return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, since], capture_output=True).returncode != 0
+
+
 def check_unit(runner, unit, say):
     """Return 'pass', 'fail', 'error' or 'optout'."""
     is_fix, why, fixes_test, reason = classify(unit.message, unit.forced)
@@ -432,6 +505,14 @@ def check_unit(runner, unit, say):
         if not reason.strip():
             say("   FAIL  No-Test-Reason trailer has no text")
             return "fail"
+        if needs_run_failure(runner.repo, unit.sha, runner.run_failure_since):
+            changed = git(runner.repo, "diff", "--name-only", "--no-renames", unit.parent, unit.sha).split()
+            code = code_paths(changed)
+            if code:
+                say("   FAIL  No-Test-Reason is allowed only when the change touches no code (src-tauri/, frontend/src/,"
+                    " scripts/, worker/, .github/workflows/; docs/ and *.md are not code). Code changed: "
+                    + ", ".join(code[:10]) + (" ..." if len(code) > 10 else ""))
+                return "fail"
         say(f"   NO-TEST OPT-OUT: no test required for {short(unit.sha)}. Reason: {reason}")
         gha("warning", f"NO-TEST OPT-OUT {short(unit.sha)}: {reason}")
         return "optout"
@@ -447,7 +528,7 @@ def check_unit(runner, unit, say):
     except (RuntimeError, GitError) as e:
         say(f"   ERROR  {e}")
         return "error"
-    for name, status, failing, detail, log in parent:
+    for name, status, failing, detail, log, _ran in parent:
         say(f"   parent {short(unit.parent)}: {name}: {status.upper()} ({detail})" + (f" [{log}]" if status == "error" else ""))
         for f in failing[:8]:
             say(f"      failing on the parent: {f}")
@@ -460,6 +541,13 @@ def check_unit(runner, unit, say):
             return "error"
         say("   FAIL  the tests already pass on the parent, so they do not show the bug")
         return "fail"
+    if not any(x[5] for x in failed_on_parent):
+        if needs_run_failure(runner.repo, unit.sha, runner.run_failure_since):
+            say("   FAIL  no test runs and fails on an assertion on the parent: a Rust test that does not compile there,"
+                " a test file that does not load, an import error or a crash does not count by itself. Add a test that"
+                " runs on the parent and fails on what it checks")
+            return "fail"
+        say("   note: no assertion failure on the parent; allowed for commits from before the run-failure rule")
     if fixes_test:
         # The named test must be one that fails on the parent: a test title, a Rust fn name or a test file.
         named = [f for x in failed_on_parent for f in x[2]]
@@ -476,7 +564,7 @@ def check_unit(runner, unit, say):
         say(f"   ERROR  {e}")
         return "error"
     verdict = "pass"
-    for name, status, failing, detail, log in fixed:
+    for name, status, failing, detail, log, _ran in fixed:
         say(f"   fix {short(unit.sha)}: {name}: {status.upper()} ({detail})" + (f" [{log}]" if status != "passed" else ""))
         for f in failing[:8]:
             say(f"      failing on the fix: {f}")
@@ -573,6 +661,9 @@ def main(argv):
     ap.add_argument("--plan", action="store_true", help="list the fix commits and their tests; run nothing")
     ap.add_argument("--workdir", default=os.environ.get("TMPDIR", "/tmp"), help="where the temporary worktree goes")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds per test run")
+    ap.add_argument("--run-failure-since", default=RUN_FAILURE_SINCE, metavar="SHA",
+                    help="fix commits that are not ancestors of SHA need a test that runs and fails on the parent "
+                         "(default: the commit the rule came in with; tests use their own)")
     args = ap.parse_args(argv)
     if not (args.range or args.since_last_tag or args.base_ref or args.commit):
         ap.error("give --range, --since-last-tag, --base-ref or --commit")
@@ -609,6 +700,7 @@ def main(argv):
         return 0
     try:
         runner = Runner(repo, args.workdir, args.timeout)
+        runner.run_failure_since = args.run_failure_since
     except (GitError, OSError) as e:
         say(f"ERROR  {e}")
         return 2
@@ -627,8 +719,10 @@ def main(argv):
         say(f"RESULT: ERROR ({tail})")
         return 2
     say(f"RESULT: PASS ({tail})")
-    if counts["optout"]:
-        say("NOTE: NO-TEST OPT-OUT used; see the lines above")
+    for u, r in results:
+        if r == "optout":
+            subject = u.message.splitlines()[0] if u.message.strip() else ""
+            say(f"NO-TEST OPT-OUT {u.sha} {subject} -- Reason: {classify(u.message, u.forced)[3]}")
     return 0
 
 
