@@ -119,7 +119,7 @@ Native prompts (Quit SparkDown, Terminals, Unsaved Changes, Remote Folder, Close
 
 verify.py writes into --evidence:
 
-- results.json and summary.md: one row per scenario, with status, time and detail; the binary's sha256, the repo HEAD and the scenarios hash.
+- results.json and summary.md: one row per scenario, with status, time and detail; the binary's sha256, the commit tested ("commit", also "repo_head") and the scenarios hash. Statuses are PASS, FAIL, PARTIAL, DESKTOP or PENDING; a DESKTOP row's "evidence" is a path or list of paths relative to the evidence dir, each existing and non-empty.
 - <journey>/: journey.log, numbered screenshots of each step, and the JSON/text the journey checked (tmux listings, prompt text, status-bar geometry, saved layouts, worker and cargo logs).
 
 The standards:

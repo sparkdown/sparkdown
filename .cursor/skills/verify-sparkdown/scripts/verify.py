@@ -39,13 +39,20 @@ def scenarios_digest(d=SCEN_DIR):
 # that exist under the evidence dir and are not empty; see row_ok().
 
 
+STATUSES = ("PASS", "FAIL", "PARTIAL", "DESKTOP", "PENDING")
+
+
 def row_ok(row, evdir):
     """(ok, why-not). The one rule behind both results.json and the exit code."""
     st = row["status"]
+    if st not in STATUSES:
+        return False, f"unknown status {st}"
     if st == "PASS":
         return True, ""
     if st == "DESKTOP":
         files = row.get("evidence") or []
+        if isinstance(files, str):
+            files = [files]
         if not files:
             return False, "DESKTOP without evidence files"
         gone = [f for f in files if not (evdir / f).is_file() or (evdir / f).stat().st_size == 0]
@@ -117,7 +124,7 @@ def main():
             row["detail"] = f"{detail} [{why}]"
         rows.append(row)
         print(f"    {status:8s} {dt:6.1f}s  {row['detail'][:300]}", flush=True)
-    res = {"app": ver, "binary_sha256": sha, "repo_head": head, "scenarios_sha256": digest,
+    res = {"app": ver, "binary_sha256": sha, "commit": head, "repo_head": head, "scenarios_sha256": digest,
            "finished": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "journeys": rows,
            "ok": all(r["ok"] for r in rows), "failed": [r["id"] for r in rows if not r["ok"]]}
     (ctx.ev / "results.json").write_text(json.dumps(res, indent=2))
