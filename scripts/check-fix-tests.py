@@ -231,7 +231,11 @@ COMPILE_ERR_RE = re.compile(r"^error(?:\[E\d+\])?:[^\n]*\n\s*--> (?:\S*/)?(?:src
 TEST_LINE_RE = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", re.M)
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
 def eval_cargo(output, exit_code, names):
+    output = ANSI_RE.sub("", output)
     seen = {}
     for path, res in TEST_LINE_RE.findall(output):
         seen.setdefault(path.rsplit("::", 1)[-1], []).append(res)
@@ -396,7 +400,7 @@ class Runner:
                     f.write(text)
             names = sorted(set(c["names"]))
             code, output, log = self.run(["cargo", "test", "--locked", "--"] + names, os.path.join(self.wt, crate),
-                                         {"CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2")})
+                                         {"CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_TERM_COLOR": "never"})
             out.append((f"rust {crate}", *eval_cargo(output, code, names), log))
         for f in tests.scripts:
             argv = ["bash", f] if f.endswith(".sh") else [sys.executable, f]

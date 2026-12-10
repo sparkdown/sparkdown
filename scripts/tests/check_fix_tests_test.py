@@ -167,6 +167,8 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(cft.eval_cargo(ok, 0, ["t"])[0], "passed")
         self.assertEqual(cft.eval_cargo(bad, 101, ["t"])[0], "failed")
         self.assertEqual(cft.eval_cargo(compile_err, 101, ["t"]), ("failed", ["t"], "does not compile"))
+        coloured = "\x1b[0m\x1b[1m\x1b[38;5;9merror[E0425]\x1b[0m\x1b[1m: cannot find function\x1b[0m\n  \x1b[0m\x1b[34m--> \x1b[0msrc/lib.rs:11:31\n"
+        self.assertEqual(cft.eval_cargo(coloured, 101, ["t"])[0], "failed")
         self.assertEqual(cft.eval_cargo(env_err, 101, ["t"])[0], "error")
         self.assertEqual(cft.eval_cargo("running 0 tests\n", 0, ["t"])[0], "error")        # filter matched nothing
         self.assertEqual(cft.eval_cargo("test a::t ... ignored\n", 0, ["t"])[0], "error")  # ignored does not count
