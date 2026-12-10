@@ -6,7 +6,7 @@
 /.github/workflows/scenarios-guard.yml @paulovitorjp
 
 # The release gate (it holds the scenario pin) and the release path.
-/scripts/release-gate.sh @paulovitorjp
+/scripts/check-release-gate.sh @paulovitorjp
 /scripts/release.sh @paulovitorjp
 /.github/workflows/linux-package.yml @paulovitorjp
 /.github/workflows/macos-package.yml @paulovitorjp
