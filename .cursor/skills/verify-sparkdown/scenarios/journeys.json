@@ -1,0 +1,294 @@
+{
+  "owner": "Sparky (SparkDown PM). Changes to this directory go in their own PR; see README.md.",
+  "source": "RECHECK-049 items 1-26 (0.4.9 candidate 6aa4cb7)",
+  "journeys": [
+    {
+      "id": "j01",
+      "recheck": "1",
+      "title": "Terminals when a window switches between local and remote",
+      "route": "linux",
+      "expect": [
+        "Local -> remote (~ path, same window): the local sd- session stops, one terminal on the host, no second window.",
+        "Disconnect with sleep running asks (prompt names sleep); Cancel keeps the connection and the host session.",
+        "Disconnect + Close Terminals: welcome screen, the host session is gone.",
+        "Quit with the window on the host, relaunch with no folder: the window comes back connected, no local session starts."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j02",
+      "recheck": "2",
+      "title": "Update chip label",
+      "route": "linux",
+      "expect": [
+        "With a newer manifest the chip reads exactly 'Update <v> available'.",
+        "Its tooltip is 'Update <v> available — update via your package manager'.",
+        "Buttons: What's new, Dismiss. The update server got a GET for this platform.",
+        "At 760 px both buttons stay whole and no status item overlaps another."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j03",
+      "recheck": "3",
+      "title": "Check for Updates asks again every time",
+      "route": "linux",
+      "expect": [
+        "Each Check for Updates sends a new request and shows the current manifest.",
+        "A new version (9.9.10) shows its notes and the chip follows; same version with new notes shows the new notes."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j04",
+      "recheck": "4",
+      "title": "Closing every window at once (Linux)",
+      "route": "linux",
+      "expect": [
+        "Two windows closed together: the process exits.",
+        "With an unsaved edit: Unsaved Changes asks; Cancel keeps the window and the app; the default button then lets the app exit."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j05",
+      "recheck": "5",
+      "title": "Full release notes link in the What's new dialog",
+      "route": "linux",
+      "expect": [
+        "Middle-click and right-click open nothing and the dialog stays.",
+        "Tab, Tab focuses the link; Enter runs xdg-open with https://github.com/sparkdown/sparkdown/releases/tag/v<version>.",
+        "A left click opens the same URL. The app never navigates."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j06",
+      "recheck": "6",
+      "title": "Mermaid labels with an id the app also uses",
+      "route": "linux",
+      "expect": [
+        "The first diagram's left box shows 'Status bar label with longer text' in full, as tall as its neighbour.",
+        "The app's own #status-bar-like ids are not replaced or hidden."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j07",
+      "recheck": "7",
+      "title": "Worker dependencies",
+      "route": "linux",
+      "expect": [
+        "npm ci, npm audit (reports 0 found), vitest, build all pass in worker/."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j08",
+      "recheck": "8",
+      "title": "Status bar in a narrow window",
+      "route": "linux",
+      "expect": [
+        "760 px: the file path is gone, branch and 'Agent tools on' are whole, the chip buttons are whole, Ln/Col and Wrap are fully visible.",
+        "600 px: same, nothing overlaps.",
+        "Without the chip at 760 px: Ln/Col and Wrap stay, nothing overlaps."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j09",
+      "recheck": "9",
+      "title": "Open recent from a remote window",
+      "route": "linux",
+      "expect": [
+        "Open recent: local-proj from a window on the host opens a new local window with no host chip; the remote window is unchanged.",
+        "recent_folders keeps the local path; no ssh:// entry for it; no host session for it."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j10",
+      "recheck": "10",
+      "title": "Terminals in windows with no folder",
+      "route": "linux",
+      "expect": [
+        "Two no-folder windows get two sd-<hash>-bash-1 sessions with different hashes (no sd-none).",
+        "Closing one keeps its shell as sd-none-bash-1; the next no-folder window reattaches it.",
+        "After a restart the first window reattaches its own shell (its output is still there)."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j11",
+      "recheck": "11",
+      "title": "Disconnect wording, and the panel after Disconnect",
+      "route": "linux",
+      "expect": [
+        "The prompt says 'Disconnecting closes this window's terminals …' and 'Disconnect and stop them?'.",
+        "After Close Terminals: welcome screen, the panel shows a local terminal at once, the host session is gone."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j12",
+      "recheck": "12",
+      "title": "Worker lockfile with npm 10",
+      "route": "linux",
+      "expect": [
+        "With node 22.22.2 / npm 10: npm ci (no EUSAGE), audit 0, tests, build pass."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j13",
+      "recheck": "13",
+      "title": "Restore with the passphrase dialog open",
+      "route": "linux",
+      "expect": [
+        "A restored remote window with an empty agent shows Unlock SSH key and keeps it open 45 s+ (no 30 s timeout).",
+        "Unlock reattaches the same host session; no local session starts.",
+        "Cancel: 'no passphrase was entered' message, welcome screen, title 'SparkDown', no local session."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j14",
+      "recheck": "14",
+      "title": "Sessions left on the host",
+      "route": "linux",
+      "expect": [
+        "Closing a remote window keeps its host session; opening the same folder from another window reattaches it, with no extra session."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j15",
+      "recheck": "15",
+      "title": "What's new link focus ring",
+      "route": "linux",
+      "expect": [
+        "After a mouse click the link has no ring (:focus-visible false).",
+        "After Tab the link is :focus-visible with a 2 px outline."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j16",
+      "recheck": "16",
+      "title": "A closed no-folder window hands its terminals to the open one",
+      "route": "linux",
+      "expect": [
+        "Closing no-folder window B adds B's shell as a second pane in A within seconds; both sessions under A's prefix; no sd-none.",
+        "A window that shows a folder is never the target: the shell stays as sd-none-bash-1."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j17",
+      "recheck": "17",
+      "title": "Text file busy when running a script right after saving it",
+      "route": "linux",
+      "expect": [
+        "cargo test user_run::tests::run_argv passes, including the many-threads and still-being-written tests."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j18",
+      "recheck": "18",
+      "title": "A passphrase typed late",
+      "route": "linux",
+      "expect": [
+        "The server drops the waiting login (LoginGraceTime), then Unlock connects once: no second dialog, no 'unreachable', sshd logs Accepted publickey."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j19",
+      "recheck": "19",
+      "title": "Open Remote Folder from a window that shows a folder",
+      "route": "linux",
+      "expect": [
+        "Absolute path, new-window box off, sleep running: the Terminals prompt names sleep; Cancel keeps everything.",
+        "Close Terminals: this window becomes '.cache (sd-direct)', no second window, the local session stops.",
+        "Box ticked: a second window opens on the host."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j20",
+      "recheck": "20",
+      "title": "Terminals that reattach draw their session again",
+      "route": "linux",
+      "expect": [
+        "After a failed connect + Cancel the window's terminal is the same tmux session with its earlier output, and the pane is drawn (not blank)."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j21",
+      "recheck": "21",
+      "title": "Old terminal sessions",
+      "route": "linux",
+      "expect": [
+        "120 s after launch, of 44 idle detached sd- shells plus one with sleep in a split and 'mywork': exactly the 4 oldest idle ones stop; the split one and mywork stay."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j22",
+      "recheck": "22",
+      "title": "A window with no folder takes a folder",
+      "route": "linux",
+      "expect": [
+        "Taking a folder closes the idle no-folder terminal and starts the folder's own.",
+        "With sleep running: Terminals prompt naming sleep; Cancel keeps the window and sleep; Close Terminals opens the folder and stops the session."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j23",
+      "recheck": "23",
+      "title": "The first agent chip click after a switch or reopen",
+      "route": "linux",
+      "expect": [
+        "Host without the SparkDown entry: the first grok chip click right after connecting, and again after reopening, shows 'Give Grok SparkDown's tools?'.",
+        "Back on this computer with the local entry present: the click starts grok with no question."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j24",
+      "recheck": "24",
+      "title": "Reopening a window restores the focused pane (agent chip first click)",
+      "route": "linux",
+      "expect": [
+        "Remote window, grok split focused (chip in its header), close, reopen through Open Remote Folder in a new window, wait 13 s.",
+        "The chip is on the same pane as before the close; a click at the chip's old position asks the question, three rounds in a row.",
+        "Focus the bash pane, close, reopen: the chip is in the bash header. The saved layout marks the focused pane."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j25",
+      "recheck": "25",
+      "title": "No-folder launch with an empty windows map",
+      "route": "linux",
+      "expect": [
+        "With windows {} and per-folder entries saved, a launch with no folder argument opens one welcome window titled 'SparkDown'."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    },
+    {
+      "id": "j26",
+      "recheck": "26",
+      "title": "Quit after the local tmux server went away",
+      "route": "linux",
+      "expect": [
+        "No-folder window with a terminal plus a window on the host (fish when available); kill the local tmux server; Quit from the host window.",
+        "If the question shows, Cancel keeps the app; Quit then exits within a few seconds."
+      ],
+      "desktop": "macOS: same steps on the desktop route (computer-use on a Mac, SparkDown.app from the release DMG), screenshots per step; see SKILL.md 'Desktop route'."
+    }
+  ]
+}

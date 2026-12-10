@@ -1,0 +1,76 @@
+name: Scenarios guard
+
+# The verify-sparkdown scenario set (.cursor/skills/verify-sparkdown/scenarios/)
+# belongs to the PM. A change to it stands alone: its own PR, labelled
+# "scenarios", touching nothing else. Fix PRs and fix commits on main that
+# also touch it fail here. The box gate also pins the set's hash.
+# See .cursor/skills/verify-sparkdown/scenarios/README.md.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: Scenario changes stand alone
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the changed paths
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          set -euo pipefail
+          DIR=.cursor/skills/verify-sparkdown/scenarios/
+          # One change set: $1 = the commit the set existed at before, $2.. = git diff range.
+          check() {
+            local before=$1; shift
+            if ! git cat-file -e "$before:$DIR" 2>/dev/null; then
+              echo "no scenario set at $before yet: first import, allowed"; return 0
+            fi
+            local files; files=$(git diff --name-only "$@")
+            local inside outside
+            inside=$(printf '%s\n' "$files" | grep -c "^$DIR" || true)
+            outside=$(printf '%s\n' "$files" | grep -v "^$DIR" | grep -c . || true)
+            echo "changed: $inside in the scenario set, $outside elsewhere"
+            if [ "$inside" -gt 0 ] && [ "$outside" -gt 0 ]; then
+              echo "::error::This change edits the scenario set together with other files. Scenario changes go in their own PR (owner: the PM)."
+              printf '%s\n' "$files" | sed 's/^/    /'
+              return 1
+            fi
+            if [ "$inside" -gt 0 ] && [ "$EVENT" = pull_request ] && ! printf ',%s,' "$LABELS" | grep -q ',scenarios,'; then
+              echo "::error::Scenario changes need the 'scenarios' label, added by the owner."
+              return 1
+            fi
+          }
+          if [ "$EVENT" = pull_request ]; then
+            MB=$(git merge-base "$BASE" "$HEAD")
+            check "$MB" "$MB" "$HEAD"
+          else
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = 0000000000000000000000000000000000000000 ]; then
+              commits=$AFTER
+            else
+              commits=$(git rev-list "$BEFORE..$AFTER")
+            fi
+            rc=0
+            for c in $commits; do
+              echo "commit $c"
+              if git rev-parse -q --verify "$c^" >/dev/null; then
+                check "$c^" "$c^" "$c" || rc=1
+              fi
+            done
+            exit $rc
+          fi
