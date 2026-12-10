@@ -58,7 +58,6 @@ jobs:
       TARGET_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.sha || github.event.pull_request.base.sha }}
       CONTEXT: ${{ github.event_name == 'workflow_dispatch' && 'release-gate/strict' || 'release-gate/proof' }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      GATE_WORK: ${{ github.workspace }}/../gate-work
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,6 +67,7 @@ jobs:
         id: target
         run: |
           set -euo pipefail
+          echo "GATE_WORK=$RUNNER_TEMP/gate-work" >> "$GITHUB_ENV"
           if ! [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::sha must be a full 40-character lowercase commit sha"; exit 1
           fi
@@ -119,8 +119,12 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
           VERIFY_SSHD: /usr/sbin/sshd
+          # Plain output: verify-sparkdown and the summary read the runners' text.
+          NO_COLOR: "1"
+          CARGO_TERM_COLOR: never
         run: |
-          set -uo pipefail
+          # The default shell is bash -e; the gate's exit code is read below.
+          set +e -uo pipefail
           mkdir -p "$GATE_WORK"
           node_bin=$(dirname "$(command -v node)")
           export VERIFY_NODE22="$node_bin/node"
@@ -149,9 +153,9 @@ jobs:
         with:
           name: release-gate-${{ github.event_name == 'workflow_dispatch' && inputs.sha || 'proof' }}-attempt-${{ github.run_attempt }}
           path: |
-            ${{ github.workspace }}/../gate-work/gate.out
-            ${{ github.workspace }}/../gate-work/logs
-            ${{ github.workspace }}/../gate-work/verify-evidence
+            ${{ runner.temp }}/gate-work/gate.out
+            ${{ runner.temp }}/gate-work/logs
+            ${{ runner.temp }}/gate-work/verify-evidence
           if-no-files-found: warn
       - name: Post final status
         if: always() && steps.target.outcome == 'success'

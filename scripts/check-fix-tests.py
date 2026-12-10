@@ -448,6 +448,7 @@ def needs_run_failure(repo, sha, since):
     if not since:
         return True
     if subprocess.run(["git", "-C", repo, "cat-file", "-e", since + "^{commit}"], capture_output=True).returncode != 0:
+        print(f"   note: {since[:12]} (the run-failure cutoff) is not in this clone; the commit is checked as a new one")
         return True
     return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, since], capture_output=True).returncode != 0
 
