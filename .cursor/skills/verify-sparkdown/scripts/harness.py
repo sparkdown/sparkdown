@@ -10,6 +10,8 @@
 
 Everything lives in $VERIFY_RUN (default /tmp/vsd-<display>; keep it short):
 nothing reads or writes the user's HOME, tmux server, ssh config or agent.
+bootstrap.py installs the missing tools (private apt state, no root) and records them in env.json,
+which this file reads for any VERIFY_* variable that is not already set.
 Settings (env): VERIFY_DISPLAY (:77), VERIFY_RUN, VERIFY_WM (auto|openbox|xfwm4|none),
 VERIFY_SSHD (sshd binary; also VERIFY_SSHD_LIBS for its LD_LIBRARY_PATH),
 VERIFY_FISH (a fish binary for the second host; optional).
@@ -25,6 +27,24 @@ import socket
 import subprocess
 import sys
 import time
+
+def load_tool_defaults():
+    """Settings bootstrap.py recorded (env.json), for every VERIFY_* name the
+    caller has not set, or has set to a path that no longer exists. Nothing else
+    is read from it."""
+    p = pathlib.Path(os.environ.get("VERIFY_TOOLS") or pathlib.Path.home() / ".cache" / "verify-sparkdown") / "env.json"
+    try:
+        for k, v in json.loads(p.read_text()).items():
+            cur = os.environ.get(k)
+            # An unset variable, or one that points at a path that is gone
+            # (a deleted tools dir), takes the recorded value.
+            if k.startswith("VERIFY_") and (not cur or (cur.startswith("/") and not os.path.exists(cur))):
+                os.environ[k] = v
+    except (OSError, ValueError):
+        pass
+
+
+load_tool_defaults()
 
 DISPLAY = os.environ.get("VERIFY_DISPLAY", ":77")
 # Short on purpose: ssh puts its control sockets under each profile HOME, and a
@@ -251,8 +271,10 @@ def up_ssh(st):
            "LoginGraceTime 20\n" +
            (f"Subsystem sftp {sftp}\n" if sftp else "") + env_line)
     if fish:
+        libs = os.environ.get("VERIFY_SSHD_LIBS", "")
+        ld = f'export LD_LIBRARY_PATH="{libs}:${{LD_LIBRARY_PATH:-}}"\n' if libs else ""  # sshd does not pass its own environment to sessions
         write(d / "fish-login", f"""#!/bin/sh
-export SHELL="{fish}"
+{ld}export SHELL="{fish}"
 export TMUX_TMPDIR="$HOME/tmux-fish"
 mkdir -p "$TMUX_TMPDIR" 2>/dev/null
 if [ -n "${{SSH_ORIGINAL_COMMAND:-}}" ]; then exec "{fish}" -c "$SSH_ORIGINAL_COMMAND"; fi
@@ -423,7 +445,8 @@ def doctor():
         rows.append(("ok   " if answers else "DOWN ") + f"test sshd answers on sd-direct ({r.stderr.strip()[-60:] or 'connected'})")
         ok &= answers
     else:
-        rows.append(f"skip test sshd: {st.get('ssh_missing')} (remote journeys will FAIL)")
+        rows.append(f"MISSING test sshd: {st.get('ssh_missing')}; run scripts/bootstrap.py (remote journeys need it)")
+        ok = False
     if st.get("update"):
         r = subprocess.run(["curl", "-sS", "--max-time", "5", "https://sparkdown.dev/update/linux-x86_64/x86_64/0.0.1"],
                            capture_output=True, text=True, env=dict(os.environ, CURL_HOME=st["update"]["curl_home"]))
@@ -431,7 +454,7 @@ def doctor():
         rows.append(("ok   " if good else "DOWN ") + "update stand-in serves the manifest through curl" + ("" if good else f": {r.stderr.strip()[:120]}"))
         ok &= good
     rows.append(("ok   " if st.get("a11y") else "skip ") + "accessibility bus (GTK prompt text and buttons)" +
-                ("" if st.get("a11y") else ": not available, prompt text checks report PARTIAL"))
+                ("" if st.get("a11y") else ": not available (run scripts/bootstrap.py); prompt text checks report PARTIAL"))
     print("\n".join(rows))
     print("DOCTOR: OK" if ok else "DOCTOR: NOT READY")
     return 0 if ok else 1

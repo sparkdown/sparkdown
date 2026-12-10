@@ -23,6 +23,13 @@ The release gate runs this after the unit tests. It replaces the hand-run UI pas
 
 ## Launch
 
+**One-command setup on a fresh box:**
+
+    cd .cursor/skills/verify-sparkdown/scripts
+    python3 bootstrap.py           # fetch what is missing, record it, check everything
+
+It needs no root. It downloads openssh-server, fish, at-spi2-core, gir1.2-atspi-2.0, gir1.2-freedesktop and two libraries with "apt-get download" (private apt state), unpacks them under $VERIFY_TOOLS (default ~/.cache/verify-sparkdown), gets node 22.22.2 if none is around, wraps fish so it finds its asset files, and writes env.json and env.sh there. harness.py and verify.py read env.json for every VERIFY_* variable that is unset or points at a path that is gone. "python3 bootstrap.py --check" only reports. It does not install Xvfb, xdotool, wmctrl, tmux, a window manager, WebKitWebDriver or tauri-driver; it lists them when they are missing.
+
 Needs Xvfb, xdotool, wmctrl, a window manager (openbox or xfwm4), dbus-daemon, tmux, ssh/ssh-keygen/ssh-agent, an sshd binary, openssl, curl, python3 with Pillow, tauri-driver and WebKitWebDriver (Debian/Ubuntu: webkit2gtk-driver). All paths come from env:
 
 | Variable | Meaning | Default |
@@ -36,7 +43,7 @@ Needs Xvfb, xdotool, wmctrl, a window manager (openbox or xfwm4), dbus-daemon, t
 | VERIFY_ATSPI_ROOT | Root of unpacked at-spi2-core, gir1.2-atspi-2.0 and gir1.2-freedesktop (when they are not installed system-wide) | system paths |
 | CARGO_TARGET_DIR | Where j17's cargo test builds; reuse a warm target dir to keep it short | the repo's |
 
-On the maintainer box all of these are set in one env file next to the release gate, which also loads the build env. Source it first.
+bootstrap.py records them (see above). Source the build env first (on the maintainer box /workspace/build-env/env.sh with CARGO_BIN_DIR=$HOME/.cargo/bin), because WebKitWebDriver needs its libraries on LD_LIBRARY_PATH.
 
     cd .cursor/skills/verify-sparkdown/scripts
     python3 harness.py up          # display + WM + bus + test sshd + agent + update stand-in; ends with doctor
@@ -158,6 +165,7 @@ Look-only checks, such as how GTK prompts are themed and focus rings drawn by a 
 - **Races:** item 20's blank pane and item 23's race never reproduced on Xvfb. Those journeys prove the visible outcome and say so.
 - **NOFOLDER and saved windows:** a running instance rewrites the saved windows map, so a window closed with wmctrl stays in the map until the app quits. Journeys quit with Ctrl+Q before reading or editing config.json (item 25).
 - **Remote windows load in two steps:** the ssh chip shows before the folder; connect() waits for the folder title before the journey opens a terminal.
+- **Profiles are rebuilt:** each journey deletes its profile when it starts and ends the ssh control masters (ControlPersist) its app left behind. A master left under an old profile would answer the first connect without asking for the passphrase.
 - **Shared bed:** one bed per display. Run journeys one at a time per bed, because they share the test host's tmux.
 
 ## Maintenance

@@ -782,6 +782,10 @@ def j19(ctx):
         A.open_remote("sd-direct", str(ctx.rh / ".cache"), False)
         check(A.answer("Terminals", "Close Terminals", "Return") is not None, "no prompt the second time")
         wait_for(A.remote_label, 25, what="this window to switch to the host")
+        # The host chip shows before the window has loaded the folder (the page reloads
+        # then); a terminal opened in between is lost with the old page.
+        wait_for(lambda: re.search(r"\.cache \(sd-direct\)", A.title()), 25, what="the window to show the host folder")
+        time.sleep(1.5)
         A.open_terminal()
         time.sleep(2)
         check(len(A.s.handles()) == 1, "a second window opened")

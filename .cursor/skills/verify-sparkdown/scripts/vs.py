@@ -156,7 +156,27 @@ class App:
         self.s = None
         self.driver = None
         self.log = open(self.ev / "journey.log", "a")
+        if not profile:
+            # A journey starts from an empty profile, even in a bed that ran it before:
+            # an ssh control master left under the old profile would answer the
+            # first connect without asking for the passphrase.
+            self.stop_masters()
+            shutil.rmtree(self.p, ignore_errors=True)
         self.make_profile()
+
+    def stop_masters(self):
+        """End the ssh control masters (ControlPersist) this profile's app left
+        behind: only processes whose title is this profile's own socket dir."""
+        prefix = f"ssh: {self.home}/.ssh/"
+        for d in pathlib.Path("/proc").iterdir():
+            if not d.name.isdigit():
+                continue
+            try:
+                cmd = (d / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+                if cmd.startswith(prefix):
+                    os.kill(int(d.name), signal.SIGTERM)
+            except (OSError, ValueError):
+                continue
 
     # ------------------------------------------------------------ profile
     def make_profile(self):
@@ -294,8 +314,17 @@ class App:
             harness.drop_pid(f"app-{self.jid}")
 
     def close(self):
-        """End the journey: app, driver, and this profile's tmux server."""
+        """End the journey: app, driver, and this profile's tmux server.
+        When a journey is failing (an exception is in flight), the screen and
+        the open windows are captured first, so a failure always has a picture."""
+        if sys.exc_info()[0] is not None and getattr(self, "s", None) is not None:
+            try:
+                self.shot("on-failure")
+                self.say("on failure: windows", [(l, t) for _, l, t in self.windows()])
+            except Exception:  # noqa: BLE001
+                pass
         self.end_session()
+        self.stop_masters()
         if self.tmux_sock().is_socket():
             subprocess.run(["tmux", "-S", str(self.tmux_sock()), "kill-server"], capture_output=True)
         self.log.close()
@@ -529,6 +558,11 @@ class App:
         """Ctrl+backtick when no pane shows (the shortcut toggles the drawer)."""
         if not self.panes():
             self.key("ctrl", BACKTICK)
+            # A shortcut sent while the page is still loading is lost; if nothing
+            # shows, the drawer is still closed, so send it once more.
+            if not wait_for(lambda: self.panes(), 6):
+                self.say("no pane after the first Ctrl+backtick; sending it again")
+                self.key("ctrl", BACKTICK)
         wait_for(lambda: self.panes(), 15, what="a terminal pane")
         time.sleep(1.5)
 
