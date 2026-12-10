@@ -1,9 +1,8 @@
 # Read this first (agents and subagents)
 
 This file is the shared starting point for every agent and subagent working on
-SparkDown. Rules for the repository live in [docs/rules.md](docs/rules.md)
-(coming from a parallel pull request; if the link does not open yet, it is not
-merged). When this file and `docs/rules.md` differ, follow `docs/rules.md`.
+SparkDown. Rules for the repository live in [docs/rules.md](docs/rules.md).
+When this file and `docs/rules.md` differ, follow `docs/rules.md`.
 
 ## Release ledger
 
@@ -46,7 +45,7 @@ The GitHub label `pending-release` is the queue of work for the next release.
 | Capacity auto-rerun | reruns only the failed jobs of a run that was cancelled because no runner picked it up | `.github/workflows/ci-rerun-capacity.yml` |
 | Fix-tests rule | every bug-fix commit (`fix:` subject, `Fixes-Test:` trailer) has a test that fails on its parent and passes on the fix | `scripts/check-fix-tests.py`, [docs/fix-tests.md](docs/fix-tests.md) |
 | Ledger check | the ledger is append-only and well formed | `scripts/ledger-check.py` |
-| Rules table | each standing rule and the check that enforces it | [docs/rules.md](docs/rules.md) (coming) |
+| Rules table | each standing rule and the check that enforces it | [docs/rules.md](docs/rules.md) |
 
 ## Working rules
 
