@@ -86,7 +86,11 @@ class Ctx:
 
     def rtmux(self, *args, host="direct"):
         p = subprocess.run(["tmux", "-S", str(self.rtmux_sock(host)), *args], capture_output=True, text=True)
-        return p.stdout.strip() if p.returncode == 0 else ""
+        if p.returncode == 0:
+            return p.stdout.strip()
+        if "no server running" in p.stderr or "can't find session" in p.stderr:
+            return ""
+        raise JourneyFail(f"rtmux {args} failed (exit {p.returncode}): {p.stderr.strip()[:200]}")
 
     def rsessions(self, host="direct"):
         out = self.rtmux("ls", "-F", "#{session_name} #{session_attached}", host=host)
@@ -622,7 +626,11 @@ class App:
 
     def ltmux(self, *args):
         p = subprocess.run(["tmux", "-S", str(self.tmux_sock()), *args], capture_output=True, text=True)
-        return p.stdout.strip() if p.returncode == 0 else ""
+        if p.returncode == 0:
+            return p.stdout.strip()
+        if "no server running" in p.stderr or "can't find session" in p.stderr:
+            return ""
+        raise JourneyFail(f"ltmux {args} failed (exit {p.returncode}): {p.stderr.strip()[:200]}")
 
     def lsessions(self):
         out = self.ltmux("ls", "-F", "#{session_name} #{session_attached}")

@@ -378,7 +378,12 @@ def j15(ctx):
         return n
 
     def open_by_keyboard():
-        A.palette("Check for Updates")
+        A.xkey("ctrl+shift+p")
+        time.sleep(0.8)
+        inp = A.s.find(".pal-input", 8)
+        A.s.type(inp, "Check for Updates")
+        time.sleep(0.8)
+        A.xkey("Return")
         wait_for(lambda: A.visible(".update-notes-link"), 10, what="the What's new dialog")
         time.sleep(0.8)
 
