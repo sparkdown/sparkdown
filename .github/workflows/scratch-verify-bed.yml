@@ -1,0 +1,73 @@
+# Scratch, not for merging: one proof that the verify-sparkdown bed and its
+# journeys run on a GitHub-hosted ubuntu-24.04 runner, the same image and
+# packages the Strict release gate workflow uses. main at 12a6901 plus the
+# skill from origin/verify-sparkdown.
+name: Scratch verify-sparkdown bed on a hosted runner
+on:
+  push:
+    branches: [scratch/verify-bed-check]
+permissions:
+  contents: read
+jobs:
+  bed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 12a690156b1739b78bf522df6642f3c2ff97dd91
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Skill from verify-sparkdown
+        run: |
+          git fetch -q origin verify-sparkdown
+          git log -1 --format='verify-sparkdown at %H' FETCH_HEAD
+          git checkout FETCH_HEAD -- .cursor/skills/verify-sparkdown
+      - name: Install system packages (same list as release-gate.yml)
+        run: |
+          bash scripts/ci-apt-install.sh 3 300 \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev \
+            webkit2gtk-driver xvfb openbox xdotool wmctrl imagemagick dbus-x11 fonts-dejavu-core \
+            at-spi2-core libatk-adaptor python3-gi gir1.2-atspi-2.0 tmux xclip openssh-server openssh-client python3-pil
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6.4.0
+        with:
+          node-version: 22.22.2
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: stable
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/tauri-driver
+          key: tauri-driver-${{ runner.os }}-v2
+      - name: tauri-driver
+        run: command -v tauri-driver || cargo install tauri-driver --locked
+      - name: Release build (as the gate's linux-release-build step)
+        run: |
+          (cd frontend && npm ci --no-fund --no-audit)
+          frontend/node_modules/.bin/tauri build --bundles deb
+          ls -la src-tauri/target/release/sparkdown
+      - name: harness up and doctor
+        env:
+          VERIFY_SSHD: /usr/sbin/sshd
+        run: |
+          export VERIFY_NODE22="$(command -v node)"
+          cd .cursor/skills/verify-sparkdown/scripts
+          python3 harness.py up
+          python3 harness.py doctor
+      - name: verify.py (all journeys)
+        env:
+          VERIFY_SSHD: /usr/sbin/sshd
+        run: |
+          export VERIFY_NODE22="$(command -v node)"
+          cd .cursor/skills/verify-sparkdown/scripts
+          rc=0
+          python3 verify.py --bin "$GITHUB_WORKSPACE/src-tauri/target/release/sparkdown" --evidence "$RUNNER_TEMP/evidence" --repo "$GITHUB_WORKSPACE" || rc=$?
+          echo "verify.py exit $rc"
+          python3 -c 'import json,sys,collections; d=json.load(open(sys.argv[1])); rows=d if isinstance(d,list) else d.get("journeys", d.get("results", [])); print(collections.Counter((r.get("status") or r.get("result")) for r in rows)); [print(r.get("id") or r.get("name"), r.get("status") or r.get("result")) for r in rows]' "$RUNNER_TEMP/evidence/results.json" || true
+          exit $rc
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-bed-evidence
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
