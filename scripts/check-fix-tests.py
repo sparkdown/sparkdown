@@ -227,7 +227,7 @@ def eval_vitest(report, exit_code):
     return "error", [], f"no verdict (exit {exit_code}, {report.get('numTotalTests', 0)} tests)"
 
 
-COMPILE_ERR_RE = re.compile(r"^error(?:\[E\d+\])?:[^\n]*\n\s*--> (?:src|tests)/", re.M)
+COMPILE_ERR_RE = re.compile(r"^error(?:\[E\d+\])?:[^\n]*\n\s*--> (?:\S*/)?(?:src|tests)/", re.M)
 TEST_LINE_RE = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", re.M)
 
 
@@ -447,6 +447,8 @@ def check_unit(runner, unit, say):
         say(f"   parent {short(unit.parent)}: {name}: {status.upper()} ({detail})" + (f" [{log}]" if status == "error" else ""))
         for f in failing[:8]:
             say(f"      failing on the parent: {f}")
+        if status == "error":
+            tail_log(say, log)
     failed_on_parent = [x for x in parent if x[1] == "failed"]
     if not failed_on_parent:
         if any(x[1] == "error" for x in parent):
@@ -474,6 +476,8 @@ def check_unit(runner, unit, say):
         say(f"   fix {short(unit.sha)}: {name}: {status.upper()} ({detail})" + (f" [{log}]" if status != "passed" else ""))
         for f in failing[:8]:
             say(f"      failing on the fix: {f}")
+        if status == "error":
+            tail_log(say, log)
         if status == "failed":
             verdict = "fail"
         elif status == "error" and verdict == "pass":
@@ -481,6 +485,15 @@ def check_unit(runner, unit, say):
     say(f"   {'PASS' if verdict == 'pass' else verdict.upper()}  fails on the parent, passes on the fix" if verdict == "pass"
         else f"   {verdict.upper()}  the tests do not all pass on the fix commit")
     return verdict
+
+
+def tail_log(say, log):
+    try:
+        with open(log, errors="replace") as f:
+            for line in f.read().splitlines()[-15:]:
+                say("      | " + line)
+    except OSError:
+        pass
 
 
 def gha(level, msg):
