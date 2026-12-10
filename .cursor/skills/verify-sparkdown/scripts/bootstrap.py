@@ -156,8 +156,10 @@ def settings():
     node = fetch_node()
     if node:
         env["VERIFY_NODE22"] = node
+    sysroot = os.environ.get("SD_SYSROOT")  # set by the box's build env (an unpacked Debian root)
     wd = which_all("WebKitWebDriver", "VERIFY_WEBKIT_DRIVER") or first_file(
-        "/usr/bin/WebKitWebDriver", "/usr/lib/webkit2gtk-4.1/WebKitWebDriver")
+        "/usr/bin/WebKitWebDriver", "/usr/lib/webkit2gtk-4.1/WebKitWebDriver",
+        sysroot and f"{sysroot}/usr/bin/WebKitWebDriver")
     if wd:
         env["VERIFY_WEBKIT_DRIVER"] = wd
     td = which_all("tauri-driver", "VERIFY_TAURI_DRIVER") or first_file(pathlib.Path.home() / ".cargo/bin/tauri-driver")

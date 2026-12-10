@@ -8,7 +8,7 @@ Needs a bed from "harness.py up" (same VERIFY_DISPLAY / VERIFY_RUN). The
 scenario list is ../scenarios/journeys.json; its sha256 is printed and saved,
 and a scenario with no journey here is a FAIL, never a skip.
 Writes DIR/results.json, DIR/summary.md and DIR/<journey>/ (log, screenshots).
-Exit 0 only when every selected journey is PASS, PARTIAL or DESKTOP."""
+Exit 0 only when every selected journey is PASS, or DESKTOP with its evidence files present (results.json "ok" says the same per journey)."""
 import argparse
 import datetime
 import hashlib
@@ -34,7 +34,25 @@ def scenarios_digest(d=SCEN_DIR):
     files = sorted("./" + str(p.relative_to(d)) for p in d.rglob("*") if p.is_file())
     listing = "".join(f"{hashlib.sha256((d / f[2:]).read_bytes()).hexdigest()}  {f}\n" for f in files)
     return hashlib.sha256(listing.encode()).hexdigest()
-OK = ("PASS", "PARTIAL", "DESKTOP")
+# Only PASS counts. PARTIAL (verified in part) is a failure. DESKTOP counts only
+# when the row lists evidence files (a screenshot or log from the desktop route)
+# that exist under the evidence dir and are not empty; see row_ok().
+
+
+def row_ok(row, evdir):
+    """(ok, why-not). The one rule behind both results.json and the exit code."""
+    st = row["status"]
+    if st == "PASS":
+        return True, ""
+    if st == "DESKTOP":
+        files = row.get("evidence") or []
+        if not files:
+            return False, "DESKTOP without evidence files"
+        gone = [f for f in files if not (evdir / f).is_file() or (evdir / f).stat().st_size == 0]
+        if gone:
+            return False, f"DESKTOP evidence missing or empty: {gone}"
+        return True, ""
+    return False, f"status {st}"
 
 
 def main():
@@ -63,10 +81,13 @@ def main():
             continue
         fn = journeys.ALL.get(jid)
         t0 = time.time()
+        evidence = []
         if fn is None:
             status, detail = "FAIL", "no journey implements this scenario"
         elif sc.get("route") == "desktop":
-            status, detail = "DESKTOP", sc.get("desktop", "")
+            # Desktop-route results are attached by hand under <evidence>/<id>/desktop/.
+            files = sorted(p for p in (ctx.ev / jid / "desktop").glob("*") if p.is_file()) if (ctx.ev / jid / "desktop").is_dir() else []
+            status, detail, evidence = "DESKTOP", sc.get("desktop", ""), [str(p.relative_to(ctx.ev)) for p in files]
         else:
             print(f"==> {jid} {sc['title']}", flush=True)
             # Each journey starts from the same host state: no host tmux
@@ -78,7 +99,10 @@ def main():
                 ctx.remote_grok_entry(False)
             ctx.manifest("9.9.9")
             try:
-                status, detail = fn(ctx)
+                res_ = fn(ctx)
+                status, detail = res_[0], res_[1]
+                if len(res_) > 2:  # a journey may attach evidence files (relative to the evidence dir)
+                    evidence = list(res_[2])
             except vs.JourneyFail as e:
                 status, detail = "FAIL", str(e)
             except Exception as e:  # noqa: BLE001
@@ -86,17 +110,25 @@ def main():
                 (ctx.ev / jid).mkdir(parents=True, exist_ok=True)
                 (ctx.ev / jid / "traceback.txt").write_text(traceback.format_exc())
         dt = time.time() - t0
-        rows.append({"id": jid, "recheck": sc["recheck"], "title": sc["title"], "status": status, "detail": detail, "seconds": round(dt, 1)})
-        print(f"    {status:8s} {dt:6.1f}s  {detail[:300]}", flush=True)
+        row = {"id": jid, "recheck": sc["recheck"], "title": sc["title"], "status": status, "detail": detail, "seconds": round(dt, 1),
+               "evidence": evidence}
+        row["ok"], why = row_ok(row, ctx.ev)
+        if why and status == "DESKTOP":
+            row["detail"] = f"{detail} [{why}]"
+        rows.append(row)
+        print(f"    {status:8s} {dt:6.1f}s  {row['detail'][:300]}", flush=True)
     res = {"app": ver, "binary_sha256": sha, "repo_head": head, "scenarios_sha256": digest,
-           "finished": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "journeys": rows}
+           "finished": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "journeys": rows,
+           "ok": all(r["ok"] for r in rows), "failed": [r["id"] for r in rows if not r["ok"]]}
     (ctx.ev / "results.json").write_text(json.dumps(res, indent=2))
     lines = [f"# verify-sparkdown: {ver}", "", f"- binary sha256 {sha}", f"- repo HEAD {head}", f"- scenarios sha256 {digest}",
              f"- finished {res['finished']}", "", "| Journey | RECHECK | Status | Time | Detail |", "|---|---|---|---|---|"]
     for r in rows:
         lines.append(f"| {r['id']} {r['title']} | {r['recheck']} | {r['status']} | {r['seconds']}s | {r['detail'].replace('|', '/')} |")
     (ctx.ev / "summary.md").write_text("\n".join(lines) + "\n")
-    bad = [r["id"] for r in rows if r["status"] not in OK]
+    # The exit code comes from the file just written, so the two cannot disagree.
+    saved = json.loads((ctx.ev / "results.json").read_text())
+    bad = saved["failed"]
     print(f"VERIFY: {'ALL OK' if not bad else 'FAILED ' + ','.join(bad)} ({len(rows)} journeys) -> {ctx.ev}/summary.md")
     return 1 if bad else 0
 

@@ -132,12 +132,12 @@ The standards:
 
 Statuses:
 
-- **PASS**: verified.
+- **PASS**: verified. The only status that counts as green on its own.
 - **FAIL**: the app or a precondition failed, and the detail says which.
-- **PARTIAL**: verified in part, and the detail says what was not verified.
-- **DESKTOP**: needs the desktop route.
+- **PARTIAL**: verified in part. It counts as a failure, so a journey that cannot check everything must find a way to, or go to the desktop route.
+- **DESKTOP**: checked on the desktop route. It counts only when the row lists evidence files (screenshots or logs placed under <evidence>/<id>/desktop/, or attached by the journey) that exist and are not empty; otherwise it is a failure.
 
-verify.py exits 1 on any FAIL, and also when a scenario has no journey.
+Every row in results.json has "ok" (true for PASS, or DESKTOP with its evidence files) and the file has "ok" and "failed" at the top. verify.py takes its exit code from that file: 1 when anything is not ok, and also when a scenario has no journey.
 
 ## Cleanup
 
@@ -152,13 +152,13 @@ tauri-driver has no macOS backend, and these journeys need a real desktop there.
 1. Install the release DMG, or build with "tauri build --bundles app". Quit any SparkDown that is running.
 2. Start from an empty profile: move ~/Library/Application Support/com.sparkdown.editor aside, and put it back after the pass.
 3. For each scenario in scenarios/journeys.json, do the steps in its "expect" list by hand. Take a screenshot before and after the step that matters. The host for remote journeys is any ssh host with tmux. The update journeys need an older build, or a manifest stand-in reached through the same curl override.
-4. Record each result as PASS, FAIL or PARTIAL in the same summary.md table shape.
+4. Record each result as PASS or FAIL in the same summary.md table shape, and put the screenshots in <evidence>/<id>/desktop/ so a DESKTOP row has files to point at.
 
-Look-only checks, such as how GTK prompts are themed and focus rings drawn by a real compositor, also take the desktop route. On Xvfb, j15 checks the ring through computed style.
+Look-only checks, such as how GTK prompts are themed and focus rings drawn by a real compositor, also take the desktop route. j15's ring is checked on Xvfb, by computed style and by pixels.
 
 ## Known edges of the bed
 
-- **Focus rings:** WebKitGTK on Xvfb never matches :focus-visible, so j15 reports PARTIAL: it checks that a click leaves no ring and that Tab focuses the link in keyboard mode; the 2 px ring itself goes to the desktop route.
+- **Focus rings (j15):** Tab is sent as a real X key (A.xkey), the dialog is opened from the palette, and the ring is checked twice: :focus-visible with a 2 px solid outline, and the pixels around the link (before/after crops from the X screen). WebKit's :focus-visible follows how focus last moved: after a mouse click anywhere in the page, the modal's scripted Tab focus no longer matches it, so a dialog opened with the chip button (a click) shows no ring on Tab. j15 opens the dialog by keyboard for that reason and does the mouse step last; the click-then-Tab case is worth a look on a real desktop.
 - **Clicks:** a WebDriver middle or right click fires a click event in WebKitGTK; a real one does not. Use A.xclick for any non-left button.
 - **Terminals are a WebGL canvas:** read their text with tmux capture-pane; check drawing with a crop of the X screen (A.crop_dark), because a WebDriver element screenshot of the canvas is black.
 - **Helper windows:** GTK keeps unmapped windows with the same title; A.xid() picks the visible, largest one.

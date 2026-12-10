@@ -521,6 +521,35 @@ class App:
         subprocess.run(["xdotool", "click", str(button)], env=e, capture_output=True)
         time.sleep(0.5)
 
+    def mouse_away(self):
+        """Park the pointer in the window's top-left corner, away from the content."""
+        ox, oy = self.screen_origin()
+        subprocess.run(["xdotool", "mousemove", str(ox + 3), str(oy + 3)], env=self.ctx.xenv(), capture_output=True)
+        time.sleep(0.3)
+
+    def xkey(self, *keys):
+        """Press keys through the X server (XTEST) after activating this window:
+        a real keyboard event, not WebDriver's synthesized one (WebKit's
+        :focus-visible follows the real input source)."""
+        xid = self.xid()
+        e = self.ctx.xenv()
+        if xid:
+            subprocess.run(["xdotool", "windowactivate", "--sync", xid], env=e, capture_output=True)
+            subprocess.run(["xdotool", "windowfocus", "--sync", xid], env=e, capture_output=True)
+        for k in keys:
+            subprocess.run(["xdotool", "key", k], env=e, capture_output=True)
+            time.sleep(0.4)
+
+    def grab_rect(self, rect, path=None):
+        """The X-screen pixels of a viewport rect [l, t, r, b] (WebGL and
+        outlines included), as a PIL image."""
+        from PIL import ImageGrab
+        ox, oy = self.screen_origin()
+        im = ImageGrab.grab(xdisplay=self.ctx.display).crop((ox + int(rect[0]), oy + int(rect[1]), ox + int(rect[2]), oy + int(rect[3])))
+        if path:
+            im.save(str(path))
+        return im
+
     def crop_dark(self, el, path):
         """Screenshot the element's rect from the X screen (canvas content
         included) and count dark pixels: a blank pane has almost none."""

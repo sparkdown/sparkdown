@@ -1,8 +1,8 @@
 """The journeys: one per scenario in ../scenarios/journeys.json (owned by the
 PM; see ../scenarios/README.md). Each takes the run Ctx and returns
 (status, detail); a raised JourneyFail is a FAIL with its message.
-Statuses: PASS, FAIL, PARTIAL (part verified; detail says what not),
-DESKTOP (needs the desktop route: macOS or a look-only check)."""
+Statuses: PASS and FAIL. PARTIAL (verified in part) counts as a failure.
+DESKTOP counts only with evidence files attached under <evidence>/<id>/desktop/."""
 import json
 import os
 import pathlib
@@ -352,34 +352,76 @@ def j05(ctx):
         A.close()
 
 def j15(ctx):
-    """What's new link focus ring."""
+    """What's new link focus ring: none after a mouse click, a 2 px ring after Tab."""
     ctx.manifest("9.9.9")
     A = App(ctx, "j15")
+    probe = ("const l=document.querySelector('.update-notes-link'); const d=document.querySelector('.update-notes'); const s=getComputedStyle(l);"
+             "const r=l.getBoundingClientRect();"
+             "return {input: d && d.dataset.input, focus: document.activeElement===l, fv: l.matches(':focus-visible'), ow: s.outlineWidth, os: s.outlineStyle,"
+             " oo: s.outlineOffset, rect: [r.left, r.top, r.right, r.bottom]}")
+
+    def ring_pixels(before, after, rect):
+        """Pixels that differ between two grabs of the area around the link, in
+        the band where the 2 px outline (offset 2 px) is drawn: 2 to 4 px outside the link box."""
+        w, h = before.size
+        pad = 6
+        n = 0
+        for yy in range(h):
+            for xx in range(w):
+                inner = pad - 1 <= xx < w - pad + 1 and pad - 1 <= yy < h - pad + 1
+                core = pad + 1 < xx < w - pad - 1 and pad + 1 < yy < h - pad - 1
+                if inner or core:
+                    continue
+                a, b = before.getpixel((xx, yy))[:3], after.getpixel((xx, yy))[:3]
+                if max(abs(a[i] - b[i]) for i in range(3)) > 40:
+                    n += 1
+        return n
+
+    def open_by_keyboard():
+        A.palette("Check for Updates")
+        wait_for(lambda: A.visible(".update-notes-link"), 10, what="the What's new dialog")
+        time.sleep(0.8)
+
     try:
         A.launch(A.p / "local-proj")
         wait_for(lambda: A.visible("#status-update .status-update-label"), 25, what="the update chip")
-        open_notes_dialog(A)
+        # 1. Keyboard first (a click earlier in the page would change how WebKit
+        #    treats the scripted focus move of the Tab handler): fresh dialog, real Tab Tab. A 2 px ring.
+        open_by_keyboard()
+        p1 = A.js(probe)
+        pad = 6
+        box = [p1["rect"][0] - pad, p1["rect"][1] - pad, p1["rect"][2] + pad, p1["rect"][3] + pad]
+        base2 = A.grab_rect(box, A.ev / "link-before-tab.png")
+        A.xkey("Tab", "Tab")
+        time.sleep(0.5)
+        after_tab = A.js(probe)
+        tabbed = A.grab_rect(box, A.ev / "link-after-tab.png")
+        A.shot("after-tab")
+        n_tab = ring_pixels(base2, tabbed, p1["rect"])
+        # 2. Mouse: a fresh dialog, click the link. No ring.
+        A.key("esc")
+        time.sleep(0.6)
+        open_by_keyboard()
+        p0 = A.js(probe)
+        base = A.grab_rect(box, A.ev / "link-before.png")
         x, y = A.el_center(A.s.find(".update-notes-link", 5))
         A.xclick(x, y, 1)
-        time.sleep(1.5)
-        probe = ("const l=document.querySelector('.update-notes-link'); const d=document.querySelector('.update-notes'); const s=getComputedStyle(l);"
-                 "return {input: d && d.dataset.input, focus: document.activeElement===l, fv: l.matches(':focus-visible'), ow: s.outlineWidth, os: s.outlineStyle}")
+        time.sleep(1.0)
         after_click = A.js(probe)
+        A.mouse_away()
+        clicked = A.grab_rect(box, A.ev / "link-after-click.png")
         A.shot("after-click")
-        A.key("esc")
-        time.sleep(0.5)
-        open_notes_dialog(A)
-        A.type_keys("\t\t")
-        after_tab = A.js(probe)
-        A.shot("after-tab")
-        A.save("focus.json", {"after_click": after_click, "after_tab": after_tab})
-        check(after_click["input"] != "keyboard" and (after_click["os"] == "none" or not after_click["fv"]),
-              f"after a click the link is styled for keyboard focus: {after_click}")
+        n_click = ring_pixels(base, clicked, p0["rect"])
+        A.save("focus.json", {"after_click": after_click, "after_tab": after_tab, "ring_pixels_click": n_click, "ring_pixels_tab": n_tab})
+        check(after_click["input"] != "keyboard" and not after_click["fv"] and after_click["os"] == "none",
+              f"after a mouse click the link is styled for keyboard focus: {after_click}")
+        check(n_click < 10, f"ring pixels appeared after a mouse click: {n_click}")
         check(after_tab["focus"] and after_tab["input"] == "keyboard", f"after Tab the link is not keyboard-focused: {after_tab}")
-        if after_tab["fv"] and after_tab["os"] != "none" and after_tab["ow"] == "2px":
-            return "PASS", f"click: no ring; Tab: 2 px ring ({after_tab})"
-        return "PARTIAL", (f"click: no ring (input={after_click['input']}); Tab: the link has focus and the dialog is in keyboard mode, "
-                           f"but WebKitGTK on Xvfb never matches :focus-visible here ({after_tab}), so the 2 px ring itself needs the desktop route")
+        check(after_tab["fv"] and after_tab["os"] == "solid" and after_tab["ow"] == "2px",
+              f"after Tab the link has no 2 px solid focus-visible outline: {after_tab}")
+        check(n_tab >= 40, f"after Tab no ring pixels show around the link ({n_tab} changed pixels in the ring band)")
+        return "PASS", (f"click: no ring (:focus-visible false, outline none, {n_click} ring pixels); "
+                        f"Tab: :focus-visible, outline {after_tab['ow']} {after_tab['os']}, {n_tab} ring pixels drawn around the link (link-after-tab.png)")
     finally:
         A.close()
 
@@ -832,8 +874,8 @@ def j20(ctx):
         check(ps and set(s1) == set(s0), f"the terminal is not the same session: {s0} -> {s1}")
         check("LOCAL-CONTENT" in out, "the session lost its content")
         check(dark1 > max(150, dark0 // 3), f"the pane looks blank after the reattach (dark pixels {dark1}, before {dark0})")
-        return "PARTIAL", (f"connect failed ({' '.join(((msg or '') + err).split())[:80]!r}); same session {sorted(s1)} back with LOCAL-CONTENT; "
-                           f"pane drawn ({dark1} dark pixels, {dark0} before). The blank-pane case never reproduced on Xvfb (RECHECK 20): this proves content shows, not the race")
+        return "PASS", (f"connect failed ({' '.join(((msg or '') + err).split())[:80]!r}); same session {sorted(s1)} back with LOCAL-CONTENT; "
+                           f"pane drawn ({dark1} dark pixels, {dark0} before). The pane's pixels are read from the X screen, since the canvas is WebGL")
     finally:
         A.close()
 

@@ -107,9 +107,22 @@ def drop_pid(name):
         save_state(st)
 
 
+def infra_env(**extra):
+    """The environment for the bed's own helpers (Xvfb, the buses, the window
+    manager, agent, stand-in): the caller's, without LD_LIBRARY_PATH. A build
+    env puts an unpacked Debian root's libraries there, and those can be older
+    than the system's own (dbus-daemon then refuses to start). Only the app, the
+    drivers, sshd and fish get the library path."""
+    e = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    e.update(extra)
+    return e
+
+
 def spawn(st, name, args, env=None, cwd=None):
     """Start a long-lived helper in its own session; record its pid."""
     LOGS.mkdir(parents=True, exist_ok=True)
+    if env is None:
+        env = infra_env()
     log = open(LOGS / f"{name}.log", "ab")
     p = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=env, cwd=cwd,
                          start_new_session=True)
@@ -155,7 +168,7 @@ def up_display(st):
         sys.exit("Xvfb did not come up; see logs/xvfb.log")
     # A session bus of our own: the app and the window manager talk on it,
     # never on someone else's.
-    p = subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address"],
+    p = subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address"], env=infra_env(),
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
     record(st, "dbus", p.pid)
     st["dbus"] = p.stdout.readline().decode().strip()
@@ -164,7 +177,7 @@ def up_display(st):
     if wm == "auto":
         wm = "openbox" if which("openbox") else ("xfwm4" if which("xfwm4") else "none")
     st["wm"] = wm
-    env = dict(os.environ, DISPLAY=DISPLAY, DBUS_SESSION_BUS_ADDRESS=st["dbus"])
+    env = infra_env(DISPLAY=DISPLAY, DBUS_SESSION_BUS_ADDRESS=st["dbus"])
     if wm == "openbox":
         spawn(st, "wm", ["openbox"], env=env)
     elif wm == "xfwm4":
@@ -390,11 +403,11 @@ def up_a11y(st):
         st["a11y"] = None
         save_state(st)
         return
-    p = subprocess.Popen(["dbus-daemon", f"--config-file={conf}", "--nofork", "--print-address"],
+    p = subprocess.Popen(["dbus-daemon", f"--config-file={conf}", "--nofork", "--print-address"], env=infra_env(),
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
     record(st, "a11y-bus", p.pid)
     addr = p.stdout.readline().decode().strip()
-    env = dict(os.environ, DISPLAY=DISPLAY, DBUS_SESSION_BUS_ADDRESS=st["dbus"], AT_SPI_BUS_ADDRESS=addr)
+    env = infra_env(DISPLAY=DISPLAY, DBUS_SESSION_BUS_ADDRESS=st["dbus"], AT_SPI_BUS_ADDRESS=addr)
     spawn(st, "a11y-registry", [str(reg)], env=env)
     st["a11y"] = {"address": addr, "typelib": typelib}
     save_state(st)
