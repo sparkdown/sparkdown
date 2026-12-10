@@ -47,6 +47,37 @@ jobs:
           esac
           python3 scripts/check-wording.py --base "$base" --head "$head" --skip-bots
 
+  commit-prefix:
+    name: Commit subjects (conventional type prefix)
+    # Every commit of a pull request, or of a push to main, never older history.
+    # Merge and bot commits are exempt, as in the wording job (scripts/check-commit-prefix.py).
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check commit subjects
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          case "$EVENT" in
+            pull_request) base="$PR_BASE"; head="$PR_HEAD" ;;
+            push)
+              base="$PUSH_BEFORE"; head="$PUSH_AFTER"
+              # A new branch or an unknown "before": check the pushed commit only.
+              if ! git cat-file -e "$base^{commit}" 2>/dev/null; then base="$head~1"; fi ;;
+            *) base="HEAD~1"; head="HEAD" ;;
+          esac
+          python3 scripts/check-commit-prefix.py --base "$base" --head "$head" --skip-bots
+
   no-aur:
     name: AUR publishing stays off
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
