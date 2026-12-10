@@ -55,7 +55,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-REPO="${SPARKDOWN_REPO:-sparkdown/sparkdown}"
+REPO="sparkdown/sparkdown"
 VERSION="${1:?usage: release.sh <version> [--notes <markdown>] [--manifest-only]}"
 shift
 NOTES=""
@@ -189,8 +189,15 @@ PY
 
 if [ "$MANIFEST_ONLY" -eq 1 ]; then
   # latest.json is the update channel: only a gated release commit gets one.
-  git fetch -q --tags origin
-  TAG_SHA=$(git rev-parse "v$VERSION^{commit}" 2>/dev/null) || { echo "error: no tag v$VERSION" >&2; exit 1; }
+  # The tag is read from the remote (what GitHub has), not from a local tag.
+  REMOTE_TAGS=$(git ls-remote origin "refs/tags/v$VERSION" "refs/tags/v$VERSION^{}") \
+    || { echo "error: could not read the tags at origin" >&2; exit 1; }
+  TAG_SHA=$(printf '%s\n' "$REMOTE_TAGS" | awk -v ref="refs/tags/v$VERSION" \
+    '$2 == (ref "^{}") {peeled = $1} $2 == ref {plain = $1} END {print (peeled != "" ? peeled : plain)}')
+  if ! [[ "$TAG_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "error: no tag v$VERSION at origin" >&2
+    exit 1
+  fi
   echo "==> Checking for a strict release-gate PASS on v$VERSION ($TAG_SHA)"
   python3 scripts/check-gate-pass.py "$TAG_SHA" || { echo "error: v$VERSION is not a gated commit; latest.json was not written" >&2; exit 1; }
   echo "==> Writing latest.json for v$VERSION from the release's .sig assets"

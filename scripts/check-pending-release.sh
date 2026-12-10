@@ -3,13 +3,13 @@
 # "pending-release" label (the release work queue).
 #
 # Usage: bash scripts/check-pending-release.sh
-# Env:   SPARKDOWN_REPO   owner/name (default sparkdown/sparkdown)
+# Repo:  sparkdown/sparkdown, fixed here (no environment variable changes it)
 #        needs gh with read access to issues and pull requests
 # Exit:  0 nothing open with the label; 1 something open (numbers are listed);
 #        2 the lookup failed (a failed lookup refuses too).
 set -uo pipefail
 
-REPO="${SPARKDOWN_REPO:-sparkdown/sparkdown}"
+REPO="sparkdown/sparkdown"
 LABEL="pending-release"
 
 issues=$(gh issue list --repo "$REPO" --label "$LABEL" --state open --limit 200 --json number --jq '.[].number') || {

@@ -3,8 +3,8 @@
 
 release.sh runs this before it builds, right before it tags, and before
 --manifest-only rewrites latest.json. Everything is read with gh api from
-sparkdown/sparkdown; the repository is fixed here (SPARKDOWN_REPO and any
---repo are not used), and nothing is run locally. All of these must hold:
+sparkdown/sparkdown; the repository is fixed here (no environment variable and no
+--repo option is read), and nothing is run locally. All of these must hold:
 
   1. The newest commit status with context release-gate/strict on <sha> is
      "success", it was created by github-actions[bot] (the workflow's
@@ -20,6 +20,9 @@ sparkdown/sparkdown; the repository is fixed here (SPARKDOWN_REPO and any
      "release gate PASS for <sha12>", evidence
      "commit <sha> ; tree <tree> ; run <run url> ; PASS", where <tree> is the
      commit's real tree (read from the API) and <run url> is the run above.
+
+  4. No tag named main exists in sparkdown/sparkdown. A dispatch whose ref is
+     a tag called main would otherwise report head_branch "main" too.
 
 Usage: scripts/check-gate-pass.py <40-char sha>
 Exit 0 when all hold, 1 when any does not, 2 on bad usage.
@@ -50,6 +53,16 @@ def gh_api(path, raw=False):
     return p.stdout if raw else json.loads(p.stdout)
 
 
+def ref_exists(path):
+    """True when gh api finds the ref, False on a 404, LookupError on any other failure."""
+    p = subprocess.run(["gh", "api", path], capture_output=True, text=True)
+    if p.returncode == 0:
+        return True
+    if "404" in p.stderr or "Not Found" in p.stderr:
+        return False
+    raise LookupError(f"gh api {path} failed: {p.stderr.strip()[:300]}")
+
+
 def ledger_rows(text):
     """Parse the ledger TSV into dicts (the header row names the columns)."""
     lines = [line for line in text.splitlines() if line]
@@ -61,6 +74,8 @@ def ledger_rows(text):
 
 def check(sha):
     """Return a list of problems (empty when the gate PASS is on record)."""
+    if ref_exists(f"repos/{REPO}/git/ref/tags/main"):
+        return ["a tag named main exists in " + REPO + "; a release run must come from the branch main"]
     statuses = gh_api(f"repos/{REPO}/commits/{sha}/statuses?per_page=100")
     strict = [s for s in statuses if s.get("context") == CONTEXT]
     if not strict:
