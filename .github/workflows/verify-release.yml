@@ -1,0 +1,79 @@
+# Checks a published release end to end: latest release, installers, .sig
+# files, SHA256SUMS, latest.json, the website and the Homebrew cask. See
+# scripts/verify-release.py and docs/verify-release.md.
+#
+# Runs when a release is published (the site and the tap are usually updated
+# a few minutes later, so it keeps re-checking for up to 40 minutes) and by
+# hand: Actions -> Verify release -> Run workflow, with a version.
+# The job fails, with one error annotation per mismatch, when anything is off.
+name: Verify release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.4.9)"
+        required: true
+        type: string
+      wait_minutes:
+        description: "Keep re-checking for up to this many minutes (0 = check once)"
+        required: false
+        default: "0"
+        type: string
+      optional_platforms:
+        description: "Platforms that may be missing from this release (macos, linux, windows; comma separated)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-release-${{ github.event.release.tag_name || inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify the published release
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      EVENT: ${{ github.event_name }}
+      RAW_VERSION: ${{ github.event.release.tag_name || inputs.version }}
+      WAIT_MINUTES: ${{ inputs.wait_minutes }}
+      OPTIONAL_PLATFORMS: ${{ inputs.optional_platforms }}
+    steps:
+      # The verifier is release tooling, so it always runs from the default
+      # branch, whichever commit the release tag points at.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Verify the release
+        run: |
+          set -euo pipefail
+          version="${RAW_VERSION#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::notice::'$RAW_VERSION' is not a release tag like v0.4.9; nothing to verify."
+            exit 0
+          fi
+          if [ "$EVENT" = "release" ]; then
+            wait_seconds=2400
+          else
+            [[ "${WAIT_MINUTES:-0}" =~ ^[0-9]+$ ]] || { echo "::error::wait_minutes must be a number"; exit 1; }
+            wait_seconds=$(( WAIT_MINUTES * 60 ))
+          fi
+          python3 scripts/verify-release.py "$version" \
+            --wait "$wait_seconds" --interval 60 \
+            --optional "${OPTIONAL_PLATFORMS// /}" \
+            --facts-out "$RUNNER_TEMP/facts.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: release-facts
+          path: ${{ runner.temp }}/facts.json
+          if-no-files-found: ignore
