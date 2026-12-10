@@ -374,13 +374,35 @@ class RustRepoTest(unittest.TestCase):
         self.assertIn("failing on the parent: saturates", out)
         self.assertIn("rust crate: PASSED", out)
 
-    def test_rust_test_that_does_not_compile_on_the_parent_counts_as_failing(self):
-        self.r.write("crate/src/lib.rs", self.lib("a + b", "\n    #[test]\n    fn doubles() { assert_eq!(double(2), 4); }\n",
-                                                  "pub fn double(a: i32) -> i32 { a * 2 }\n"))
+    DOUBLE_TEST = "\n    #[test]\n    fn doubles() { assert_eq!(double(2), 4); }\n"
+    DOUBLE_FN = "pub fn double(a: i32) -> i32 { a * 2 }\n"
+
+    def test_rust_test_that_only_fails_to_compile_on_the_parent_fails_the_check(self):
+        self.r.write("crate/src/lib.rs", self.lib("a + b", self.DOUBLE_TEST, self.DOUBLE_FN))
         self.r.commit("fix: add double")
         code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("rust crate: FAILED (does not compile)", out)
+        self.assertIn("no test runs and fails on the parent", out)
+
+    def test_compile_failure_next_to_a_test_that_runs_and_fails_passes(self):
+        # The Rust test does not compile on the parent, and a shell test in the same commit runs there and fails.
+        self.r.write("crate/src/lib.rs", self.lib("a + b", self.DOUBLE_TEST, self.DOUBLE_FN))
+        self.r.write("scripts/tests/t_double.sh", 'grep -q "pub fn double" crate/src/lib.rs\n')
+        self.r.commit("fix: add double, with a script check")
+        code, out = self.run_check()
         self.assertEqual(code, 0, out)
-        self.assertIn("does not compile", out)
+        self.assertIn("rust crate: FAILED (does not compile)", out)
+        self.assertIn("script scripts/tests/t_double.sh: FAILED", out)
+        self.assertIn("PASS  fails on the parent, passes on the fix", out)
+
+    def test_older_commit_with_only_a_compile_failure_keeps_the_earlier_rule(self):
+        self.r.write("crate/src/lib.rs", self.lib("a + b", self.DOUBLE_TEST, self.DOUBLE_FN))
+        old = self.r.commit("fix: add double")
+        code, out = self.r.check("--range", f"{self.base}..HEAD", "--run-failure-since", old,
+                                 env={"CARGO_TARGET_DIR": self.target})
+        self.assertEqual(code, 0, out)
+        self.assertIn("allowed for commits from before the run-failure rule", out)
 
     def test_rust_test_that_passes_on_the_parent_fails_the_check(self):
         self.r.write("crate/src/lib.rs", self.lib("a + b", "\n    #[test]\n    fn adds_zero() { assert_eq!(add(0, 0), 0); }\n"))
@@ -410,6 +432,14 @@ class VitestRepoTest(unittest.TestCase):
         code, out = self.r.check("--range", f"{self.base}..HEAD")
         self.assertEqual(code, 0, out)
         self.assertIn("failing on the parent: caps at 100", out)
+
+    def test_vitest_file_that_only_fails_to_load_on_the_parent_fails_the_check(self):
+        self.r.write("pkg/src/twice.ts", "export const twice = (a: number) => a * 2;\n")
+        self.r.write("pkg/src/twice.test.ts", "import { expect, test } from 'vitest';\nimport { twice } from './twice';\ntest('twice', () => expect(twice(2)).toBe(4));\n")
+        self.r.commit("fix: add twice")
+        code, out = self.r.check("--range", f"{self.base}..HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn("no test runs and fails on the parent", out)
 
     def test_vitest_test_that_passes_on_the_parent_fails_the_check(self):
         self.r.write("pkg/src/add.ts", "export const add = (a: number, b: number) => b + a;\n")

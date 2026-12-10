@@ -230,6 +230,26 @@ def eval_vitest(report, exit_code):
 COMPILE_ERR_RE = re.compile(r"^error(?:\[E\d+\])?:[^\n]*\n\s*--> (?:\S*/)?(?:src|tests)/", re.M)
 TEST_LINE_RE = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", re.M)
 
+# Fix commits that are not ancestors of this commit (main when the rule came
+# in) need at least one test that runs and fails on the parent. For them a Rust
+# test that does not compile there, or a test file that does not load, does not
+# count by itself. Older commits keep the earlier rule and are not rechecked.
+RUN_FAILURE_SINCE = "12a690156b1739b78bf522df6642f3c2ff97dd91"
+
+
+def cargo_ran_failures(output, names):
+    """Named tests that cargo ran and reported FAILED (a compile error runs nothing)."""
+    output = ANSI_RE.sub("", output)
+    return sorted({p.rsplit("::", 1)[-1] for p, res in TEST_LINE_RE.findall(output) if res == "FAILED"} & set(names))
+
+
+def vitest_ran_failures(report):
+    """Tests vitest ran and reported failed; a file that did not load is not one of them."""
+    if not isinstance(report, dict):
+        return []
+    return [a.get("fullName") or a.get("title") for r in report.get("testResults") or []
+            for a in r.get("assertionResults", []) if a.get("status") == "failed"]
+
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -393,7 +413,7 @@ class Runner:
                         data = json.load(f)
                 except ValueError:
                     pass
-            out.append((f"vitest {pkg or '.'}", *eval_vitest(data, code), log))
+            out.append((f"vitest {pkg or '.'}", *eval_vitest(data, code), log, bool(vitest_ran_failures(data))))
         for crate, c in sorted(tests.rust.items()):
             for path, text in (c["files"].items() if overlay else []):
                 with open(os.path.join(self.wt, path), "w") as f:
@@ -401,12 +421,12 @@ class Runner:
             names = sorted(set(c["names"]))
             code, output, log = self.run(["cargo", "test", "--locked", "--"] + names, os.path.join(self.wt, crate),
                                          {"CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_TERM_COLOR": "never"})
-            out.append((f"rust {crate}", *eval_cargo(output, code, names), log))
+            out.append((f"rust {crate}", *eval_cargo(output, code, names), log, bool(cargo_ran_failures(output, names))))
         for f in tests.scripts:
             argv = ["bash", f] if f.endswith(".sh") else [sys.executable, f]
             code, _, log = self.run(argv, self.wt)
             status = "passed" if code == 0 else ("error" if code in (126, 127) else "failed")
-            out.append((f"script {f}", status, [f] if status == "failed" else [], f"exit {code}", log))
+            out.append((f"script {f}", status, [f] if status == "failed" else [], f"exit {code}", log, status == "failed"))
         return out
 
 
@@ -421,6 +441,15 @@ def overlay_parent(runner, unit, tests):
 
 def short(sha):
     return sha[:9]
+
+
+def needs_run_failure(repo, sha, since):
+    """True unless sha is an ancestor of since (a commit from before the rule)."""
+    if not since:
+        return True
+    if subprocess.run(["git", "-C", repo, "cat-file", "-e", since + "^{commit}"], capture_output=True).returncode != 0:
+        return True
+    return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, since], capture_output=True).returncode != 0
 
 
 def check_unit(runner, unit, say):
@@ -447,7 +476,7 @@ def check_unit(runner, unit, say):
     except (RuntimeError, GitError) as e:
         say(f"   ERROR  {e}")
         return "error"
-    for name, status, failing, detail, log in parent:
+    for name, status, failing, detail, log, _ran in parent:
         say(f"   parent {short(unit.parent)}: {name}: {status.upper()} ({detail})" + (f" [{log}]" if status == "error" else ""))
         for f in failing[:8]:
             say(f"      failing on the parent: {f}")
@@ -460,6 +489,12 @@ def check_unit(runner, unit, say):
             return "error"
         say("   FAIL  the tests already pass on the parent, so they do not show the bug")
         return "fail"
+    if not any(x[5] for x in failed_on_parent):
+        if needs_run_failure(runner.repo, unit.sha, runner.run_failure_since):
+            say("   FAIL  no test runs and fails on the parent: a Rust test that does not compile there, or a test file"
+                " that does not load, does not count by itself. Add a test that runs on the parent and fails")
+            return "fail"
+        say("   note: only a compile or load failure on the parent; allowed for commits from before the run-failure rule")
     if fixes_test:
         # The named test must be one that fails on the parent: a test title, a Rust fn name or a test file.
         named = [f for x in failed_on_parent for f in x[2]]
@@ -476,7 +511,7 @@ def check_unit(runner, unit, say):
         say(f"   ERROR  {e}")
         return "error"
     verdict = "pass"
-    for name, status, failing, detail, log in fixed:
+    for name, status, failing, detail, log, _ran in fixed:
         say(f"   fix {short(unit.sha)}: {name}: {status.upper()} ({detail})" + (f" [{log}]" if status != "passed" else ""))
         for f in failing[:8]:
             say(f"      failing on the fix: {f}")
@@ -573,6 +608,9 @@ def main(argv):
     ap.add_argument("--plan", action="store_true", help="list the fix commits and their tests; run nothing")
     ap.add_argument("--workdir", default=os.environ.get("TMPDIR", "/tmp"), help="where the temporary worktree goes")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds per test run")
+    ap.add_argument("--run-failure-since", default=RUN_FAILURE_SINCE, metavar="SHA",
+                    help="fix commits that are not ancestors of SHA need a test that runs and fails on the parent "
+                         "(default: the commit the rule came in with; tests use their own)")
     args = ap.parse_args(argv)
     if not (args.range or args.since_last_tag or args.base_ref or args.commit):
         ap.error("give --range, --since-last-tag, --base-ref or --commit")
@@ -609,6 +647,7 @@ def main(argv):
         return 0
     try:
         runner = Runner(repo, args.workdir, args.timeout)
+        runner.run_failure_since = args.run_failure_since
     except (GitError, OSError) as e:
         say(f"ERROR  {e}")
         return 2
