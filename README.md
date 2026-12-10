@@ -245,7 +245,7 @@ Platform notes: [docs/omarchy.md](docs/omarchy.md) (Linux), [docs/windows.md](do
 
 | App | Size on macOS |
 | --- | --- |
-| SparkDown | ~4.4 MB DMG download (v0.4.1, Apple Silicon) |
+| SparkDown | ~4.4 MB DMG download (v0.4.9, Apple Silicon) |
 | Typora | ~80 MB installed (approximate) |
 | VS Code | ~300 MB installed (approximate) |
 
