@@ -13,6 +13,14 @@
 /scripts/check-release-versions.py @paulovitorjp
 /.github/workflows/release-gate.yml @paulovitorjp
 /.github/workflows/release-gate-ledger.yml @paulovitorjp
+/scripts/check-release-gate.sh @paulovitorjp
+/scripts/check-pending-release.sh @paulovitorjp
+/scripts/scan-secrets.py @paulovitorjp
+/scripts/ci-apt-install.sh @paulovitorjp
+/scripts/package-macos.sh @paulovitorjp
+/scripts/sign-macos-updater.sh @paulovitorjp
+/.github/workflows/rules.yml @paulovitorjp
+/.cursor/skills/verify-sparkdown/scripts/ @paulovitorjp
 
 # What the gate and the checker rely on: the fix-test rule, the ledger
 # scripts and file, the CI workflow that runs the rule, their tests, and this
