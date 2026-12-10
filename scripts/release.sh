@@ -17,11 +17,13 @@
 # The entry's date is the release date in America/Chicago; the script warns
 # when it is not today's date there.
 #
-# Steps: verify clean tree on main -> run the release gate (scripts/release-gate.sh
-# --release; any FAIL or PENDING stops here) -> load the updater signing key -> run full
-# test suite -> bump versions (tauri.conf.json, Cargo.toml, package.json) ->
-# build + package .dmg and the signed updater .app.tar.gz -> commit, tag
-# v<version>, push -> create GitHub release -> wait for the Linux workflow ->
+# Steps: verify clean tree on main, HEAD on origin/main -> check that a strict
+# release-gate PASS is on record for HEAD (scripts/check-gate-pass.py; the
+# gate itself runs in the Strict release gate workflow, never on the Mac) ->
+# load the updater signing key -> run full test suite -> check the versions
+# (already bumped on main) -> build + package .dmg and the signed updater
+# .app.tar.gz -> tag v<version> and push only the tag (scripts/release-tag.sh;
+# main is never pushed) -> create GitHub release -> wait for the Linux workflow ->
 # write + upload latest.json (the auto-update manifest).
 #
 # Updater signing key: TAURI_SIGNING_PRIVATE_KEY (key content) if set, else
@@ -185,6 +187,11 @@ PY
 }
 
 if [ "$MANIFEST_ONLY" -eq 1 ]; then
+  # latest.json is the update channel: only a gated release commit gets one.
+  git fetch -q --tags origin
+  TAG_SHA=$(git rev-parse "v$VERSION^{commit}" 2>/dev/null) || { echo "error: no tag v$VERSION" >&2; exit 1; }
+  echo "==> Checking for a strict release-gate PASS on v$VERSION ($TAG_SHA)"
+  python3 scripts/check-gate-pass.py "$TAG_SHA" || { echo "error: v$VERSION is not a gated commit; latest.json was not written" >&2; exit 1; }
   echo "==> Writing latest.json for v$VERSION from the release's .sig assets"
   publish_manifest
   exit 0
@@ -208,19 +215,36 @@ if git rev-parse "v$VERSION" >/dev/null 2>&1; then
   exit 1
 fi
 
-# The release gate runs before anything is built, signed, tagged or pushed:
-# scripts/release-gate.sh --release on this exact commit, from a fresh clone of
-# this checkout. Any FAIL or PENDING step stops the release here. The checks
-# below still run as before. GATE_ALLOW_PENDING is for local gate runs only.
+# The release gate does not run here: releases are cut on the Mac and the gate
+# is Linux only. A strict PASS must already be on record for this exact commit:
+# the Release gate workflow (.github/workflows/release-gate.yml) ran
+# scripts/release-gate.sh --release on it, posted the release-gate/strict
+# commit status and added the ledger row. scripts/check-gate-pass.py reads all
+# three with gh api. It runs here, before anything is built or signed, and
+# again right before the tag. The version bump must already be on main and
+# gated, so the tag goes on the gated commit itself. GATE_ALLOW_PENDING is for
+# local gate runs only.
 if [ -n "${GATE_ALLOW_PENDING:-}" ]; then
   echo "error: GATE_ALLOW_PENDING is set; it is for local gate runs only. Unset it to cut a release." >&2
   exit 1
 fi
 RELEASE_SHA=$(git rev-parse HEAD)
-RELEASE_GATE_WORK="${RELEASE_GATE_WORK:-$(mktemp -d)/sparkdown-gate-${RELEASE_SHA:0:7}}"
-echo "==> Running the release gate on $RELEASE_SHA (logs: $RELEASE_GATE_WORK/logs)"
-if ! SRC="$PWD" WORK="$RELEASE_GATE_WORK" bash scripts/release-gate.sh --release "$RELEASE_SHA"; then
-  echo "error: the release gate did not pass on $RELEASE_SHA; nothing was built, signed or tagged" >&2
+# The gated commit must be on main at GitHub (the workflow gates only commits of main).
+git fetch -q origin main
+if ! git merge-base --is-ancestor "$RELEASE_SHA" origin/main; then
+  echo "error: HEAD $RELEASE_SHA is not on origin/main; release a commit of main" >&2
+  exit 1
+fi
+CONF_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' src-tauri/tauri.conf.json)
+if [ "$CONF_VERSION" != "$VERSION" ]; then
+  echo "error: src-tauri/tauri.conf.json is at $CONF_VERSION, not $VERSION. Bump the versions on main," >&2
+  echo "       run the Release gate workflow on that commit, then run release.sh again from it." >&2
+  exit 1
+fi
+echo "==> Checking for a strict release-gate PASS on $RELEASE_SHA"
+if ! python3 scripts/check-gate-pass.py "$RELEASE_SHA"; then
+  echo "error: run the Release gate workflow on $RELEASE_SHA first:" >&2
+  echo "       gh workflow run release-gate.yml --repo sparkdown/sparkdown --ref main -f sha=$RELEASE_SHA" >&2
   exit 1
 fi
 
@@ -314,15 +338,15 @@ UPLOAD_DIR=$(mktemp -d)
 MAC_TGZ_LOCAL_SIZE=$(stat -f %z "$UPDATER_TGZ")
 cp "$UPDATER_TGZ" "$UPDATER_TGZ.sig" "$UPLOAD_DIR/"
 
-echo "==> Committing, tagging v$VERSION, pushing"
+echo "==> Tagging v$VERSION and pushing the tag"
 git add src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock \
         frontend/package.json frontend/package-lock.json
-# The versions may already be bumped (the 0.4.0 prep landed them on main):
-# then there is nothing to commit and the tag goes on HEAD.
-git diff --cached --quiet || git commit -m "Release v$VERSION"
-git tag "v$VERSION"
-git push
-git push origin "v$VERSION"
+# The versions were bumped on main before the gate ran, so there is nothing to
+# commit: the tag goes on the gated commit. release-tag.sh checks that nothing
+# is staged, that HEAD is still the gated commit and that the PASS is on record
+# (scripts/check-gate-pass.py, again), then pushes only the tag. main is never
+# pushed from here.
+bash scripts/release-tag.sh "$VERSION" "$RELEASE_SHA"
 
 echo "==> Creating GitHub release"
 ASSETS_MAC=("$DMG" "$UPLOAD_DIR/$MAC_TGZ_ASSET" "$UPLOAD_DIR/$MAC_TGZ_ASSET.sig")
@@ -353,17 +377,12 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
 done
 
 if [ "$LINUX_READY" -eq 1 ]; then
-  echo "==> Linux assets attached. Updating AUR PKGBUILD from the published .deb"
-  bash scripts/update-pkgbuild.sh "$VERSION"
-  if [ -n "$(git status --porcelain packaging/aur/sparkdown-bin/PKGBUILD)" ]; then
-    git add packaging/aur/sparkdown-bin/PKGBUILD
-    git commit -m "Update AUR PKGBUILD for v$VERSION"
-    git push
-  fi
+  # AUR publishing is off (docs/rules.md), and release.sh pushes nothing but
+  # the tag, so the PKGBUILD is not updated, committed or pushed here.
+  echo "==> Linux assets attached (AUR is off: PKGBUILD not updated)"
 else
   echo "WARNING: Linux .deb/.AppImage were not attached to v$VERSION within 20 minutes." >&2
-  echo "         Check the 'Linux package' workflow run, then once assets are up run:" >&2
-  echo "           bash scripts/update-pkgbuild.sh $VERSION && git commit -am 'Update AUR PKGBUILD for v$VERSION' && git push" >&2
+  echo "         Check the 'Linux package' workflow run." >&2
 fi
 
 # The Windows installer (+ .sig) comes from the Windows package workflow.

@@ -39,6 +39,32 @@ well formed; otherwise nothing is written. `--dry-run` prints the row and
 writes nothing. The script does not commit: commit the row with your change,
 or in a small ledger-only commit.
 
+## The release gate ledger (branch release-gate-ledger)
+
+Release-gate PASS rows do not go on main. The Strict release gate workflow
+(`.github/workflows/release-gate.yml`) appends them, with the same scripts
+and the same format, to `docs/release-ledger.tsv` on the branch
+`release-gate-ledger`, which holds only that file. Writing them on main moved
+main after the gate, so the release commit was no longer main's tip and
+`release.sh` could not push. Now main does not move, and `release.sh` pushes
+only the tag (`scripts/release-tag.sh`).
+
+- Only the workflow's ledger job writes the branch, after a release PASS: it
+  runs `ledger-append.py --file` and `ledger-check.py --branch
+  release-gate-ledger` (append-only against the branch at GitHub), then
+  pushes. The first row starts the branch with only the header.
+- A push to the branch by anything else starts the **Release gate ledger**
+  workflow, which fails and names the pusher (pushes made with the workflow's
+  GITHUB_TOKEN start no workflows, so a run of it means someone else pushed).
+- `scripts/check-gate-pass.py` reads the row from this branch and matches it
+  field by field (actor, decision, commit, tree, run URL, PASS). A row alone
+  never passes: the status must come from github-actions[bot] and point at a
+  successful dispatch run of the workflow on main for that exact commit.
+
+Other branches with "ledger" in the name, `release-ledger` and
+`release-ledger-v2`, are earlier work branches for this ledger (not merged
+into main, not ledger data). Nothing reads them; they were left in place.
+
 ## The pending-release queue
 
 The GitHub label `pending-release` is the work queue for the next release.

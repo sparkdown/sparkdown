@@ -174,6 +174,36 @@ class LedgerTest(unittest.TestCase):
         code, out = self.check(moved)
         self.assertEqual(code, 0, out)
 
+    def check_branch(self, branch="release-gate-ledger"):
+        p = subprocess.run([sys.executable, CHECK, "--branch", branch], cwd=self.dir, env=self.env,
+                           capture_output=True, text=True)
+        return p.returncode, p.stdout + p.stderr
+
+    def test_branch_mode_compares_with_the_fetched_branch(self):
+        pushed = self.base_with_ledger()
+        self.sh("git", "update-ref", "refs/remotes/origin/release-gate-ledger", pushed)
+        self.write(H + R1 + R2)
+        code, out = self.check_branch()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 line(s) added", out)
+        self.write(H + R2)
+        code, out = self.check_branch()
+        self.assertEqual(code, 1, out)
+        self.assertIn("line 2 changed or was removed", out)
+
+    def test_branch_mode_on_a_new_branch_checks_the_format(self):
+        self.write(H + R1)
+        code, out = self.check_branch()
+        self.assertEqual(code, 0, out)
+        self.assertIn("not on origin yet", out)
+        self.write(H + "2026-12-09\tx\ty\tz\n")
+        code, out = self.check_branch()
+        self.assertEqual(code, 1, out)
+
+    def test_base_or_branch_is_required(self):
+        p = subprocess.run([sys.executable, CHECK], cwd=self.dir, env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2, p.stderr)
+
     def test_append_adds_a_row_with_ct_date(self):
         self.base_with_ledger()
         code, out = self.append("--actor", "Sparky", "--decision", "ship it", "--evidence", "PR #1")

@@ -1,0 +1,8 @@
+{
+  "sha": "12a690156b1739b78bf522df6642f3c2ff97dd91",
+  "exit": 1,
+  "stderr": [
+    "no release-gate/strict status"
+  ],
+  "about": "the TEST proof run of PR #281 (pull_request): it posted only release-gate/proof, so the checker refuses"
+}

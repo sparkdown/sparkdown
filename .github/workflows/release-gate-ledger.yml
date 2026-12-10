@@ -1,0 +1,40 @@
+# The release-gate-ledger branch holds docs/release-ledger.tsv with the Strict
+# release gate workflow's PASS rows (see release-gate.yml). Only that
+# workflow's ledger job writes it, with GITHUB_TOKEN, and a push made with
+# GITHUB_TOKEN does not start workflows. So this workflow runs only when
+# something else pushed the branch: it fails, names the pusher, and checks the
+# ledger is still append-only. scripts/check-gate-pass.py does not take a row
+# on its own word either: the row must match a real successful run of
+# release-gate.yml and a github-actions[bot] status on the commit.
+name: Release gate ledger
+on:
+  push:
+    branches: [release-gate-ledger]
+permissions:
+  contents: read
+jobs:
+  check:
+    name: Ledger branch pushed outside the gate workflow
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the push
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          PUSHER: ${{ github.actor }}
+        run: |
+          set -uo pipefail
+          git fetch -q origin "+refs/heads/release-gate-ledger:refs/remotes/origin/release-gate-ledger"
+          git worktree add -q --detach "$RUNNER_TEMP/ledger" "$AFTER"
+          cd "$RUNNER_TEMP/ledger"
+          if [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            python3 "$GITHUB_WORKSPACE/scripts/ledger-check.py" --base "$BEFORE" --head "$AFTER"
+          fi
+          echo "::error::release-gate-ledger was pushed by $PUSHER, not by the Strict release gate workflow"
+          exit 1
