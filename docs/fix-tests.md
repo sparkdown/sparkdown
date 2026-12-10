@@ -21,6 +21,12 @@ merge base to its head.
 
 Other commits (`feat:`, `docs:`, plain sentences) are not checked.
 
+Every new commit's subject must start with a type (`fix:`, `feat:`, ...; see
+docs/rules.md and `scripts/check-commit-prefix.py`), so a fix says `fix:`. A
+fix from before that rule, or one filed under another type, is checked by
+naming it: `--commit SHA` (repeatable) checks that commit as a fix whatever
+its subject, and needs no range.
+
 ## What the check does
 
 For each fix commit it finds the tests the commit added or changed:
@@ -64,9 +70,10 @@ wording, packaging, a comment, a CI file.
   job in `.github/workflows/ci.yml`. It lists the fix commits first and only
   installs npm packages or the Tauri system packages when a fix commit needs
   them. A pull request without fix commits passes right away.
-- **The release gate:** `gate.sh` on the box runs
+- **The release gate:** `scripts/release-gate.sh` runs
   `check-fix-tests.py --since-last-tag` after the Rust tests, so every fix
-  commit since the last release tag is checked.
+  commit since the last release tag is checked. `scripts/release.sh` runs the
+  gate (`--release`) before anything is built, so a failure stops the release.
 - **By hand:**
 
       python3 scripts/check-fix-tests.py --since-last-tag

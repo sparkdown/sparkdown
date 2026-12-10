@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for the standing-rule checks (docs/rules.md):
-  scripts/check-wording.py + hooks, scripts/check-no-aur.py,
+  scripts/check-wording.py + hooks, scripts/check-commit-prefix.py, scripts/check-no-aur.py,
   scripts/scan-secrets.py, scripts/check-pending-release.sh and its use in
   scripts/release.sh. Each enforcer has pass and fail cases; fail cases check
   that the output is neutral (never the matched word).
@@ -179,6 +179,57 @@ class WordingRange(unittest.TestCase):
         git(self.d, "checkout", "-q", "main")
         commit(self.d, "Main work", {"m.txt": "m\n"})
         git(self.d, "merge", "-q", "--no-ff", "-m", "Merge " + T_WORD + " branch", "side")
+        p = self.check()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
+class CommitPrefix(unittest.TestCase):
+    def setUp(self):
+        self.d = new_repo()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        # Older history without a prefix: never checked.
+        self.base = commit(self.d, "Start without a prefix", {"a.txt": "a\n"})
+
+    def check(self, *extra):
+        head = git(self.d, "rev-parse", "HEAD")
+        return run([sys.executable, os.path.join(S, "check-commit-prefix.py"), "--base", self.base, "--head", head, *extra], cwd=self.d)
+
+    def subject(self, text):
+        return run([sys.executable, os.path.join(S, "check-commit-prefix.py"), "--subject", text]).returncode
+
+    def test_conventional_subjects_pass(self):
+        for s in ("fix: a", "feat: b", "chore: c", "docs: d", "test: e", "refactor: f", "ci: g", "build: h",
+                  "perf: i", "fix(editor): j", "feat!: k", "ci(rules)!: l"):
+            self.assertEqual(self.subject(s), 0, s)
+
+    def test_other_subjects_fail(self):
+        for s in ("Fix: a", "fix:b", "fix(): c", "fixes: d", "Add a thing", "perf : e", "fix!(x): f", "style: g", "fix: "):
+            self.assertEqual(self.subject(s), 1, s)
+
+    def test_only_the_range_is_checked(self):
+        commit(self.d, "feat: new thing", {"b.txt": "b\n"})
+        p = self.check()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_bad_commit_is_named_by_sha(self):
+        commit(self.d, "fix: fine", {"b.txt": "b\n"})
+        bad = commit(self.d, "Missing prefix", {"c.txt": "c\n"})
+        p = self.check()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("commit " + bad[:7] + ":", p.stdout)
+
+    def test_bot_commits_are_skipped_only_with_the_option(self):
+        commit(self.d, "Bump a package from 1 to 2", {"c.txt": "c\n"},
+               author=("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com"))
+        self.assertEqual(self.check().returncode, 1)
+        self.assertEqual(self.check("--skip-bots").returncode, 0)
+
+    def test_merge_commits_are_not_checked(self):
+        git(self.d, "checkout", "-q", "-b", "side")
+        commit(self.d, "fix: side work", {"s.txt": "s\n"})
+        git(self.d, "checkout", "-q", "main")
+        commit(self.d, "feat: main work", {"m.txt": "m\n"})
+        git(self.d, "merge", "-q", "--no-ff", "-m", "Merge branch side", "side")
         p = self.check()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 

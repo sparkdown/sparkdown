@@ -17,7 +17,8 @@
 # The entry's date is the release date in America/Chicago; the script warns
 # when it is not today's date there.
 #
-# Steps: verify clean tree on main -> load the updater signing key -> run full
+# Steps: verify clean tree on main -> run the release gate (scripts/release-gate.sh
+# --release; any FAIL or PENDING stops here) -> load the updater signing key -> run full
 # test suite -> bump versions (tauri.conf.json, Cargo.toml, package.json) ->
 # build + package .dmg and the signed updater .app.tar.gz -> commit, tag
 # v<version>, push -> create GitHub release -> wait for the Linux workflow ->
@@ -204,6 +205,22 @@ if [ -n "$(git status --porcelain)" ]; then
 fi
 if git rev-parse "v$VERSION" >/dev/null 2>&1; then
   echo "error: tag v$VERSION already exists" >&2
+  exit 1
+fi
+
+# The release gate runs before anything is built, signed, tagged or pushed:
+# scripts/release-gate.sh --release on this exact commit, from a fresh clone of
+# this checkout. Any FAIL or PENDING step stops the release here. The checks
+# below still run as before. GATE_ALLOW_PENDING is for local gate runs only.
+if [ -n "${GATE_ALLOW_PENDING:-}" ]; then
+  echo "error: GATE_ALLOW_PENDING is set; it is for local gate runs only. Unset it to cut a release." >&2
+  exit 1
+fi
+RELEASE_SHA=$(git rev-parse HEAD)
+RELEASE_GATE_WORK="${RELEASE_GATE_WORK:-$(mktemp -d)/sparkdown-gate-${RELEASE_SHA:0:7}}"
+echo "==> Running the release gate on $RELEASE_SHA (logs: $RELEASE_GATE_WORK/logs)"
+if ! SRC="$PWD" WORK="$RELEASE_GATE_WORK" bash scripts/release-gate.sh --release "$RELEASE_SHA"; then
+  echo "error: the release gate did not pass on $RELEASE_SHA; nothing was built, signed or tagged" >&2
   exit 1
 fi
 

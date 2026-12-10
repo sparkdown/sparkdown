@@ -1,0 +1,14 @@
+# The verify-sparkdown scenario set belongs to the PM (see its README). A
+# scenario change is its own PR, labelled "scenarios"; the Scenarios guard
+# workflow enforces that, and the release gate pins the set's hash.
+/.cursor/skills/verify-sparkdown/scenarios/ @paulovitorjp
+/scenarios/ @paulovitorjp
+/.github/workflows/scenarios-guard.yml @paulovitorjp
+
+# The release gate (it holds the scenario pin) and the release path.
+/scripts/release-gate.sh @paulovitorjp
+/scripts/release.sh @paulovitorjp
+/.github/workflows/linux-package.yml @paulovitorjp
+/.github/workflows/macos-package.yml @paulovitorjp
+/.github/workflows/windows-package.yml @paulovitorjp
+/.github/workflows/release-checksums.yml @paulovitorjp
