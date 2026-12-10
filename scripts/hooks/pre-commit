@@ -1,0 +1,4 @@
+#!/bin/bash
+# pre-commit hook: rejects CHANGELOG.md lines (added in this commit) that use a
+# term from the wording list. Install with: bash scripts/install-hooks.sh
+exec python3 "$(git rev-parse --show-toplevel)/scripts/check-wording.py" --staged-changelog

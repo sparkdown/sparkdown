@@ -1,0 +1,4 @@
+#!/bin/bash
+# commit-msg hook: rejects a message that uses a term from the wording list
+# (scripts/check-wording.py). Install with: bash scripts/install-hooks.sh
+exec python3 "$(git rev-parse --show-toplevel)/scripts/check-wording.py" --message-file "$1"

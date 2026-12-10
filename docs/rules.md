@@ -1,0 +1,63 @@
+# Rules and what enforces them
+
+Each standing rule below has a check you can run. A new check sits next to the
+older safeguard for the same job; nothing was removed. The last column names
+that older safeguard.
+
+| Rule | Enforcer | Runs | Verify | Older safeguard (kept) |
+|---|---|---|---|---|
+| Commit messages and CHANGELOG additions use neutral wording (no term from the wording list, no issue identifiers) | `scripts/check-wording.py`, hashes in `scripts/wording-hashes.txt`; hooks `scripts/hooks/commit-msg` and `scripts/hooks/pre-commit` (install: `bash scripts/install-hooks.sh`); CI job **Rules / Wording** | Locally on commit; in CI for every commit of a pull request and every push to main | `bash scripts/tests/rules.sh` (WordingMessage, WordingRange, WordingHooks); by hand: `python3 scripts/check-wording.py --message-file FILE` | `scripts/release-notes.py --check` still checks the CHANGELOG entry format in CI |
+| Fixes go straight to main | This table. No check asks for a pull request: the Rules jobs also run on a push to main, after the push, and only report. Branch settings are not changed. | On every push to main | Push a plain commit to main: the push is accepted and Rules / Wording runs on it | CI on push to main (`.github/workflows/ci.yml`) |
+| A bug-fix commit comes with a test that fails on its parent | `scripts/check-fix-tests.py` (docs/fix-tests.md) | CI job **Fix commits have a test that fails on the parent**; release gate step `fix-tests` | `bash scripts/tests/check-fix-tests.sh` | The existing test jobs in CI |
+| AUR publishing stays off | `scripts/check-no-aur.py`; CI job **Rules / AUR publishing stays off** | Every pull request and push to main | `python3 scripts/check-no-aur.py`; tests in NoAur (a publish step fails, the local PKGBUILD refresh and the makepkg test build pass) | The PKGBUILD in `packaging/aur/sparkdown-bin` is only updated in the repo by `scripts/update-pkgbuild.sh`; nothing uploads it |
+| Signing secrets are never printed | `scripts/scan-secrets.py`; workflow **Scan CI logs for signing secrets** (`.github/workflows/scan-logs.yml`) scans the logs of each finished run; gate step `secret-scan` scans the gate's own logs. A hit names the file and line only. | After every CI, E2E, package, checksum, Pages, verify and Rules run; at the end of each gate run | `bash scripts/tests/rules.sh` (SecretScan); by hand: `python3 scripts/scan-secrets.py <dir>` or the workflow with a run id | `scripts/release.sh` copies the updater key into a plain variable, unsets the exported name, and passes the key only to the signing build command; `scripts/check-updater-sig.py`; `persist-credentials: false` on checkouts |
+| One release, no piecemeal | `scripts/check-pending-release.sh`, called by `scripts/release.sh` before anything else (not for `--manifest-only`, which only refreshes `latest.json` of a release that exists); CI job **Rules / No open pending-release items** reports the same on a tag push | When a release is cut; on a tag push | `bash scripts/tests/rules.sh` (PendingRelease, including `release.sh` stopping before its branch check); label: `gh issue list --label pending-release --state open` | `scripts/release.sh` requires a clean tree on main and an unused tag; `scripts/check-release-gate.sh` |
+| The test-only e2e feature never ships | `scripts/check-release-gate.sh` | CI **Release gate** job; release gate steps | `bash scripts/check-release-gate.sh` | (this is the older check) |
+| A published release is checked end to end | `scripts/verify-release.py` (docs/verify-release.md) | Workflow **Verify release** | `bash scripts/tests/verify-release.sh` | workflow **Release checksums** (.github/workflows/release-checksums.yml) writes SHA256SUMS |
+| A job cancelled for lack of a runner is rerun | `scripts/ci-rerun-capacity.py` | Workflow **Rerun runner-capacity cancellations** | `bash scripts/tests/ci-rerun-capacity.sh` | Rerunning failed jobs by hand |
+
+## Wording list
+
+The list is stored as SHA-256 hashes of lowercase terms, so the terms are not
+written anywhere in the repo. A message is split into words (also at camelCase)
+and each word, and each pair of neighbouring words joined with `-`, is hashed and
+looked up. Decisions:
+
+- Whole words only. A different word that contains a listed one is not a hit,
+  and a listed word with an ending that makes a different word is not a hit
+  (the adverb of a listed adjective, for example).
+- Regular endings are covered for listed verbs and nouns that take them
+  (plural, past, -ing, -ion, -er). Short adjectives and acronyms are listed
+  exactly.
+- A hyphenated compound is split, so a compound that contains a listed word is
+  a hit. Reword it: say "guarded branch" instead of the hyphenated form, and
+  name the thing a policy allows instead.
+- One pair is allowed on purpose: the hyphenated phrase for a match that cares
+  about letter case.
+- An identifier is a listed prefix followed by digits (with or without `-`).
+  Pull request numbers such as `(#272)` are fine.
+- Commits by bots (name or address with `[bot]`) are skipped in CI: their text
+  is copied from upstream release notes.
+- Merge commits are skipped. Only lines added to CHANGELOG.md are checked.
+- The error says that a term from the list was used, and gives the commit or the
+  file and line. It never prints the term.
+
+Add a term:
+
+    printf %s TERM | python3 scripts/check-wording.py --hash [--exact]
+
+Paste the output under `[terms]` in `scripts/wording-hashes.txt`. Without `--exact` the
+output also covers regular endings.
+
+## Direct push to main
+
+The documented flow for a fix is a commit pushed to main. The Rules workflow
+runs on that push, so a wording problem shows up as a failed check on the
+commit, not as a refused push. The only thing that stops a push is a local hook
+on the machine that makes the commit (install it with `scripts/install-hooks.sh`).
+
+## Not enforced by this repo
+
+These live in how the agents work on the box, not in files here: merging is
+Sparky's call, no force-push, the org token is only used through `GH_TOKEN` or a
+credential helper, no signing keys on a command line, load caps for builds.
