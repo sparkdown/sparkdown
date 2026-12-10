@@ -116,6 +116,8 @@ jobs:
         run: bash scripts/tests/site-dmg-size.sh
       - name: Release verifier tests
         run: bash scripts/tests/verify-release.sh
+      - name: Runner-capacity rerun decision tests
+        run: bash scripts/tests/ci-rerun-capacity.sh
 
   rust:
     name: Rust (fmt, clippy, tests) — Linux

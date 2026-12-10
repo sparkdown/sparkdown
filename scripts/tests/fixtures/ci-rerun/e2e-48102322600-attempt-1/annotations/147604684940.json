@@ -1,0 +1,1 @@
+[{"path":".github","blob_href":"https://github.com/sparkdown/sparkdown/blob/6aa4cb7e66fc2507dbd6d0b1992b7e9722f079f3/.github","start_line":13,"start_column":null,"end_line":13,"end_column":null,"annotation_level":"failure","title":"","message":"src-tauri/target/release/sparkdown.exe contains the e2e-webdriver code path (SPARKDOWN_E2E_WEBVIEW2_ARGS)","raw_details":""}]
