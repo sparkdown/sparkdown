@@ -1,0 +1,92 @@
+name: Rules
+
+# The standing rules as checks (docs/rules.md has the rule-to-check table).
+#
+# Fixes go straight to main, so nothing here asks for a pull request: on a push
+# to main these jobs run after the push and only report. They are not a
+# precondition of pushing, and branch settings are not touched.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wording:
+    name: Wording (commit messages, CHANGELOG additions)
+    # Every commit of a pull request, or of a push to main, and the lines added
+    # to CHANGELOG.md. The failure text never repeats the term (scripts/check-wording.py).
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check commit messages and CHANGELOG additions
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          case "$EVENT" in
+            pull_request) base="$PR_BASE"; head="$PR_HEAD" ;;
+            push)
+              base="$PUSH_BEFORE"; head="$PUSH_AFTER"
+              # A new branch or an unknown "before": check the pushed commit only.
+              if ! git cat-file -e "$base^{commit}" 2>/dev/null; then base="$head~1"; fi ;;
+            *) base="HEAD~1"; head="HEAD" ;;
+          esac
+          python3 scripts/check-wording.py --base "$base" --head "$head" --skip-bots
+
+  no-aur:
+    name: AUR publishing stays off
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check-no-aur.py
+
+  rule-tests:
+    name: Tests for the rule checks
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: bash scripts/tests/rules.sh
+
+  pending-release:
+    name: No open pending-release items (tag push)
+    # A release tag is pushed by scripts/release.sh, which refuses first. This
+    # job reports the same check when a tag is pushed some other way.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refuse while pending-release items are open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPARKDOWN_REPO: ${{ github.repository }}
+        run: bash scripts/check-pending-release.sh

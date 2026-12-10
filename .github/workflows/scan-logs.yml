@@ -1,0 +1,62 @@
+name: Scan CI logs for signing secrets
+
+# After a workflow run finishes, download its logs and look for a private-key
+# header, a minisign / rsign secret key, or a TAURI_SIGNING_PRIVATE_KEY value
+# that is not masked (scripts/scan-secrets.py). The job fails when one is
+# found and names only the file and line, never the value. A job cannot read
+# its own log, so this runs as a separate workflow once the run is done.
+#
+# By hand: Actions -> this workflow -> Run workflow, with a run id.
+on:
+  workflow_run:
+    workflows:
+      - CI
+      - E2E (multi-window must-pass)
+      - Linux package
+      - macOS package
+      - Windows package
+      - Release checksums
+      - Pages
+      - Verify release
+      - Rules
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Workflow run id whose logs to scan
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  scan:
+    name: Scan the run's logs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # The scanner comes from the default branch, not from the run being scanned.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the logs and scan them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::run id must be a number"; exit 1
+          fi
+          zip="$RUNNER_TEMP/run-logs.zip"
+          if ! gh api "repos/$REPO/actions/runs/$RUN_ID/logs" > "$zip"; then
+            echo "::error::could not download the logs of run $RUN_ID"; exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/run-logs"
+          unzip -q "$zip" -d "$RUNNER_TEMP/run-logs"
+          echo "scanning $(find "$RUNNER_TEMP/run-logs" -type f | wc -l) log files of run $RUN_ID"
+          python3 scripts/scan-secrets.py "$RUNNER_TEMP/run-logs"
+          echo "no signing secret found in the logs of run $RUN_ID"
