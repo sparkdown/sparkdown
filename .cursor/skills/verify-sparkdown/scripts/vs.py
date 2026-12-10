@@ -558,12 +558,7 @@ class App:
         """Ctrl+backtick when no pane shows (the shortcut toggles the drawer)."""
         if not self.panes():
             self.key("ctrl", BACKTICK)
-            # A shortcut sent while the page is still loading is lost; if nothing
-            # shows, the drawer is still closed, so send it once more.
-            if not wait_for(lambda: self.panes(), 6):
-                self.say("no pane after the first Ctrl+backtick; sending it again")
-                self.key("ctrl", BACKTICK)
-        wait_for(lambda: self.panes(), 15, what="a terminal pane")
+        wait_for(lambda: self.panes(), 20, what="a terminal pane")
         time.sleep(1.5)
 
     def panes(self):

@@ -91,7 +91,7 @@ def fetch_debs():
     return True
 
 
-def fetch_node():
+def fetch_node(check_only=False):
     d = TOOLS / "node22"
     if (d / "bin/node").exists():
         return str(d)
@@ -99,6 +99,8 @@ def fetch_node():
     for c in (os.environ.get("VERIFY_NODE22"), "/workspace/tools/node-v%s-linux-x64" % NODE_VERSION):
         if c and (pathlib.Path(c) / "bin/node").exists():
             return c
+    if check_only:
+        return None
     url = f"https://nodejs.org/dist/v{NODE_VERSION}/node-v{NODE_VERSION}-linux-x64.tar.xz"
     print("bootstrap: downloading", url)
     TOOLS.mkdir(parents=True, exist_ok=True)
@@ -117,7 +119,7 @@ def fetch_node():
     return str(d) if (d / "bin/node").exists() else None
 
 
-def fish_wrapper(real):
+def fish_wrapper(real, check_only=False):
     """Debian's fish looks for its asset files in /usr/share/fish, which is
     not there (or is partial) when fish is only unpacked. A small wrapper runs
     it with the unpacked share dir mounted there (bubblewrap, no root) and its
@@ -125,10 +127,12 @@ def fish_wrapper(real):
     start prints an asset-files error and reads no user config."""
     share = ROOT / "usr/share/fish"
     w = TOOLS / "bin" / "fish"
+    if check_only:
+        return str(w) if w.exists() else None
     w.parent.mkdir(parents=True, exist_ok=True)
     bw = shutil.which("bwrap")
     lines = ["#!/bin/sh", f'export LD_LIBRARY_PATH="{LIB}:${{LD_LIBRARY_PATH:-}}"']
-    if bw and share.is_dir() and pathlib.Path("/usr/share/fish").is_dir():
+    if bw and share.is_dir():
         lines.append(f'exec "{bw}" --dev-bind / / --bind "{share}" /usr/share/fish "{real}" "$@"')
     else:
         lines.append(f'exec "{real}" "$@"')
@@ -137,7 +141,7 @@ def fish_wrapper(real):
     return str(w)
 
 
-def settings():
+def settings(check_only=False):
     env = {}
     sshd = which_all("sshd", "VERIFY_SSHD") or first_file(ROOT / "usr/sbin/sshd", "/usr/sbin/sshd")
     if sshd:
@@ -145,15 +149,17 @@ def settings():
         if str(ROOT) in sshd:
             env["VERIFY_SSHD_LIBS"] = str(LIB)
     fish = which_all("fish", "VERIFY_FISH") or first_file(ROOT / "usr/bin/fish")
+    fish_bin = fish
     if fish and str(ROOT) in fish:
-        fish = fish_wrapper(fish)
+        fish = fish_wrapper(fish, check_only=check_only)
     if fish:
         env["VERIFY_FISH"] = fish
-        if str(ROOT) in fish:
+        if fish_bin and str(ROOT) in fish_bin:
+            env["VERIFY_FISH_BIN"] = fish_bin
             env.setdefault("VERIFY_SSHD_LIBS", str(LIB))
     if (ROOT / "usr/libexec/at-spi2-registryd").exists():
         env["VERIFY_ATSPI_ROOT"] = str(ROOT)
-    node = fetch_node()
+    node = fetch_node(check_only=check_only)
     if node:
         env["VERIFY_NODE22"] = node
     wd = which_all("WebKitWebDriver", "VERIFY_WEBKIT_DRIVER") or first_file(
@@ -198,8 +204,9 @@ def check(env):
     rows.append(("sshd" + (f" (missing libs: {miss})" if miss else ""), bool(sshd) and not miss, "needs openssh-server (bootstrap fetches it)"))
     fish = env.get("VERIFY_FISH")
     if fish:
+        fish_bin = env.get("VERIFY_FISH_BIN") or fish
         e = dict(os.environ, LD_LIBRARY_PATH=libpath(env))
-        out = sh(["ldd", fish], env=e).stdout
+        out = sh(["ldd", fish_bin], env=e).stdout
         miss = ", ".join(sorted({l.split()[0] for l in out.splitlines() if "not found" in l}))
         rows.append(("fish" + (f" (missing libs: {miss})" if miss else ""), not miss, "fish journeys need its libraries"))
     rows.append(("accessibility bus tools (VERIFY_ATSPI_ROOT)", bool(env.get("VERIFY_ATSPI_ROOT")) or bool(first_file("/usr/libexec/at-spi2-registryd")),
@@ -219,7 +226,7 @@ def main():
     only_check = "--check" in sys.argv
     if not only_check:
         fetch_debs()
-    env = settings()
+    env = settings(check_only=only_check)
     if not only_check:
         write_env(env)
         print(f"bootstrap: wrote {TOOLS / 'env.json'} and env.sh")
