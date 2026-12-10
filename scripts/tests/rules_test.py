@@ -710,6 +710,15 @@ class ReleaseTag(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("HEAD is not", p.stderr)
 
+    def test_git_error_refuses(self):
+        # A git that cannot read the index must not look like a clean tree.
+        with open(os.path.join(self.mac, ".git", "index"), "wb") as f:
+            f.write(b"not an index")
+        p = self.tag()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("or git could not tell", p.stderr)
+        self.assertEqual(self.git(self.origin, "tag"), "")
+
     def test_staged_files_refuse(self):
         with open(os.path.join(self.mac, "x.txt"), "w") as f:
             f.write("x")
@@ -718,6 +727,7 @@ class ReleaseTag(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("tracked files are changed or staged", p.stderr)
         self.git(self.mac, "reset", "-q")
+        os.remove(os.path.join(self.mac, "x.txt"))
         with open(os.path.join(self.mac, "scripts", "release-tag.sh"), "a") as f:
             f.write("# edited\n")
         p = self.tag()
@@ -743,6 +753,11 @@ class ReleaseVersions(unittest.TestCase):
     def test_repo_versions_agree(self):
         p = self.check(self.version)
         self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_usage(self):
+        p = run([sys.executable, os.path.join(S, "check-release-versions.py")])
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("usage: scripts/check-release-versions.py <version>", p.stderr)
 
     def test_each_field_is_checked(self):
         p = self.check("99.0.0")
@@ -791,7 +806,9 @@ class ReleaseScriptGate(unittest.TestCase):
         self.assertIn('python3 scripts/check-release-versions.py "$VERSION"', self.code)
         self.assertLess(self.src.index("check-release-versions.py"), self.src.index("Loading the updater signing key"))
         build = self.src.index("bash scripts/package-macos.sh")
-        self.assertIn("--untracked-files=no", self.src[build:self.src.index("sign-macos-updater.sh")])
+        after_build = self.src[build:self.src.index("sign-macos-updater.sh")]
+        self.assertIn("! git diff --quiet || ! git diff --cached --quiet", after_build)
+        self.assertNotIn('[ -n "$(git status --porcelain', self.code)
 
     def test_aur_pkgbuild_is_not_committed_or_pushed(self):
         self.assertNotIn("update-pkgbuild.sh", self.code)

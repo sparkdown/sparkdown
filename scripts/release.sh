@@ -207,8 +207,8 @@ if [ "$BRANCH" != "main" ]; then
   echo "error: releases are cut from main (currently on '$BRANCH')" >&2
   exit 1
 fi
-if [ -n "$(git status --porcelain)" ]; then
-  echo "error: working tree not clean; commit or stash first" >&2
+if ! TREE_STATUS=$(git status --porcelain) || [ -n "$TREE_STATUS" ]; then
+  echo "error: working tree not clean (or git could not tell); commit or stash first" >&2
   exit 1
 fi
 if git rev-parse "v$VERSION" >/dev/null 2>&1; then
@@ -301,9 +301,9 @@ fi
 echo "==> Building release bundle"
 bash scripts/package-macos.sh
 # The build must not change tracked files: what was built is the gated commit.
-if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-  echo "error: the build changed tracked files; nothing was signed, tagged or pushed:" >&2
-  git status --short --untracked-files=no >&2
+if ! git diff --quiet || ! git diff --cached --quiet; then
+  echo "error: the build changed tracked files (or git could not tell); nothing was signed, tagged or pushed:" >&2
+  git status --short --untracked-files=no >&2 || true
   exit 1
 fi
 

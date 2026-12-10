@@ -12,9 +12,11 @@ if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
   echo "error: expected a full 40-character commit sha, got '$SHA'" >&2
   exit 2
 fi
-if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-  echo "error: tracked files are changed or staged after the gate ran; nothing was tagged or pushed" >&2
-  git status --short --untracked-files=no >&2
+# git diff --quiet exits 1 on a change and 128 on any error (index lock, not a
+# repository): both refuse.
+if ! git diff --quiet || ! git diff --cached --quiet; then
+  echo "error: tracked files are changed or staged after the gate ran (or git could not tell); nothing was tagged or pushed" >&2
+  git status --short --untracked-files=no >&2 || true
   exit 1
 fi
 if [ "$(git rev-parse HEAD)" != "$SHA" ]; then

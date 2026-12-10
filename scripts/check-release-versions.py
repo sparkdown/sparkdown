@@ -34,7 +34,7 @@ def found_versions(root):
 
 def main(argv):
     if not argv or len(argv) > 2:
-        print(__doc__.strip().splitlines()[-3], file=sys.stderr)
+        print("usage: scripts/check-release-versions.py <version> [repo dir, default .]", file=sys.stderr)
         return 2
     want, root = argv[0], argv[1] if len(argv) > 1 else "."
     bad = {k: v for k, v in found_versions(root).items() if v != want}
