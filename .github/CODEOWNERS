@@ -8,6 +8,8 @@
 # The release gate (it holds the scenario pin) and the release path.
 /scripts/release-gate.sh @paulovitorjp
 /scripts/release.sh @paulovitorjp
+/scripts/check-gate-pass.py @paulovitorjp
+/.github/workflows/release-gate.yml @paulovitorjp
 /.github/workflows/linux-package.yml @paulovitorjp
 /.github/workflows/macos-package.yml @paulovitorjp
 /.github/workflows/windows-package.yml @paulovitorjp

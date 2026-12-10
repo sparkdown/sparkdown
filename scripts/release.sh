@@ -17,8 +17,9 @@
 # The entry's date is the release date in America/Chicago; the script warns
 # when it is not today's date there.
 #
-# Steps: verify clean tree on main -> run the release gate (scripts/release-gate.sh
-# --release; any FAIL or PENDING stops here) -> load the updater signing key -> run full
+# Steps: verify clean tree on main -> check that a strict release-gate PASS is
+# on record for HEAD (scripts/check-gate-pass.py; the gate itself runs in the
+# Release gate workflow, never on the Mac) -> load the updater signing key -> run full
 # test suite -> bump versions (tauri.conf.json, Cargo.toml, package.json) ->
 # build + package .dmg and the signed updater .app.tar.gz -> commit, tag
 # v<version>, push -> create GitHub release -> wait for the Linux workflow ->
@@ -208,19 +209,30 @@ if git rev-parse "v$VERSION" >/dev/null 2>&1; then
   exit 1
 fi
 
-# The release gate runs before anything is built, signed, tagged or pushed:
-# scripts/release-gate.sh --release on this exact commit, from a fresh clone of
-# this checkout. Any FAIL or PENDING step stops the release here. The checks
-# below still run as before. GATE_ALLOW_PENDING is for local gate runs only.
+# The release gate does not run here: releases are cut on the Mac and the gate
+# is Linux only. A strict PASS must already be on record for this exact commit:
+# the Release gate workflow (.github/workflows/release-gate.yml) ran
+# scripts/release-gate.sh --release on it, posted the release-gate/strict
+# commit status and added the ledger row. scripts/check-gate-pass.py reads all
+# three with gh api. It runs here, before anything is built or signed, and
+# again right before the tag. The version bump must already be on main and
+# gated, so the tag goes on the gated commit itself. GATE_ALLOW_PENDING is for
+# local gate runs only.
 if [ -n "${GATE_ALLOW_PENDING:-}" ]; then
   echo "error: GATE_ALLOW_PENDING is set; it is for local gate runs only. Unset it to cut a release." >&2
   exit 1
 fi
 RELEASE_SHA=$(git rev-parse HEAD)
-RELEASE_GATE_WORK="${RELEASE_GATE_WORK:-$(mktemp -d)/sparkdown-gate-${RELEASE_SHA:0:7}}"
-echo "==> Running the release gate on $RELEASE_SHA (logs: $RELEASE_GATE_WORK/logs)"
-if ! SRC="$PWD" WORK="$RELEASE_GATE_WORK" bash scripts/release-gate.sh --release "$RELEASE_SHA"; then
-  echo "error: the release gate did not pass on $RELEASE_SHA; nothing was built, signed or tagged" >&2
+CONF_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' src-tauri/tauri.conf.json)
+if [ "$CONF_VERSION" != "$VERSION" ]; then
+  echo "error: src-tauri/tauri.conf.json is at $CONF_VERSION, not $VERSION. Bump the versions on main," >&2
+  echo "       run the Release gate workflow on that commit, then run release.sh again from it." >&2
+  exit 1
+fi
+echo "==> Checking for a strict release-gate PASS on $RELEASE_SHA"
+if ! python3 scripts/check-gate-pass.py "$RELEASE_SHA"; then
+  echo "error: run the Release gate workflow on $RELEASE_SHA first:" >&2
+  echo "       gh workflow run release-gate.yml --repo $REPO --ref main -f sha=$RELEASE_SHA" >&2
   exit 1
 fi
 
@@ -317,9 +329,18 @@ cp "$UPDATER_TGZ" "$UPDATER_TGZ.sig" "$UPLOAD_DIR/"
 echo "==> Committing, tagging v$VERSION, pushing"
 git add src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock \
         frontend/package.json frontend/package-lock.json
-# The versions may already be bumped (the 0.4.0 prep landed them on main):
-# then there is nothing to commit and the tag goes on HEAD.
-git diff --cached --quiet || git commit -m "Release v$VERSION"
+# The versions were bumped on main before the gate ran, so there is nothing to
+# commit: the tag goes on the gated commit. Anything else stops here.
+if ! git diff --cached --quiet; then
+  echo "error: the version bump changed files after the gate ran; nothing was tagged or pushed" >&2
+  git diff --cached --stat >&2
+  exit 1
+fi
+if [ "$(git rev-parse HEAD)" != "$RELEASE_SHA" ]; then
+  echo "error: HEAD moved from $RELEASE_SHA during the release; nothing was tagged or pushed" >&2
+  exit 1
+fi
+python3 scripts/check-gate-pass.py "$RELEASE_SHA" || { echo "error: no strict release-gate PASS for $RELEASE_SHA; nothing was tagged or pushed" >&2; exit 1; }
 git tag "v$VERSION"
 git push
 git push origin "v$VERSION"

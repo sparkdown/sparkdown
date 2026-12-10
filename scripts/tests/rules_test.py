@@ -447,5 +447,127 @@ class PendingRelease(unittest.TestCase):
         self.assertEqual(git(d, "tag", "--list"), "", "no tag was made")
 
 
+GH_API_STUB = """#!/usr/bin/env python3
+# stand-in for gh api: serves FAKE_GH/statuses.json, run.json and ledger.tsv
+import os, sys
+path = sys.argv[-1]
+d = os.environ["FAKE_GH"]
+name = "statuses.json" if "/statuses" in path else "run.json" if "/actions/runs/" in path else "ledger.tsv" if "/contents/" in path else None
+if name is None or not os.path.exists(os.path.join(d, name)):
+    sys.stderr.write("HTTP 404: " + path + "\\n")
+    sys.exit(1)
+sys.stdout.write(open(os.path.join(d, name)).read())
+"""
+
+
+class GatePass(unittest.TestCase):
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+    RUN = "https://github.com/sparkdown/sparkdown/actions/runs/42"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="gh-api-stub-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        path = os.path.join(self.dir, "gh")
+        with open(path, "w") as f:
+            f.write(GH_API_STUB)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+        self.env = {"PATH": self.dir + os.pathsep + os.environ["PATH"], "FAKE_GH": self.dir, "SPARKDOWN_REPO": "sparkdown/sparkdown"}
+        self.put(statuses=[{"id": 2, "context": "release-gate/strict", "state": "success", "target_url": self.RUN,
+                            "updated_at": "2026-12-10T05:00:00Z"},
+                           {"id": 1, "context": "release-gate/strict", "state": "failure", "target_url": self.RUN,
+                            "updated_at": "2026-12-10T04:00:00Z"}],
+                 run={"path": ".github/workflows/release-gate.yml", "event": "workflow_dispatch", "head_branch": "main",
+                      "status": "completed", "conclusion": "success", "display_title": "Release gate " + self.SHA},
+                 ledger=self.row())
+
+    def row(self, evidence=None):
+        evidence = evidence or "commit %s ; tree %s ; run %s ; PASS" % (self.SHA, "f" * 40, self.RUN)
+        return "date\tactor\tdecision\tevidence\n2026-12-09T23:00:00-06:00\tRelease gate workflow\trelease gate PASS for %s\t%s\n" % (self.SHA[:12], evidence)
+
+    def put(self, statuses=None, run=None, ledger=None):
+        import json
+        for name, value in (("statuses.json", statuses), ("run.json", run)):
+            if value is not None:
+                with open(os.path.join(self.dir, name), "w") as f:
+                    json.dump(value, f)
+        if ledger is not None:
+            with open(os.path.join(self.dir, "ledger.tsv"), "w") as f:
+                f.write(ledger)
+
+    def check(self, sha=None):
+        return run([sys.executable, os.path.join(S, "check-gate-pass.py"), sha or self.SHA], env=dict(os.environ, **self.env))
+
+    def test_pass_on_record(self):
+        p = self.check()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("ok: strict release-gate PASS on record", p.stdout)
+
+    def test_no_status_refuses(self):
+        self.put(statuses=[{"id": 1, "context": "release-gate/proof", "state": "success", "target_url": self.RUN}])
+        p = self.check()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("no release-gate/strict status", p.stderr)
+
+    def test_newest_status_wins(self):
+        self.put(statuses=[{"id": 3, "context": "release-gate/strict", "state": "failure", "target_url": self.RUN,
+                            "updated_at": "2026-12-10T06:00:00Z", "description": "FAIL: cargo-test"},
+                           {"id": 2, "context": "release-gate/strict", "state": "success", "target_url": self.RUN,
+                            "updated_at": "2026-12-10T05:00:00Z"}])
+        p = self.check()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("'failure'", p.stderr)
+
+    def test_status_must_point_at_this_repos_run(self):
+        self.put(statuses=[{"id": 1, "context": "release-gate/strict", "state": "success", "target_url": "https://example.com/x"}])
+        self.assertEqual(self.check().returncode, 1)
+
+    def test_run_must_be_the_dispatched_gate_on_main_for_this_sha(self):
+        base = {"path": ".github/workflows/release-gate.yml", "event": "workflow_dispatch", "head_branch": "main",
+                "status": "completed", "conclusion": "success", "display_title": "Release gate " + self.SHA}
+        for key, value in (("path", ".github/workflows/other.yml"), ("event", "pull_request"), ("head_branch", "topic"),
+                           ("conclusion", "failure"), ("display_title", "Release gate " + "1" * 40)):
+            self.put(run=dict(base, **{key: value}))
+            p = self.check()
+            self.assertEqual(p.returncode, 1, key)
+            self.assertIn(key + " is", p.stderr, key)
+
+    def test_ledger_row_needed(self):
+        for ledger in ("date\tactor\tdecision\tevidence\n",
+                       self.row("commit %s ; run %s ; FAIL" % (self.SHA, self.RUN)),
+                       self.row("commit %s ; run %s/x ; PASS" % (self.SHA, self.RUN[:-2] + "43")),
+                       self.row("TEST commit %s ; run %s ; PASS" % (self.SHA, self.RUN))):
+            self.put(ledger=ledger)
+            p = self.check()
+            self.assertEqual(p.returncode, 1, ledger)
+            self.assertIn("no row 'release gate PASS for", p.stderr)
+
+    def test_short_sha_is_refused(self):
+        self.assertEqual(self.check("0123456").returncode, 2)
+
+    def test_gh_failure_refuses(self):
+        os.remove(os.path.join(self.dir, "run.json"))
+        p = self.check()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("gh api", p.stderr)
+
+
+class ReleaseScriptGate(unittest.TestCase):
+    """release.sh never runs the Linux gate; it checks the recorded PASS before building and again before tagging."""
+
+    def setUp(self):
+        with open(os.path.join(S, "release.sh")) as f:
+            self.src = f.read()
+
+    def test_no_local_gate_run(self):
+        self.assertNotIn("bash scripts/release-gate.sh", self.src)
+
+    def test_gate_pass_checked_before_the_key_and_before_the_tag(self):
+        checks = [i for i in range(len(self.src)) if self.src.startswith("scripts/check-gate-pass.py", i)]
+        self.assertGreaterEqual(len(checks), 2)
+        self.assertLess(checks[0], self.src.index("Loading the updater signing key"))
+        tag = self.src.index('git tag "v$VERSION"')
+        self.assertTrue(any(self.src.index("Committing, tagging") < c < tag for c in checks))
+
+
 if __name__ == "__main__":
     unittest.main()

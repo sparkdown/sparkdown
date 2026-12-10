@@ -43,15 +43,29 @@ Then, in a temporary git worktree (your checkout is not touched):
    are taken from the fix commit; for Rust only the hunks inside test code
    (`#[cfg(test)]` modules and `#[test]` fns, or a `tests/` directory) are
    applied, so the fix itself is not;
-2. run them: **at least one must fail**. A Rust test that does not compile on
-   the parent (it uses the API the fix adds) counts as failing;
+2. run them: **at least one must run and fail**. The check reads this from
+   the runners' output, not from exit codes alone: for cargo, a test the
+   harness ran and reported `FAILED` (`test <name> ... FAILED`); for vitest,
+   a test the JSON report lists as `failed`; for a script test, a nonzero
+   exit. A Rust test that does not compile on the parent (it uses the API the
+   fix adds), or a vitest file that does not load, does not count by itself.
+   It is fine next to a test that runs and fails, for example a vitest or
+   script test in the same commit, or a Rust test in another crate;
 3. check out the fix commit and run them again: **all must pass**.
 
 The check fails when a fix commit changes no test, when every test already
-passes on the parent, or when a test fails on the fix commit. It reports the
+passes on the parent, when the only failures on the parent are compile or load
+failures (`no test runs and fails on the parent`), or when a test fails on
+the fix commit. It reports the
 test names that fail on the parent. A run that gives no verdict (for example a
 missing tool, or a Rust test name that did not run) is reported as an error,
 exit status 2, and also fails the job.
+
+The run-and-fail rule applies to fix commits that are not ancestors of
+`12a690156b1739b78bf522df6642f3c2ff97dd91` (main when the rule came in,
+`RUN_FAILURE_SINCE` in the script). Older commits are not rechecked: for them a
+compile-only failure on the parent still counts, and the run prints a note
+saying so. `--run-failure-since <sha>` moves the cutoff (the tests use it).
 
 A vitest file runs as a whole: one failing test in a changed file is enough on
 the parent. Rust tests are chosen by name, so keep names unique.
@@ -72,8 +86,11 @@ wording, packaging, a comment, a CI file.
   them. A pull request without fix commits passes right away.
 - **The release gate:** `scripts/release-gate.sh` runs
   `check-fix-tests.py --since-last-tag` after the Rust tests, so every fix
-  commit since the last release tag is checked. `scripts/release.sh` runs the
-  gate (`--release`) before anything is built, so a failure stops the release.
+  commit since the last release tag is checked. The gate runs in the
+  **Strict release gate** workflow (`.github/workflows/release-gate.yml`) on
+  the commit to release; `scripts/release.sh` refuses to build or tag without
+  its recorded PASS (`scripts/check-gate-pass.py`), so a failure stops the
+  release.
 - **By hand:**
 
       python3 scripts/check-fix-tests.py --since-last-tag
