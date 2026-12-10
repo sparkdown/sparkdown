@@ -1,0 +1,7 @@
+#!/bin/bash
+# Tests for scripts/check-fix-tests.py: commit classification, Rust test
+# discovery, the parent overlay, and end-to-end runs on small git repositories.
+# Run: bash scripts/tests/check-fix-tests.sh
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+exec python3 scripts/tests/check_fix_tests_test.py "$@"

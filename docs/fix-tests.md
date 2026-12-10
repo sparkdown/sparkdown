@@ -1,0 +1,84 @@
+# Fix commits come with a test
+
+Every bug-fix commit must add or change a test that **fails on the commit's
+parent and passes on the commit**. The test is what shows the cause was found:
+a fix whose test already passes before the fix, or that has no test, is not
+shown to fix anything. `scripts/check-fix-tests.py` checks this.
+
+## What counts as a bug fix
+
+A non-merge commit is a fix when any of these is true:
+
+- its subject starts with `fix:` or `fix(scope):` (also `fix!:`), any case;
+- its message has a `Fixes-Test: <name>` trailer. This marks the commit as a
+  fix and names the test; the name (a test title, a Rust test name, or a test
+  file) must be one of the tests that fail on the parent;
+- it is named on the command line with `--commit SHA`.
+
+Pull requests are squash-merged, so the pull request title counts too: when it
+starts with `fix:`, the whole pull request is checked as one change, from the
+merge base to its head.
+
+Other commits (`feat:`, `docs:`, plain sentences) are not checked.
+
+## What the check does
+
+For each fix commit it finds the tests the commit added or changed:
+
+| Kind | Found as | Run as |
+|---|---|---|
+| vitest | `*.test.ts`, `*.spec.ts` (and tsx/js) in a directory with a `package.json` | `vitest run --maxWorkers=2` on those files |
+| Rust | `#[test]` fns that are new or whose body changed | `cargo test --locked -- <names>` |
+| script | `scripts/tests/*.sh` and `scripts/tests/*.py` | `bash` / `python3` on the file |
+
+Then, in a temporary git worktree (your checkout is not touched):
+
+1. check out the parent and apply the new tests: vitest and script test files
+   are taken from the fix commit; for Rust only the hunks inside test code
+   (`#[cfg(test)]` modules and `#[test]` fns, or a `tests/` directory) are
+   applied, so the fix itself is not;
+2. run them: **at least one must fail**. A Rust test that does not compile on
+   the parent (it uses the API the fix adds) counts as failing;
+3. check out the fix commit and run them again: **all must pass**.
+
+The check fails when a fix commit changes no test, when every test already
+passes on the parent, or when a test fails on the fix commit. It reports the
+test names that fail on the parent. A run that gives no verdict (for example a
+missing tool, or a Rust test name that did not run) is reported as an error,
+exit status 2, and also fails the job.
+
+A vitest file runs as a whole: one failing test in a changed file is enough on
+the parent. Rust tests are chosen by name, so keep names unique.
+
+## Opting out
+
+`No-Test-Reason: <text>` in the commit message (or, for a pull request checked
+as one change, in the pull request description) skips the check for that
+commit. The text is required, and the run prints `NO-TEST OPT-OUT` with the
+reason and a warning annotation in CI. Use it for fixes a test cannot show:
+wording, packaging, a comment, a CI file.
+
+## Where it runs
+
+- **Pull requests:** the `Fix commits have a test that fails on the parent`
+  job in `.github/workflows/ci.yml`. It lists the fix commits first and only
+  installs npm packages or the Tauri system packages when a fix commit needs
+  them. A pull request without fix commits passes right away.
+- **The release gate:** `gate.sh` on the box runs
+  `check-fix-tests.py --since-last-tag` after the Rust tests, so every fix
+  commit since the last release tag is checked.
+- **By hand:**
+
+      python3 scripts/check-fix-tests.py --since-last-tag
+      python3 scripts/check-fix-tests.py --range v0.4.8..v0.4.9
+      python3 scripts/check-fix-tests.py --commit 6aa4cb7      # treat one commit as a fix
+      python3 scripts/check-fix-tests.py --since-last-tag --plan   # list only
+
+  Run `npm ci` in `frontend/` first. Cargo uses `CARGO_TARGET_DIR` when it
+  is set, `CARGO_BUILD_JOBS` defaults to 2, and every test run starts with
+  `nice -n 19`.
+
+Exit status: 0 pass, 1 a fix commit failed the check, 2 no verdict.
+
+`bash scripts/tests/check-fix-tests.sh` runs the tests for the script: shell,
+Rust and vitest fixtures in throwaway git repositories.

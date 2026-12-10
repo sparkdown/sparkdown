@@ -1,0 +1,619 @@
+#!/usr/bin/env python3
+"""Root-cause check: a bug-fix commit must come with a test that fails without the fix.
+
+    check-fix-tests.py [--range BASE..HEAD | --since-last-tag | --base-ref REF]
+                       [--head REV] [--commit SHA ...] [--pr-title TEXT]
+                       [--pr-body-file FILE] [--plan] [--workdir DIR]
+                       [--timeout SECONDS]
+
+What counts as a bug fix, how the check works and the opt-out are in
+docs/fix-tests.md. In short, a non-merge commit is a fix when its subject
+starts with "fix:" / "fix(scope):", or it carries a "Fixes-Test: <test>"
+trailer, or it is named with --commit. For each fix commit the check:
+
+  1. finds the tests the commit added or changed: vitest files (*.test.ts and
+     friends), Rust #[test] fns, and shell or Python tests under scripts/tests;
+  2. runs just those tests on the parent commit with the new tests applied:
+     at least one must fail (a Rust test that does not compile there counts);
+  3. runs them on the fix commit: all must pass.
+
+It fails when a fix commit has no test change, when its tests already pass on
+the parent, or when they fail on the fix. A "No-Test-Reason: <text>" trailer
+skips the check for that commit and is logged loudly.
+
+Exit status: 0 pass, 1 a fix commit failed the check, 2 the check could not
+run (missing tool, bad arguments, a run that gave no verdict).
+
+The work happens in a temporary git worktree; the repository checkout is not
+touched. Cargo uses CARGO_TARGET_DIR if set, CARGO_BUILD_JOBS defaults to 2,
+vitest runs with --maxWorkers=2, and every test run is started with nice -n 19.
+"""
+import argparse
+import atexit
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+
+FIX_SUBJECT_RE = re.compile(r"^fix(\([^)]*\))?!?:\s*\S", re.I)
+TS_TEST_RE = re.compile(r"\.(test|spec)\.[cm]?[jt]sx?$")
+SCRIPT_TEST_RE = re.compile(r"^scripts/tests/[^/]+\.(sh|py)$")
+
+
+def trailer(message, name):
+    """Value of a "Name: value" trailer line (a leading bullet or quote mark is fine), or None."""
+    m = re.search(r"^[\s*>-]*" + re.escape(name) + r":[ \t]*(.*?)[ \t]*$", message, re.I | re.M)
+    return m.group(1) if m else None
+
+
+def classify(message, forced=False):
+    """Return (is_fix, why, fixes_test, no_test_reason)."""
+    subject = message.splitlines()[0] if message.strip() else ""
+    fixes_test = trailer(message, "Fixes-Test")
+    reason = trailer(message, "No-Test-Reason")
+    if forced:
+        why = "named with --commit"
+    elif FIX_SUBJECT_RE.match(subject):
+        why = "subject starts with fix:"
+    elif fixes_test is not None:
+        why = "has a Fixes-Test trailer"
+    else:
+        return False, "not a fix", fixes_test, reason
+    return True, why, fixes_test, reason
+
+
+# ------------------------------------------------------------------ git
+
+class GitError(Exception):
+    pass
+
+
+def git(repo, *args, check=True):
+    p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise GitError(f"git {' '.join(args)}: {p.stderr.strip() or p.stdout.strip()}")
+    return p.stdout
+
+
+def show(repo, rev, path):
+    p = subprocess.run(["git", "-C", repo, "show", f"{rev}:{path}"], capture_output=True, text=True)
+    return p.stdout if p.returncode == 0 else None
+
+
+# -------------------------------------------------- Rust test discovery
+
+def rust_mask(src):
+    """The source with comments and string/char literal contents blanked (same length, same newlines)."""
+    out, i, n = list(src), 0, len(src)
+
+    def blank(a, b):
+        for k in range(a, b):
+            if out[k] != "\n":
+                out[k] = " "
+
+    while i < n:
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+        elif src.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if src.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif src.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            blank(i, j)
+            i = j
+        else:
+            m = re.compile(r'b?r(#*)"').match(src, i) if (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")) else None
+            if m:
+                end = src.find('"' + m.group(1), m.end())
+                j = n if end < 0 else end + 1 + len(m.group(1))
+                blank(i, j)
+                i = j
+            elif src[i] == '"':
+                j = i + 1
+                while j < n and src[j] != '"':
+                    j += 2 if src[j] == "\\" else 1
+                blank(i, min(j + 1, n))
+                i = j + 1
+            elif src[i] == "'":
+                m = re.compile(r"'(\\.[^']*|[^\\'])'").match(src, i)
+                if m:
+                    blank(i, m.end())
+                    i = m.end()
+                else:
+                    i += 1  # a lifetime
+            else:
+                i += 1
+    return "".join(out)
+
+
+def match_brace(masked, open_idx):
+    depth = 0
+    for k in range(open_idx, len(masked)):
+        if masked[k] == "{":
+            depth += 1
+        elif masked[k] == "}":
+            depth -= 1
+            if depth == 0:
+                return k
+    return -1
+
+
+ATTRS = r"(?:\s*#\[[^\]]*\])*\s*"
+TEST_FN_RE = re.compile(r"#\[\s*test\s*\]" + ATTRS + r"(?:pub\s+)?(?:async\s+)?fn\s+(\w+)")
+CFG_TEST_MOD_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]" + ATTRS + r"(?:pub\s+)?mod\s+\w+\s*\{")
+
+
+def rust_tests(src):
+    """Return (test_fns {name: text}, test_regions [(first_line, last_line)])."""
+    masked = rust_mask(src)
+    fns, regions = {}, []
+
+    def lines(a, b):
+        return src.count("\n", 0, a) + 1, src.count("\n", 0, b) + 1
+
+    for m in CFG_TEST_MOD_RE.finditer(masked):
+        end = match_brace(masked, m.end() - 1)
+        if end > 0:
+            regions.append(lines(m.start(), end))
+    for m in TEST_FN_RE.finditer(masked):
+        brace = masked.find("{", m.end())
+        end = match_brace(masked, brace) if brace >= 0 else -1
+        if end > 0:
+            fns[m.group(1)] = fns.get(m.group(1), "") + src[m.start():end + 1]
+            regions.append(lines(m.start(), end))
+    return fns, regions
+
+
+def in_regions(line, regions):
+    return any(a <= line <= b for a, b in regions)
+
+
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
+
+
+def rust_overlay(old, new, diff_text, all_test_code=False):
+    """Return (old text with only the hunks that touch test code applied, changed test fn names)."""
+    old_fns, old_regions = rust_tests(old) if old else ({}, [])
+    new_fns, new_regions = rust_tests(new)
+    names = sorted(n for n, t in new_fns.items() if old_fns.get(n) != t)
+    if not old:
+        return new, names
+    lines = old.splitlines(keepends=True)
+    new_lines = new.splitlines(keepends=True)
+    hunks = []
+    for m in HUNK_RE.finditer(diff_text):
+        a, b = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+        c, d = int(m.group(3)), int(m.group(4) if m.group(4) is not None else 1)
+        new_ok = all(all_test_code or in_regions(k, new_regions) for k in range(c, c + d))
+        old_ok = all(all_test_code or in_regions(k, old_regions) for k in range(a, a + b))
+        if new_ok and old_ok:
+            hunks.append((a, b, c, d))
+    for a, b, c, d in sorted(hunks, reverse=True):
+        start = a if b == 0 else a - 1
+        lines[start:start + b] = new_lines[c - 1:c - 1 + d] if d else []
+    return "".join(lines), names
+
+
+# ------------------------------------------------------ run evaluation
+
+def eval_vitest(report, exit_code):
+    """report: the parsed --reporter=json output or None. Return (status, failing names, detail)."""
+    if not isinstance(report, dict):
+        return "error", [], f"vitest wrote no report (exit {exit_code})"
+    results = report.get("testResults") or []
+    failing = []
+    for r in results:
+        bad = [a.get("fullName") or a.get("title") for a in r.get("assertionResults", []) if a.get("status") == "failed"]
+        failing += bad
+        if r.get("status") == "failed" and not bad:
+            failing.append(f"{r.get('name', '?')} (file did not load or run)")
+    failed = report.get("numFailedTests", 0) or report.get("numFailedTestSuites", 0) or failing
+    if failed:
+        return "failed", failing, f"{report.get('numFailedTests', 0)} test(s) failing"
+    if exit_code == 0 and report.get("numTotalTests", 0) > 0:
+        return "passed", [], f"{report['numPassedTests']} test(s) pass"
+    return "error", [], f"no verdict (exit {exit_code}, {report.get('numTotalTests', 0)} tests)"
+
+
+COMPILE_ERR_RE = re.compile(r"^error(?:\[E\d+\])?:[^\n]*\n\s*--> (?:src|tests)/", re.M)
+TEST_LINE_RE = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", re.M)
+
+
+def eval_cargo(output, exit_code, names):
+    seen = {}
+    for path, res in TEST_LINE_RE.findall(output):
+        seen.setdefault(path.rsplit("::", 1)[-1], []).append(res)
+    failing = sorted(n for n in names if "FAILED" in seen.get(n, []))
+    if failing:
+        return "failed", failing, f"{len(failing)} test(s) failing"
+    if exit_code != 0 and COMPILE_ERR_RE.search(output):
+        return "failed", list(names), "does not compile"
+    missing = [n for n in names if not seen.get(n)]
+    ignored = [n for n in names if seen.get(n) and "ok" not in seen[n]]
+    if exit_code == 0 and not missing and not ignored:
+        return "passed", [], f"{len(names)} test(s) pass"
+    if missing or ignored:
+        return "error", [], "did not run: " + ", ".join(missing + ignored)
+    return "error", [], f"no verdict (exit {exit_code})"
+
+
+# ----------------------------------------------------------- the check
+
+class Unit:
+    def __init__(self, label, sha, parent, message, forced=False):
+        self.label, self.sha, self.parent, self.message, self.forced = label, sha, parent, message, forced
+
+
+class Tests:
+    """What a fix commit changed in tests, grouped by the runner that runs them."""
+
+    def __init__(self):
+        self.ts = {}      # package dir -> [test files]
+        self.rust = {}    # crate dir -> {"names": [...], "files": {path: patched parent text}}
+        self.scripts = []  # script test files
+
+    def empty(self):
+        return not (self.ts or self.rust or self.scripts)
+
+    def describe(self):
+        out = []
+        for d, fs in sorted(self.ts.items()):
+            out += [f"vitest {f}" for f in fs]
+        for d, c in sorted(self.rust.items()):
+            out += [f"rust {n}" for n in c["names"]]
+        out += [f"script {f}" for f in self.scripts]
+        return out
+
+
+def package_dir(repo, rev, path):
+    d = os.path.dirname(path)
+    while True:
+        if show(repo, rev, (d + "/" if d else "") + "package.json") is not None:
+            return d
+        if not d:
+            return None
+        d = os.path.dirname(d)
+
+
+def crate_dir(repo, rev, path):
+    d = os.path.dirname(path)
+    while True:
+        if show(repo, rev, (d + "/" if d else "") + "Cargo.toml") is not None:
+            return d
+        if not d:
+            return None
+        d = os.path.dirname(d)
+
+
+def find_tests(repo, unit):
+    t = Tests()
+    changes = git(repo, "diff", "--name-status", "--no-renames", unit.parent, unit.sha).splitlines()
+    for line in changes:
+        status, _, path = line.partition("\t")
+        if status not in ("A", "M"):
+            continue
+        if TS_TEST_RE.search(path):
+            pkg = package_dir(repo, unit.sha, path)
+            if pkg is not None:
+                t.ts.setdefault(pkg, []).append(path)
+        elif SCRIPT_TEST_RE.match(path):
+            t.scripts.append(path)
+        elif path.endswith(".rs"):
+            crate = crate_dir(repo, unit.sha, path)
+            if crate is None:
+                continue
+            new = show(repo, unit.sha, path) or ""
+            old = show(repo, unit.parent, path) if status == "M" else None
+            diff = git(repo, "diff", "-U0", "--no-color", "--no-renames", unit.parent, unit.sha, "--", path)
+            in_tests_dir = "/tests/" in "/" + path[len(crate) + 1:] if crate else path.startswith("tests/")
+            patched, names = rust_overlay(old, new, diff, all_test_code=in_tests_dir)
+            if names:
+                c = t.rust.setdefault(crate, {"names": [], "files": {}})
+                c["names"] += names
+                c["files"][path] = patched
+    return t
+
+
+class Runner:
+    def __init__(self, repo, workdir, timeout):
+        self.repo, self.timeout = repo, timeout
+        os.makedirs(workdir, exist_ok=True)
+        self.dir = tempfile.mkdtemp(prefix="fixtest-", dir=workdir)
+        self.wt = os.path.join(self.dir, "wt")
+        self.logs = os.path.join(self.dir, "logs")
+        os.makedirs(self.logs)
+        git(repo, "worktree", "add", "--detach", "--quiet", self.wt, "HEAD")
+        self.n = 0
+        atexit.register(self.close)
+
+    def close(self):
+        if os.path.isdir(self.dir):
+            subprocess.run(["git", "-C", self.repo, "worktree", "remove", "--force", self.wt], capture_output=True)
+            subprocess.run(["git", "-C", self.repo, "worktree", "prune"], capture_output=True)
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+    def checkout(self, sha):
+        git(self.wt, "checkout", "--quiet", "--force", "--detach", sha)
+        git(self.wt, "clean", "-fdq")
+
+    def link_node_modules(self, pkg):
+        src = os.path.join(self.repo, pkg, "node_modules")
+        dst = os.path.join(self.wt, pkg, "node_modules")
+        if not os.path.isdir(src):
+            raise RuntimeError(f"{os.path.join(pkg, 'node_modules')} is missing; run npm ci there first")
+        if not os.path.lexists(dst):
+            os.symlink(src, dst)
+
+    def run(self, argv, cwd, env=None):
+        self.n += 1
+        log = os.path.join(self.logs, f"run-{self.n}.log")
+        nice = ["nice", "-n", "19"] if shutil.which("nice") else []
+        e = dict(os.environ, **(env or {}))
+        try:
+            with open(log, "w") as f:
+                p = subprocess.run(nice + argv, cwd=cwd, env=e, stdout=f, stderr=subprocess.STDOUT, timeout=self.timeout)
+            code = p.returncode
+        except subprocess.TimeoutExpired:
+            code = 124
+        except FileNotFoundError as ex:
+            raise RuntimeError(f"cannot run {argv[0]}: {ex}")
+        with open(log, errors="replace") as f:
+            return code, f.read(), log
+
+    def run_tests(self, tests, overlay):
+        """Run every group on the checked out commit; with overlay, Rust files get the new tests applied.
+        Return [(name, status, failing, detail, log)]."""
+        out = []
+        for pkg, files in sorted(tests.ts.items()):
+            self.link_node_modules(pkg)
+            report = os.path.join(self.dir, f"vitest-{self.n + 1}.json")
+            code, _, log = self.run(["npx", "--no-install", "vitest", "run", "--maxWorkers=2", "--reporter=json",
+                                     f"--outputFile={report}"] + [os.path.relpath(f, pkg) for f in files],
+                                    os.path.join(self.wt, pkg))
+            data = None
+            if os.path.isfile(report):
+                try:
+                    with open(report) as f:
+                        data = json.load(f)
+                except ValueError:
+                    pass
+            out.append((f"vitest {pkg or '.'}", *eval_vitest(data, code), log))
+        for crate, c in sorted(tests.rust.items()):
+            for path, text in (c["files"].items() if overlay else []):
+                with open(os.path.join(self.wt, path), "w") as f:
+                    f.write(text)
+            names = sorted(set(c["names"]))
+            code, output, log = self.run(["cargo", "test", "--locked", "--"] + names, os.path.join(self.wt, crate),
+                                         {"CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2")})
+            out.append((f"rust {crate}", *eval_cargo(output, code, names), log))
+        for f in tests.scripts:
+            argv = ["bash", f] if f.endswith(".sh") else [sys.executable, f]
+            code, _, log = self.run(argv, self.wt)
+            status = "passed" if code == 0 else ("error" if code in (126, 127) else "failed")
+            out.append((f"script {f}", status, [f] if status == "failed" else [], f"exit {code}", log))
+        return out
+
+
+def overlay_parent(runner, unit, tests):
+    """Check out the parent and apply the new test files (Rust overlays are written by run_tests)."""
+    runner.checkout(unit.parent)
+    for files in tests.ts.values():
+        git(runner.wt, "checkout", unit.sha, "--", *files)
+    if tests.scripts:
+        git(runner.wt, "checkout", unit.sha, "--", *tests.scripts)
+
+
+def short(sha):
+    return sha[:9]
+
+
+def check_unit(runner, unit, say):
+    """Return 'pass', 'fail', 'error' or 'optout'."""
+    is_fix, why, fixes_test, reason = classify(unit.message, unit.forced)
+    subject = unit.message.splitlines()[0] if unit.message.strip() else ""
+    say(f"== {unit.label} {short(unit.sha)} {subject}  [{why}]")
+    if reason is not None:
+        if not reason.strip():
+            say("   FAIL  No-Test-Reason trailer has no text")
+            return "fail"
+        say(f"   NO-TEST OPT-OUT: no test required for {short(unit.sha)}. Reason: {reason}")
+        gha("warning", f"NO-TEST OPT-OUT {short(unit.sha)}: {reason}")
+        return "optout"
+    tests = find_tests(runner.repo, unit)
+    if tests.empty():
+        say("   FAIL  this fix commit adds or changes no test (add one that fails without the fix, or give a No-Test-Reason trailer)")
+        return "fail"
+    for d in tests.describe():
+        say(f"   test: {d}")
+    try:
+        overlay_parent(runner, unit, tests)
+        parent = runner.run_tests(tests, overlay=True)
+    except (RuntimeError, GitError) as e:
+        say(f"   ERROR  {e}")
+        return "error"
+    for name, status, failing, detail, log in parent:
+        say(f"   parent {short(unit.parent)}: {name}: {status.upper()} ({detail})" + (f" [{log}]" if status == "error" else ""))
+        for f in failing[:8]:
+            say(f"      failing on the parent: {f}")
+    failed_on_parent = [x for x in parent if x[1] == "failed"]
+    if not failed_on_parent:
+        if any(x[1] == "error" for x in parent):
+            say("   ERROR  the tests gave no verdict on the parent")
+            return "error"
+        say("   FAIL  the tests already pass on the parent, so they do not show the bug")
+        return "fail"
+    if fixes_test:
+        # The named test must be one that fails on the parent: a test title, a Rust fn name or a test file.
+        named = [f for x in failed_on_parent for f in x[2]]
+        for x in failed_on_parent:
+            if x[0].startswith("vitest "):
+                named += tests.ts.get(x[0][len("vitest "):] if x[0][len("vitest "):] != "." else "", [])
+        if not any(fixes_test.lower() in h.lower() for h in named):
+            say(f"   FAIL  Fixes-Test names {fixes_test!r}, which is not among the tests that fail on the parent")
+            return "fail"
+    try:
+        runner.checkout(unit.sha)
+        fixed = runner.run_tests(tests, overlay=False)
+    except (RuntimeError, GitError) as e:
+        say(f"   ERROR  {e}")
+        return "error"
+    verdict = "pass"
+    for name, status, failing, detail, log in fixed:
+        say(f"   fix {short(unit.sha)}: {name}: {status.upper()} ({detail})" + (f" [{log}]" if status != "passed" else ""))
+        for f in failing[:8]:
+            say(f"      failing on the fix: {f}")
+        if status == "failed":
+            verdict = "fail"
+        elif status == "error" and verdict == "pass":
+            verdict = "error"
+    say(f"   {'PASS' if verdict == 'pass' else verdict.upper()}  fails on the parent, passes on the fix" if verdict == "pass"
+        else f"   {verdict.upper()}  the tests do not all pass on the fix commit")
+    return verdict
+
+
+def gha(level, msg):
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::{level}::{msg}")
+
+
+# ---------------------------------------------------------------- main
+
+def collect_units(repo, args):
+    head = args.head
+    units, seen = [], set()
+
+    def add(sha, forced=False):
+        sha = git(repo, "rev-parse", f"{sha}^{{commit}}").strip()
+        if sha in seen and not forced:
+            return
+        parents = git(repo, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+        if len(parents) != 1:
+            if forced:
+                raise GitError(f"{sha} is a merge or root commit; name a regular commit")
+            return
+        message = git(repo, "log", "-1", "--format=%B", sha)
+        seen.add(sha)
+        units.append(Unit("commit", sha, parents[0], message, forced))
+
+    base = None
+    if args.range:
+        base = args.range.split("..")[0]
+        if ".." not in args.range:
+            raise GitError("--range needs BASE..HEAD")
+        head = args.range.split("..", 1)[1] or head
+    elif args.since_last_tag:
+        head_sha = git(repo, "rev-parse", f"{head}^{{commit}}").strip()
+        tag = git(repo, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", head_sha, check=False).strip()
+        if tag and git(repo, "rev-parse", f"{tag}^{{commit}}").strip() == head_sha:
+            tag = git(repo, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", head_sha + "^", check=False).strip()
+        if not tag:
+            raise GitError("no release tag (v*) found before the head commit; use --range")
+        base = tag
+    elif args.base_ref:
+        base = git(repo, "merge-base", args.base_ref, head).strip()
+    if base:
+        for sha in git(repo, "rev-list", "--no-merges", "--reverse", f"{base}..{head}").split():
+            message = git(repo, "log", "-1", "--format=%B", sha)
+            if classify(message)[0]:
+                add(sha)
+        if args.pr_title and FIX_SUBJECT_RE.match(args.pr_title):
+            body = ""
+            if args.pr_body_file and os.path.isfile(args.pr_body_file):
+                with open(args.pr_body_file, encoding="utf-8") as f:
+                    body = f.read()
+            head_sha = git(repo, "rev-parse", f"{head}^{{commit}}").strip()
+            units.append(Unit("pull request", head_sha, git(repo, "merge-base", base, head_sha).strip(),
+                              args.pr_title + "\n\n" + body))
+        considered = len(git(repo, "rev-list", "--no-merges", f"{base}..{head}").split())
+    else:
+        considered = 0
+    for sha in args.commit or []:
+        add(sha, forced=True)
+    return units, considered, base
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description="Check that bug-fix commits come with a test that fails on the parent.")
+    ap.add_argument("--range", help="BASE..HEAD: check the fix commits in this range")
+    ap.add_argument("--since-last-tag", action="store_true", help="range from the last v* tag before --head")
+    ap.add_argument("--base-ref", help="range from the merge base of this ref and --head (pull requests)")
+    ap.add_argument("--head", default="HEAD")
+    ap.add_argument("--commit", action="append", help="treat this commit as a fix commit (repeatable)")
+    ap.add_argument("--pr-title", help="a pull request title; when it starts with fix: the whole PR is checked as one change")
+    ap.add_argument("--pr-body-file", help="file with the pull request text (for a No-Test-Reason trailer)")
+    ap.add_argument("--plan", action="store_true", help="list the fix commits and their tests; run nothing")
+    ap.add_argument("--workdir", default=os.environ.get("TMPDIR", "/tmp"), help="where the temporary worktree goes")
+    ap.add_argument("--timeout", type=int, default=1800, help="seconds per test run")
+    args = ap.parse_args(argv)
+    if not (args.range or args.since_last_tag or args.base_ref or args.commit):
+        ap.error("give --range, --since-last-tag, --base-ref or --commit")
+    repo = git(os.getcwd(), "rev-parse", "--show-toplevel").strip()
+
+    def say(msg):
+        print(msg, flush=True)
+
+    try:
+        units, considered, base = collect_units(repo, args)
+    except GitError as e:
+        say(f"ERROR  {e}")
+        return 2
+    if base:
+        say(f"range {base}..{args.head}: {considered} commit(s), {len(units)} fix commit(s) to check")
+    if args.plan:
+        needs_rust = needs_node = False
+        node_dirs = set()
+        for u in units:
+            is_fix, why, _, reason = classify(u.message, u.forced)
+            t = find_tests(repo, u)
+            say(f"{short(u.sha)} {u.message.splitlines()[0] if u.message.strip() else ''} [{why}] tests: {t.describe() or 'none'}"
+                + (f" NO-TEST-REASON: {reason}" if reason else ""))
+            if reason is None:
+                needs_rust |= bool(t.rust)
+                node_dirs |= set(t.ts)
+        out = os.environ.get("GITHUB_OUTPUT")
+        if out:
+            with open(out, "a") as f:
+                f.write(f"fix_units={len(units)}\nneeds_rust={'true' if needs_rust else 'false'}\nnode_dirs={' '.join(sorted(node_dirs))}\n")
+        return 0
+    if not units:
+        say("RESULT: PASS (no fix commits to check)")
+        return 0
+    try:
+        runner = Runner(repo, args.workdir, args.timeout)
+    except (GitError, OSError) as e:
+        say(f"ERROR  {e}")
+        return 2
+    results = []
+    for u in units:
+        results.append((u, check_unit(runner, u, say)))
+    counts = {k: sum(1 for _, r in results if r == k) for k in ("pass", "fail", "error", "optout")}
+    for u, r in results:
+        if r in ("fail", "error"):
+            gha("error", f"fix-test check {r}: {short(u.sha)} {u.message.splitlines()[0] if u.message.strip() else ''}")
+    tail = f"{counts['pass']} passed, {counts['fail']} failed, {counts['error']} without a verdict, {counts['optout']} opted out"
+    if counts["fail"]:
+        say(f"RESULT: FAIL ({tail})")
+        return 1
+    if counts["error"]:
+        say(f"RESULT: ERROR ({tail})")
+        return 2
+    say(f"RESULT: PASS ({tail})")
+    if counts["optout"]:
+        say("NOTE: NO-TEST OPT-OUT used; see the lines above")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
