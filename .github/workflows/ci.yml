@@ -277,3 +277,68 @@ jobs:
           tool: cargo-audit
       - run: cargo audit
         working-directory: src-tauri
+
+  fix-test-script:
+    name: Fix-test check (script tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.22.2"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - name: Tests for scripts/check-fix-tests.py
+        env:
+          FIXTEST_REQUIRE_TOOLS: "1"
+        run: bash scripts/tests/check-fix-tests.sh
+
+  fix-tests:
+    name: Fix commits have a test that fails on the parent
+    # Every bug-fix commit in the PR (see docs/fix-tests.md) must add or change
+    # a test that fails on its parent and passes on the commit. Skipped work:
+    # a PR without fix commits only runs the listing step.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PR_TITLE: ${{ github.event.pull_request.title }}
+      PR_BODY: ${{ github.event.pull_request.body }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: List the fix commits and their tests
+        id: plan
+        run: |
+          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr-body.txt"
+          python3 scripts/check-fix-tests.py --base-ref "origin/$BASE_REF" --pr-title "$PR_TITLE" \
+            --pr-body-file "$RUNNER_TEMP/pr-body.txt" --plan
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: ${{ steps.plan.outputs.node_dirs != '' }}
+        with:
+          node-version: "22.22.2"
+      - name: Install npm packages
+        if: ${{ steps.plan.outputs.node_dirs != '' }}
+        env:
+          NODE_DIRS: ${{ steps.plan.outputs.node_dirs }}
+        run: |
+          for d in $NODE_DIRS; do (cd "$d" && npm ci); done
+      - name: Install Tauri system dependencies
+        if: ${{ steps.plan.outputs.needs_rust == 'true' }}
+        run: |
+          scripts/ci-apt-install.sh 3 150 libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev build-essential libssl-dev
+      - name: Run each fix commit's tests on the parent and on the fix
+        if: ${{ steps.plan.outputs.fix_units != '0' }}
+        run: |
+          python3 scripts/check-fix-tests.py --base-ref "origin/$BASE_REF" --pr-title "$PR_TITLE" \
+            --pr-body-file "$RUNNER_TEMP/pr-body.txt"

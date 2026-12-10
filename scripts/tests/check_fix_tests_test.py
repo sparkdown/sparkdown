@@ -1,0 +1,424 @@
+"""Tests for scripts/check-fix-tests.py.
+
+The pure parts (commit classification, Rust test discovery, the parent overlay,
+the verdicts from vitest and cargo output) run on samples. The end-to-end
+tests build small git repositories and run the script on them: shell tests
+always, a tiny Rust crate when cargo is installed, a vitest file when
+frontend/node_modules exists. FIXTEST_REQUIRE_TOOLS=1 turns a missing tool
+into a failure instead of a skip.
+
+Run: bash scripts/tests/check-fix-tests.sh
+"""
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+SCRIPT = os.path.join(ROOT, "scripts", "check-fix-tests.py")
+spec = importlib.util.spec_from_file_location("check_fix_tests", SCRIPT)
+cft = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cft)
+REQUIRE = os.environ.get("FIXTEST_REQUIRE_TOOLS") == "1"
+
+
+def need(testcase, ok, what):
+    if not ok:
+        if REQUIRE:
+            testcase.fail(f"{what} is required (FIXTEST_REQUIRE_TOOLS=1) but missing")
+        testcase.skipTest(f"{what} is not installed")
+
+
+class ClassifyTest(unittest.TestCase):
+    def test_subject_prefixes(self):
+        for s in ("fix: a", "Fix: a", "fix(ui): a", "fix!: a", "FIX(core)!: a"):
+            self.assertTrue(cft.classify(s)[0], s)
+        for s in ("Fixed a thing", "fixes: a", "prefix: a", "Fix the thing", "feat: fix a", "fix:"):
+            self.assertFalse(cft.classify(s)[0], s)
+
+    def test_trailers(self):
+        msg = "Reopened windows focus the pane\n\nbody\n\nFixes-Test: layout_focused_pane\n"
+        is_fix, why, fixes_test, reason = cft.classify(msg)
+        self.assertTrue(is_fix)
+        self.assertEqual((fixes_test, reason), ("layout_focused_pane", None))
+        self.assertEqual(cft.classify("fix: x\n\n* No-Test-Reason: docs only")[3], "docs only")
+        self.assertEqual(cft.classify("fix: x\n\nNo-Test-Reason:")[3], "")
+        self.assertTrue(cft.classify("anything", forced=True)[0])
+
+
+RUST_OLD = textwrap.dedent('''\
+    pub enum Layout {
+        Pane { session: String },
+    }
+
+    fn helper() -> String {
+        "{ not a brace".to_string() // } nor this
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn pane(s: &str) -> Layout {
+            Layout::Pane { session: s.to_string() }
+        }
+
+        #[test]
+        fn old_test() {
+            assert_eq!(helper(), "{ not a brace");
+            let _ = pane("a");
+        }
+    }
+''')
+
+RUST_NEW = textwrap.dedent('''\
+    pub enum Layout {
+        Pane { session: String, focused: Option<bool> },
+    }
+
+    fn helper() -> String {
+        "{ not a brace".to_string() // } nor this
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn pane(s: &str) -> Layout {
+            Layout::Pane { session: s.to_string(), focused: None }
+        }
+
+        #[test]
+        fn old_test() {
+            assert_eq!(helper(), "{ not a brace");
+            let _ = pane("a");
+        }
+
+        #[test]
+        fn new_test() {
+            let l = Layout::Pane { session: "x".into(), focused: Some(true) };
+            let Layout::Pane { focused, .. } = l;
+            assert_eq!(focused, Some(true));
+        }
+    }
+''')
+
+
+class RustTest(unittest.TestCase):
+    def test_discovery_ignores_braces_in_strings_and_comments(self):
+        fns, regions = cft.rust_tests(RUST_NEW)
+        self.assertEqual(sorted(fns), ["new_test", "old_test"])
+        first, last = regions[0]
+        self.assertEqual(RUST_NEW.splitlines()[first - 1], "#[cfg(test)]")
+        self.assertEqual(last, len(RUST_NEW.splitlines()))
+
+    def test_raw_strings_chars_and_lifetimes(self):
+        src = 'fn f<\'a>(x: &\'a str) -> char { let _ = r#"}{"#; \'}\' }\n#[test]\nfn t() { let _ = "}"; }\n'
+        fns, _ = cft.rust_tests(src)
+        self.assertEqual(list(fns), ["t"])
+
+    def test_overlay_applies_only_the_test_hunks(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (("old.rs", RUST_OLD), ("new.rs", RUST_NEW)):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            diff = subprocess.run(["git", "diff", "--no-index", "-U0", "--no-color", "old.rs", "new.rs"], cwd=d,
+                                  capture_output=True, text=True).stdout
+        patched, names = cft.rust_overlay(RUST_OLD, RUST_NEW, diff)
+        self.assertEqual(names, ["new_test"])
+        self.assertIn("Pane { session: String },", patched)         # the production change is not applied
+        self.assertNotIn("session: String, focused", patched)
+        self.assertIn("focused: None", patched)                     # the test helper change is
+        self.assertIn("fn new_test()", patched)
+
+    def test_new_file_is_taken_whole(self):
+        patched, names = cft.rust_overlay(None, RUST_NEW, "")
+        self.assertEqual(patched, RUST_NEW)
+        self.assertEqual(names, ["new_test", "old_test"])
+
+
+class VerdictTest(unittest.TestCase):
+    def report(self, failed=0, passed=1, suites=0, results=None):
+        return {"numFailedTests": failed, "numPassedTests": passed, "numTotalTests": failed + passed,
+                "numFailedTestSuites": suites, "testResults": results or []}
+
+    def test_vitest(self):
+        self.assertEqual(cft.eval_vitest(self.report(), 0)[0], "passed")
+        status, failing, _ = cft.eval_vitest(self.report(1, 2, results=[
+            {"name": "a.test.ts", "status": "failed", "assertionResults": [{"status": "failed", "fullName": "quit works"}, {"status": "passed", "fullName": "ok"}]}]), 1)
+        self.assertEqual((status, failing), ("failed", ["quit works"]))
+        status, failing, _ = cft.eval_vitest(self.report(0, 0, suites=1, results=[{"name": "b.test.ts", "status": "failed", "assertionResults": []}]), 1)
+        self.assertEqual(status, "failed")
+        self.assertIn("b.test.ts", failing[0])
+        self.assertEqual(cft.eval_vitest(None, 1)[0], "error")
+        self.assertEqual(cft.eval_vitest(self.report(0, 0), 0)[0], "error")  # no tests ran
+
+    def test_cargo(self):
+        ok = "running 1 test\ntest config::tests::t ... ok\n"
+        bad = "test config::tests::t ... FAILED\n"
+        compile_err = "error[E0559]: variant has no field named focused\n  --> src/config.rs:99:9\n\nerror: could not compile 'sparkdown' (lib test)\n"
+        env_err = "error: failed to run custom build command for 'x'\n  --> build.rs:1\n"
+        self.assertEqual(cft.eval_cargo(ok, 0, ["t"])[0], "passed")
+        self.assertEqual(cft.eval_cargo(bad, 101, ["t"])[0], "failed")
+        self.assertEqual(cft.eval_cargo(compile_err, 101, ["t"]), ("failed", ["t"], "does not compile"))
+        coloured = "\x1b[0m\x1b[1m\x1b[38;5;9merror[E0425]\x1b[0m\x1b[1m: cannot find function\x1b[0m\n  \x1b[0m\x1b[34m--> \x1b[0msrc/lib.rs:11:31\n"
+        self.assertEqual(cft.eval_cargo(coloured, 101, ["t"])[0], "failed")
+        self.assertEqual(cft.eval_cargo(env_err, 101, ["t"])[0], "error")
+        self.assertEqual(cft.eval_cargo("running 0 tests\n", 0, ["t"])[0], "error")        # filter matched nothing
+        self.assertEqual(cft.eval_cargo("test a::t ... ignored\n", 0, ["t"])[0], "error")  # ignored does not count
+
+
+# ------------------------------------------------------------ end to end
+
+ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
+           GIT_COMMITTER_EMAIL="t@example.com", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+
+
+class Repo:
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="fixtest-unit-")
+        self.work = tempfile.mkdtemp(prefix="fixtest-unit-work-")
+        self.sh("git", "init", "-q", "-b", "main")
+
+    def sh(self, *argv):
+        return subprocess.run(argv, cwd=self.dir, env=ENV, capture_output=True, text=True, check=True).stdout.strip()
+
+    def write(self, path, text):
+        full = os.path.join(self.dir, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(textwrap.dedent(text))
+
+    def commit(self, message):
+        self.sh("git", "add", "-A")
+        self.sh("git", "commit", "-q", "-m", message)
+        return self.sh("git", "rev-parse", "HEAD")
+
+    def check(self, *args, env=None):
+        p = subprocess.run([sys.executable, SCRIPT, *args, "--workdir", self.work], cwd=self.dir, env=dict(ENV, **(env or {})),
+                           capture_output=True, text=True, timeout=900)
+        return p.returncode, p.stdout + p.stderr
+
+    def close(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+class ShellRepoTest(unittest.TestCase):
+    """A one-function shell library with shell tests: no toolchain needed."""
+
+    LIB_FIXED = 'add() { echo $(( 10#$1 + 10#$2 )); }\n'
+    TEST_FAILS_BEFORE = '. scripts/lib.sh\n[ "$(add 08 1)" = 9 ] || exit 1\n'
+
+    def setUp(self):
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.r.write("scripts/lib.sh", 'add() { echo $(( $1 + $2 )); }\n')
+        self.r.write("scripts/tests/t_add.sh", '. scripts/lib.sh\n[ "$(add 1 2)" = 3 ] || exit 1\n')
+        self.base = self.r.commit("base")
+        self.r.sh("git", "tag", "v1.0.0")
+
+    def fix(self, message="fix: accept leading zeros", lib=None, test=None):
+        self.r.write("scripts/lib.sh", lib or self.LIB_FIXED)
+        if test is not False:
+            self.r.write("scripts/tests/t_plus.sh", test or self.TEST_FAILS_BEFORE)
+        return self.r.commit(message)
+
+    def run_range(self, *extra):
+        return self.r.check("--range", f"{self.base}..HEAD", *extra)
+
+    def test_fix_with_a_test_that_fails_on_the_parent_passes(self):
+        self.fix()
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("script scripts/tests/t_plus.sh: FAILED", out)
+        self.assertIn("script scripts/tests/t_plus.sh: PASSED", out)
+        self.assertIn("RESULT: PASS (1 passed", out)
+
+    def test_fix_without_a_test_fails(self):
+        self.fix(test=False)
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("adds or changes no test", out)
+        self.assertIn("RESULT: FAIL", out)
+
+    def test_test_that_already_passes_on_the_parent_fails(self):
+        self.fix(test='. scripts/lib.sh\n[ "$(add 1 2)" = 3 ] || exit 1\n')
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("already pass on the parent", out)
+
+    def test_test_that_fails_on_the_fix_fails(self):
+        self.fix(lib='add() { echo wrong; }\n')
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("do not all pass on the fix commit", out)
+
+    def test_changed_existing_test_counts(self):
+        self.r.write("scripts/lib.sh", self.LIB_FIXED)
+        self.r.write("scripts/tests/t_add.sh", self.TEST_FAILS_BEFORE)
+        self.r.commit("fix: accept leading zeros")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+
+    def test_opt_out_is_allowed_and_logged_loudly(self):
+        self.fix(message="fix: wording in a comment\n\nNo-Test-Reason: comment-only change", test=False)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("NO-TEST OPT-OUT", out)
+        self.assertIn("comment-only change", out)
+
+    def test_opt_out_needs_a_reason(self):
+        self.fix(message="fix: x\n\nNo-Test-Reason:", test=False)
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("no text", out)
+
+    def test_commits_that_are_not_fixes_are_ignored(self):
+        self.r.write("scripts/lib.sh", self.LIB_FIXED)
+        self.r.commit("Fixed a thing quietly")
+        self.r.write("notes.txt", "x")
+        self.r.commit("docs: notes")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("no fix commits", out)
+
+    def test_commit_flag_checks_an_unlabelled_commit(self):
+        sha = self.fix(message="Leading zeros are accepted now", test=False)
+        code, out = self.r.check("--commit", sha)
+        self.assertEqual(code, 1, out)
+        self.assertIn("named with --commit", out)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)  # by range it is not labelled a fix
+
+    def test_fixes_test_trailer_marks_a_fix_and_names_the_test(self):
+        self.fix(message="Leading zeros are accepted\n\nFixes-Test: t_plus.sh")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("has a Fixes-Test trailer", out)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.fix(message="Leading zeros are accepted\n\nFixes-Test: something_else")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("not among the tests that fail on the parent", out)
+
+    def test_since_last_tag(self):
+        self.fix()
+        code, out = self.r.check("--since-last-tag")
+        self.assertEqual(code, 0, out)
+        self.assertIn("v1.0.0..HEAD", out)
+        self.assertIn("1 fix commit", out)
+
+    def test_pull_request_with_a_fix_title_is_checked_as_one_change(self):
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write("scripts/lib.sh", self.LIB_FIXED)
+        self.r.commit("work in progress")
+        code, out = self.r.check("--base-ref", "main", "--pr-title", "fix: accept leading zeros")
+        self.assertEqual(code, 1, out)
+        self.assertIn("pull request", out)
+        self.assertIn("adds or changes no test", out)
+        self.r.write("scripts/tests/t_plus.sh", self.TEST_FAILS_BEFORE)
+        self.r.commit("test for it")
+        code, out = self.r.check("--base-ref", "main", "--pr-title", "fix: accept leading zeros")
+        self.assertEqual(code, 0, out)
+        code, out = self.r.check("--base-ref", "main", "--pr-title", "Handle a plus sign")
+        self.assertEqual(code, 0, out)
+        self.assertIn("no fix commits", out)
+
+    def test_repository_checkout_is_left_alone(self):
+        self.fix()
+        head = self.r.sh("git", "rev-parse", "HEAD")
+        self.run_range()
+        self.assertEqual(self.r.sh("git", "rev-parse", "HEAD"), head)
+        self.assertEqual(self.r.sh("git", "status", "--porcelain"), "")
+        self.assertEqual(self.r.sh("git", "worktree", "list").count("\n"), 0)
+        self.assertEqual(os.listdir(self.r.work), [])
+
+
+CRATE_TOML = '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n'
+
+
+class RustRepoTest(unittest.TestCase):
+    def setUp(self):
+        need(self, shutil.which("cargo"), "cargo")
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.target = tempfile.mkdtemp(prefix="fixtest-unit-target-")
+        self.addCleanup(shutil.rmtree, self.target, True)
+        self.r.write("crate/Cargo.toml", CRATE_TOML)
+        self.r.write("crate/src/lib.rs", self.lib("a + b", ""))
+        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=os.path.join(self.r.dir, "crate"), check=True,
+                       capture_output=True, env=dict(os.environ, CARGO_TARGET_DIR=self.target))
+        self.base = self.r.commit("base")
+
+    @staticmethod
+    def lib(body, extra_tests, extra_fns=""):
+        return ("pub fn add(a: i32, b: i32) -> i32 { %s }\n%s\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n"
+                "    #[test]\n    fn adds() { assert_eq!(add(1, 2), 3); }\n%s}\n") % (body, extra_fns, extra_tests)
+
+    def run_check(self):
+        return self.r.check("--range", f"{self.base}..HEAD", env={"CARGO_TARGET_DIR": self.target})
+
+    def test_rust_fix_with_a_failing_test_passes(self):
+        self.r.write("crate/src/lib.rs", self.lib("a.saturating_add(b)", "\n    #[test]\n    fn saturates() { assert_eq!(add(i32::MAX, 1), i32::MAX); }\n"))
+        self.r.commit("fix: adding at the limit saturates")
+        code, out = self.run_check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("rust crate: FAILED", out)
+        self.assertIn("failing on the parent: saturates", out)
+        self.assertIn("rust crate: PASSED", out)
+
+    def test_rust_test_that_does_not_compile_on_the_parent_counts_as_failing(self):
+        self.r.write("crate/src/lib.rs", self.lib("a + b", "\n    #[test]\n    fn doubles() { assert_eq!(double(2), 4); }\n",
+                                                  "pub fn double(a: i32) -> i32 { a * 2 }\n"))
+        self.r.commit("fix: add double")
+        code, out = self.run_check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("does not compile", out)
+
+    def test_rust_test_that_passes_on_the_parent_fails_the_check(self):
+        self.r.write("crate/src/lib.rs", self.lib("a + b", "\n    #[test]\n    fn adds_zero() { assert_eq!(add(0, 0), 0); }\n"))
+        self.r.commit("fix: zero")
+        code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("already pass on the parent", out)
+
+
+class VitestRepoTest(unittest.TestCase):
+    def setUp(self):
+        self.nm = os.path.join(ROOT, "frontend", "node_modules")
+        need(self, os.path.isdir(os.path.join(self.nm, "vitest")) and shutil.which("npx"), "frontend/node_modules (npm ci) and npx")
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.r.write(".gitignore", "node_modules\n")
+        self.r.write("pkg/package.json", '{"name": "pkg", "private": true, "type": "module"}\n')
+        self.r.write("pkg/src/add.ts", "export const add = (a: number, b: number) => a + b;\n")
+        self.r.write("pkg/src/add.test.ts", "import { expect, test } from 'vitest';\nimport { add } from './add';\ntest('adds', () => expect(add(1, 2)).toBe(3));\n")
+        os.symlink(self.nm, os.path.join(self.r.dir, "pkg", "node_modules"))
+        self.base = self.r.commit("base")
+
+    def test_vitest_fix(self):
+        self.r.write("pkg/src/add.ts", "export const add = (a: number, b: number) => Math.min(a + b, 100);\n")
+        self.r.write("pkg/src/cap.test.ts", "import { expect, test } from 'vitest';\nimport { add } from './add';\ntest('caps at 100', () => expect(add(99, 99)).toBe(100));\n")
+        self.r.commit("fix: cap the sum")
+        code, out = self.r.check("--range", f"{self.base}..HEAD")
+        self.assertEqual(code, 0, out)
+        self.assertIn("failing on the parent: caps at 100", out)
+
+    def test_vitest_test_that_passes_on_the_parent_fails_the_check(self):
+        self.r.write("pkg/src/add.ts", "export const add = (a: number, b: number) => b + a;\n")
+        self.r.write("pkg/src/swap.test.ts", "import { expect, test } from 'vitest';\nimport { add } from './add';\ntest('swaps', () => expect(add(2, 1)).toBe(3));\n")
+        self.r.commit("fix: swap")
+        code, out = self.r.check("--range", f"{self.base}..HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn("already pass on the parent", out)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
