@@ -238,22 +238,30 @@ TEST_LINE_RE = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", re.M)
 # rules and are not rechecked.
 RUN_FAILURE_SINCE = "12a690156b1739b78bf522df6642f3c2ff97dd91"
 
-# What "code" means for No-Test-Reason: anything under these paths, except
-# Markdown files. docs/ and *.md anywhere are not code.
-CODE_PREFIXES = ("src-tauri/", "frontend/src/", "scripts/", "worker/", ".github/workflows/")
+# What needs no test: documentation only. No-Test-Reason is allowed when every
+# changed path is docs/**, a Markdown file anywhere (CHANGELOG.md included) or
+# website/whats-new/**. Every other path (packaging/, frontend/ outside src/,
+# website/ outside whats-new/, e2e/, .cursor/, .github/ ...) counts as code and
+# needs a test.
+NO_CODE_PREFIXES = ("docs/", "website/whats-new/")
+NO_CODE_SUFFIXES = (".md",)
 
 
 def code_paths(paths):
-    """The paths in the list that count as code (see CODE_PREFIXES)."""
-    return [p for p in paths if p.startswith(CODE_PREFIXES) and not p.endswith(".md") and not p.startswith("docs/")]
+    """The paths in the list that need a test: everything except documentation (see NO_CODE_PREFIXES)."""
+    return [p for p in paths if not (p.startswith(NO_CODE_PREFIXES) or p.endswith(NO_CODE_SUFFIXES))]
 
 
-PANIC_RE = re.compile(r"panicked at")
+# A failed assert!, assert_eq! or assert_ne! (also debug_assert*). A panic from unwrap, expect, an index,
+# todo!() or panic!() is not an assertion failure. Older cargo prints the message on the panicked line
+# ('assertion ...'), newer cargo on the next one. An assert! with its own message prints only that
+# message, so it does not count either; put the comparison in assert_eq!.
+PANIC_RE = re.compile(r"panicked at (?:'|[^\n]*\n)\s*assertion\b")
 
 
 def cargo_ran_failures(output, names):
-    """Named tests that cargo ran, reported FAILED and that panicked (an assert! or a panic in the test).
-    A compile error runs nothing, so it gives none."""
+    """Named tests that cargo ran, reported FAILED and whose output shows a failed assertion (see PANIC_RE).
+    A compile error runs nothing, so it gives none; neither does a test that panicked some other way."""
     output = ANSI_RE.sub("", output)
     failed = {p for p, res in TEST_LINE_RE.findall(output) if res == "FAILED"}
     sections = {}
@@ -509,8 +517,8 @@ def check_unit(runner, unit, say):
             changed = git(runner.repo, "diff", "--name-only", "--no-renames", unit.parent, unit.sha).split()
             code = code_paths(changed)
             if code:
-                say("   FAIL  No-Test-Reason is allowed only when the change touches no code (src-tauri/, frontend/src/,"
-                    " scripts/, worker/, .github/workflows/; docs/ and *.md are not code). Code changed: "
+                say("   FAIL  No-Test-Reason is allowed only when every changed path is documentation (docs/, *.md,"
+                    " website/whats-new/); everything else needs a test. Needs a test: "
                     + ", ".join(code[:10]) + (" ..." if len(code) > 10 else ""))
                 return "fail"
         say(f"   NO-TEST OPT-OUT: no test required for {short(unit.sha)}. Reason: {reason}")

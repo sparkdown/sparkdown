@@ -173,11 +173,33 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(cft.eval_cargo("running 0 tests\n", 0, ["t"])[0], "error")        # filter matched nothing
         self.assertEqual(cft.eval_cargo("test a::t ... ignored\n", 0, ["t"])[0], "error")  # ignored does not count
 
-    def test_cargo_ran_failures_need_a_panic(self):
-        panicked = ("test a::t ... FAILED\n\nfailures:\n\n---- a::t stdout ----\n\nthread 'a::t' panicked at src/a.rs:3:5:\n"
-                    "assertion left == right failed\n\nfailures:\n    a::t\n")
+    def test_cargo_ran_failures_need_an_assertion(self):
+        def out(msg_new, msg_old=None):
+            first = "thread 'a::t' panicked at " + ("'" + msg_old + "', src/a.rs:3:5" if msg_old else "src/a.rs:3:5:\n" + msg_new)
+            return "test a::t ... FAILED\n\nfailures:\n\n---- a::t stdout ----\n" + first + "\n\nfailures:\n    a::t\n"
+        for label, text in (("assert_eq", out("assertion `left == right` failed\n  left: 1\n right: 2")),
+                            ("assert_ne", out("assertion `left != right` failed")),
+                            ("assert", out("assertion failed: x > 1")),
+                            ("debug_assert", out("assertion failed: x > 1")),
+                            ("assert_eq with a message", out("assertion `left == right` failed: the sum\n  left: 1")),
+                            ("older cargo assert", out("", "assertion failed: x > 1")),
+                            ("older cargo assert_eq", out("", "assertion failed: `(left == right)`\n  left: `1`")),
+                            ("coloured", out("\x1b[1massertion `left == right` failed\x1b[0m"))):
+            with self.subTest(label):
+                self.assertEqual(cft.cargo_ran_failures(text, ["t"]), ["t"])
+        for label, text in (("unwrap on None", out("called `Option::unwrap()` on a `None` value")),
+                            ("unwrap on Err", out("called `Result::unwrap()` on an `Err` value: ParseIntError")),
+                            ("expect", out("no such value: Os")),
+                            ("index", out("index out of bounds: the len is 1 but the index is 5")),
+                            ("todo", out("not yet implemented")),
+                            ("unimplemented", out("not implemented")),
+                            ("panic", out("something went wrong")),
+                            ("assert with its own message", out("the sum is wrong")),
+                            ("a later line says assertion", out("something went wrong\nassertion: not a failed assert")),
+                            ("old cargo, unwrap", out("", "called `Option::unwrap()` on a `None` value"))):
+            with self.subTest(label):
+                self.assertEqual(cft.cargo_ran_failures(text, ["t"]), [])
         no_panic = "test a::t ... FAILED\n\nfailures:\n\n---- a::t stdout ----\nsome output\n\nfailures:\n    a::t\n"
-        self.assertEqual(cft.cargo_ran_failures(panicked, ["t"]), ["t"])
         self.assertEqual(cft.cargo_ran_failures(no_panic, ["t"]), [])
         self.assertEqual(cft.cargo_ran_failures("error[E0425]: cannot find function\n  --> src/lib.rs:1:1\n", ["t"]), [])
 
@@ -301,17 +323,29 @@ class ShellRepoTest(unittest.TestCase):
         self.assertIn("NO-TEST OPT-OUT", out)
         self.assertIn(f"NO-TEST OPT-OUT {sha} fix: wording in the docs -- Reason: docs-only change", out.splitlines()[-1])
 
-    def test_opt_out_with_a_code_change_fails(self):
+    def test_opt_out_with_a_change_that_is_not_documentation_fails(self):
         for path in ("scripts/lib.sh", "src-tauri/src/main.rs", "frontend/src/a.ts", "worker/src/index.ts",
-                     ".github/workflows/x.yml"):
+                     ".github/workflows/x.yml", "packaging/linux/build.sh", "frontend/package.json",
+                     "frontend/package-lock.json", "frontend/vite.config.ts", "frontend/index.html", "website/index.html",
+                     "e2e/lib/flow.py", ".cursor/skills/verify-sparkdown/scripts/verify.py", ".github/dependabot.yml"):
             with self.subTest(path=path):
                 self.r.write(path, "changed %s\n" % path)
                 self.r.write("docs/notes.md", "and docs %s\n" % path)
-                self.r.commit("fix: change %s\n\nNo-Test-Reason: says it is CI only" % path)
+                self.r.commit("fix: change %s\n\nNo-Test-Reason: says it is not code" % path)
                 code, out = self.run_range()
                 self.assertEqual(code, 1, out)
-                self.assertIn("No-Test-Reason is allowed only when the change touches no code", out)
+                self.assertIn("No-Test-Reason is allowed only when every changed path is documentation", out)
                 self.assertIn(path, out)
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+
+    def test_opt_out_is_allowed_for_every_documentation_path(self):
+        for path in ("docs/a/b.txt", "README.md", "CHANGELOG.md", "frontend/NOTES.md", "website/whats-new/index.html"):
+            with self.subTest(path=path):
+                self.r.write(path, "changed %s\n" % path)
+                self.r.commit("fix: wording in %s\n\nNo-Test-Reason: documentation only" % path)
+                code, out = self.run_range()
+                self.assertEqual(code, 0, out)
+                self.assertIn("NO-TEST OPT-OUT", out)
                 self.r.sh("git", "reset", "-q", "--hard", self.base)
 
     def test_opt_out_on_an_older_commit_keeps_the_earlier_rule(self):
@@ -320,11 +354,19 @@ class ShellRepoTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("NO-TEST OPT-OUT", out)
 
+    NEEDS_A_TEST = ["src-tauri/src/a.rs", "frontend/src/a.ts", "worker/src/i.ts", "scripts/a.py", ".github/workflows/w.yml",
+                    "packaging/linux/build.sh", "packaging/aur/PKGBUILD", "frontend/package.json", "frontend/package-lock.json",
+                    "frontend/vite.config.ts", "frontend/index.html", "website/index.html", "website/download.js",
+                    "e2e/lib/flow.py", ".cursor/skills/verify-sparkdown/scripts/verify.py", ".cursor/rules/x.mdc",
+                    ".github/CODEOWNERS", ".github/dependabot.yml", "Cargo.toml", "package.json", "LICENSE"]
+    NO_CODE = ["docs/a.md", "docs/x.tsv", "docs/sub/dir/y.png", "README.md", "scripts/README.md", "CHANGELOG.md",
+               "frontend/README.md", "website/whats-new/index.html", "website/whats-new/a/b.json"]
+
     def test_code_paths(self):
-        self.assertEqual(cft.code_paths(["docs/a.md", "docs/x.tsv", "README.md", "scripts/README.md", "src-tauri/src/a.rs",
-                                         "frontend/src/a.ts", "frontend/package.json", "worker/src/i.ts", "scripts/a.py",
-                                         ".github/workflows/w.yml", ".github/CODEOWNERS"]),
-                         ["src-tauri/src/a.rs", "frontend/src/a.ts", "worker/src/i.ts", "scripts/a.py", ".github/workflows/w.yml"])
+        self.assertEqual(cft.code_paths(self.NO_CODE + self.NEEDS_A_TEST), self.NEEDS_A_TEST)
+        self.assertEqual(cft.code_paths(self.NO_CODE), [])
+        self.assertEqual(cft.code_paths(["website/whats-newer/x.html", "website/whats-new", "docs", "mydocs/a.txt", "a.md.txt"]),
+                         ["website/whats-newer/x.html", "website/whats-new", "docs", "mydocs/a.txt", "a.md.txt"])
 
     def test_script_test_that_crashes_on_the_parent_does_not_count(self):
         cases = {
@@ -448,6 +490,9 @@ class RustRepoTest(unittest.TestCase):
         return self.r.check("--range", f"{self.base}..HEAD", env={"CARGO_TARGET_DIR": self.target})
 
     def test_rust_fix_with_a_failing_test_passes(self):
+        # The parent wraps (an assertion fails there); a + b would panic on overflow, which is not an assertion.
+        self.r.write("crate/src/lib.rs", self.lib("a.wrapping_add(b)", ""))
+        self.base = self.r.commit("feat: wrapping add")
         self.r.write("crate/src/lib.rs", self.lib("a.saturating_add(b)", "\n    #[test]\n    fn saturates() { assert_eq!(add(i32::MAX, 1), i32::MAX); }\n"))
         self.r.commit("fix: adding at the limit saturates")
         code, out = self.run_check()
@@ -485,6 +530,18 @@ class RustRepoTest(unittest.TestCase):
                                  env={"CARGO_TARGET_DIR": self.target})
         self.assertEqual(code, 0, out)
         self.assertIn("allowed for commits from before the run-failure rule", out)
+
+    def test_rust_test_that_only_panics_in_unwrap_on_the_parent_fails_the_check(self):
+        parse = "pub fn parse(s: &str) -> Option<i32> { %s }\n"
+        test = "\n    #[test]\n    fn parses() { assert_eq!(parse(\"5\").unwrap(), 5); }\n"
+        self.r.write("crate/src/lib.rs", self.lib("a + b", "", parse % "let _ = s; None"))
+        self.base = self.r.commit("feat: parse")
+        self.r.write("crate/src/lib.rs", self.lib("a + b", test, parse % "s.parse().ok()"))
+        self.r.commit("fix: parse numbers")
+        code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("rust crate: FAILED", out)
+        self.assertIn("no test runs and fails on an assertion on the parent", out)
 
     def test_rust_test_that_passes_on_the_parent_fails_the_check(self):
         self.r.write("crate/src/lib.rs", self.lib("a + b", "\n    #[test]\n    fn adds_zero() { assert_eq!(add(0, 0), 0); }\n"))

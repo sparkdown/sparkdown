@@ -46,8 +46,10 @@ Then, in a temporary git worktree (your checkout is not touched):
 2. run them: **at least one must run and fail on an assertion**. The check
    reads this from the runners' output, not from exit codes alone:
    - cargo: a test reported `test <name> ... FAILED` whose
-     `---- <name> stdout ----` section shows `panicked at` (an `assert!`,
-     `assert_eq!` or a panic in the test);
+     `---- <name> stdout ----` section shows a failed assertion (`assert!`,
+     `assert_eq!`, `assert_ne!`: the message starts with `assertion`). A panic
+     from `unwrap`, `expect`, an index, `todo!()` or `panic!()`, and an `assert!`
+     with its own message, do not count; use `assert_eq!` for the comparison;
    - vitest: a test the JSON report lists as `failed` with an
      `AssertionError` in its failure messages (what `expect()` throws);
    - a script test: exit status 1 and no crash in the output (a syntax error,
@@ -84,11 +86,13 @@ the parent. Rust tests are chosen by name, so keep names unique.
 
 `No-Test-Reason: <text>` in the commit message (or, for a pull request checked
 as one change, in the pull request description) skips the check for that
-commit, but only when the change touches no code. Code is anything under
-`src-tauri/`, `frontend/src/`, `scripts/`, `worker/` or `.github/workflows/`,
-except Markdown files; `docs/` and `*.md` anywhere are not code
-(`CODE_PREFIXES` in the script). A No-Test-Reason commit that changes code
-fails and names the code files. The text is required, and the run prints
+commit, but only when every changed path is documentation: `docs/**`, a
+Markdown file anywhere (`*.md`, `CHANGELOG.md`) or `website/whats-new/**`. Any other
+path needs a test, including `packaging/`, `frontend/package.json` and the
+lockfile, `frontend/vite.config.ts`, `frontend/index.html`, `website/` outside
+`whats-new/`, `e2e/`, `.cursor/` and `.github/` (`NO_CODE_PREFIXES` in the script).
+A No-Test-Reason commit that changes any of them
+fails and names those files. The text is required, and the run prints
 `NO-TEST OPT-OUT` with the reason and a warning annotation in CI. At the end,
 a passing run lists every opt-out it accepted, one line each:
 `NO-TEST OPT-OUT <sha> <subject> -- Reason: <text>`; the release gate's
