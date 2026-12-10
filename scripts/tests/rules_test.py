@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Tests for the standing-rule checks (docs/rules.md):
+  scripts/check-wording.py + hooks, scripts/check-no-aur.py,
+  scripts/scan-secrets.py, scripts/check-pending-release.sh and its use in
+  scripts/release.sh. Each enforcer has pass and fail cases; fail cases check
+  that the output is neutral (never the matched word).
+Run: bash scripts/tests/rules.sh
+"""
+import base64
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+S = os.path.join(ROOT, "scripts")
+
+
+def w(b64):
+    """A listed term, kept as base64 so this file does not spell it out."""
+    return base64.b64decode(b64).decode()
+
+
+T_WORD = w("c2VjdXJpdHk=")
+T_HYPHEN_A = w("dW5zYWZlLWlubGluZQ==")
+T_HYPHEN_B = w("cHJvdGVjdGVkLWJyYW5jaA==")
+T_SHORT = w("c2FmZQ==")
+T_VERB = w("ZXhwbG9pdA==")
+P_ONE = w("c2Vj")
+P_TWO = w("Y3Zl")
+P_THREE = w("Z2hzYQ==")
+T_PAIR = w("d29ybGQtcmVhZGFibGU=")
+T_ALLOWED_PAIR = w("Y2FzZS1zZW5zaXRpdmU=")
+T_ACRONYM = w("eHNz")
+T_PAST = w("Zm9yZ2Vk")
+
+NEUTRAL_MSG = "commit message uses a term from the wording list"
+NEUTRAL_LINE = "line uses a term from the wording list"
+
+
+def run(cmd, cwd=None, env=None, stdin=None):
+    e = dict(os.environ)
+    e.pop("GITHUB_ACTIONS", None)
+    if env:
+        e.update(env)
+    return subprocess.run(cmd, cwd=cwd, env=e, input=stdin, capture_output=True, text=True)
+
+
+def git(cwd, *args, env=None):
+    p = run(["git", *args], cwd=cwd, env=env)
+    assert p.returncode == 0, (args, p.stderr)
+    return p.stdout.strip()
+
+
+def new_repo(prefix="rules-test-"):
+    d = tempfile.mkdtemp(prefix=prefix)
+    git(d, "init", "-q", "-b", "main")
+    git(d, "config", "user.name", "Test")
+    git(d, "config", "user.email", "test@example.com")
+    git(d, "config", "commit.gpgsign", "false")
+    return d
+
+
+def commit(d, msg, files=None, author=None):
+    for name, text in (files or {}).items():
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+        git(d, "add", name)
+    env = {}
+    if author:
+        env = {"GIT_AUTHOR_NAME": author[0], "GIT_AUTHOR_EMAIL": author[1]}
+    if not files:
+        git(d, "commit", "-q", "--allow-empty", "-m", msg, env=env)
+    else:
+        git(d, "commit", "-q", "-m", msg, env=env)
+    return git(d, "rev-parse", "HEAD")
+
+
+class WordingMessage(unittest.TestCase):
+    def check_message(self, text):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+            f.write(text)
+        try:
+            return run([sys.executable, os.path.join(S, "check-wording.py"), "--message-file", f.name])
+        finally:
+            os.unlink(f.name)
+
+    def test_plain_messages_pass(self):
+        for msg in [
+            "Add a rerun for jobs cancelled for capacity (#272)",
+            "Reopened windows focus the terminal that had focus",
+            "The merge ran safely on a clean tree",       # an adverb is a different word
+            "Add a safeguard for unsaved notes",           # a longer word is a different word
+            "Paths are " + T_ALLOWED_PAIR + " on Linux",   # allowed pair
+            "Match is insensitive to case",
+            "Use a defensive copy of the list",
+            "Wait 5 sec for the prompt",                   # a bare prefix without a number is fine
+            "Fix quit prompt (#273)",
+            "# a comment line is ignored by git\nSubject line",
+        ]:
+            p = self.check_message(msg)
+            self.assertEqual(p.returncode, 0, msg)
+
+    def test_listed_terms_fail_with_neutral_error(self):
+        cases = {
+            "word": "Update the " + T_WORD + " notes",
+            "compound with hyphen": "Allow " + T_HYPHEN_A + " in the page policy",
+            "compound with hyphen (2)": "Document the " + T_HYPHEN_B + " settings",
+            "short word": "Run in " + T_SHORT + " mode",
+            "inflected form": "Stop an " + T_VERB + "ed run",
+            "camelCase": "Rename " + T_WORD.capitalize() + "Panel",
+            "pair": "Files stay " + T_PAIR + " on purpose",
+            "prefix and digits": "Follow up on " + P_ONE.upper() + "-043",
+            "prefix and digits, no dash": P_ONE + "043 follow-up",
+            "prefix and year": P_TWO.upper() + "-2024-1234 follow-up",
+            "advisory id": P_THREE.upper() + "-abcd-efgh-ijkl",
+            "short term": "A " + T_ACRONYM.upper() + " report",
+            "in the body": "Subject line\n\nBody mentions a " + T_PAST + " header.",
+        }
+        for label, msg in cases.items():
+            p = self.check_message(msg)
+            self.assertEqual(p.returncode, 1, label)
+            self.assertIn(NEUTRAL_MSG, p.stderr, label)
+            out = (p.stdout + p.stderr).lower()
+            for term in (T_WORD, T_SHORT, T_VERB, T_ACRONYM, P_TWO, P_THREE, T_PAST, P_ONE + "-0"):
+                self.assertNotIn(term, out, "the output must not echo the term (" + label + ")")
+
+    def test_hash_helper_matches_sha256(self):
+        import hashlib
+        p = run([sys.executable, os.path.join(S, "check-wording.py"), "--hash", "--exact"], stdin="Example")
+        self.assertEqual(p.stdout.split(), [hashlib.sha256(b"example").hexdigest()])
+
+
+class WordingRange(unittest.TestCase):
+    def setUp(self):
+        self.d = new_repo()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        # An old CHANGELOG line with a listed term: not part of the change, not checked.
+        self.base = commit(self.d, "Start", {"CHANGELOG.md": "# Changelog\n\n- old line about " + T_WORD + "\n"})
+
+    def check(self, *extra):
+        head = git(self.d, "rev-parse", "HEAD")
+        return run([sys.executable, os.path.join(S, "check-wording.py"), "--base", self.base, "--head", head, *extra], cwd=self.d)
+
+    def test_clean_range_passes(self):
+        commit(self.d, "Add a feature (#1)", {"a.txt": "a\n"})
+        commit(self.d, "Add another", {"CHANGELOG.md": "# Changelog\n\n- old line about " + T_WORD + "\n- New entry\n"})
+        p = self.check()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_bad_commit_is_named_by_sha_only(self):
+        commit(self.d, "Fine commit", {"a.txt": "a\n"})
+        bad = commit(self.d, "Handle the " + T_VERB + " report", {"b.txt": "b\n"})
+        p = self.check()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("commit " + bad[:7] + ": " + NEUTRAL_MSG, p.stdout)
+        self.assertNotIn(T_VERB, p.stdout + p.stderr)
+
+    def test_changelog_added_line_is_checked_with_its_line_number(self):
+        commit(self.d, "Add an entry", {"CHANGELOG.md": "# Changelog\n\n- old line about " + T_WORD + "\n- Fixed a " + T_PAST + " header\n"})
+        p = self.check()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("CHANGELOG.md:4: " + NEUTRAL_LINE, p.stdout)
+        self.assertNotIn(T_PAST, p.stdout + p.stderr)
+        self.assertNotIn("CHANGELOG.md:3", p.stdout, "the old line is not part of this change")
+
+    def test_bot_commits_are_skipped_only_with_the_option(self):
+        commit(self.d, "Bump a package: release notes mention " + T_WORD + " fixes", {"c.txt": "c\n"},
+               author=("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com"))
+        self.assertEqual(self.check().returncode, 1)
+        self.assertEqual(self.check("--skip-bots").returncode, 0)
+
+    def test_merge_commits_are_not_checked(self):
+        git(self.d, "checkout", "-q", "-b", "side")
+        commit(self.d, "Side work", {"s.txt": "s\n"})
+        git(self.d, "checkout", "-q", "main")
+        commit(self.d, "Main work", {"m.txt": "m\n"})
+        git(self.d, "merge", "-q", "--no-ff", "-m", "Merge " + T_WORD + " branch", "side")
+        p = self.check()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
+class WordingHooks(unittest.TestCase):
+    def setUp(self):
+        self.d = new_repo()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        os.makedirs(os.path.join(self.d, "scripts"))
+        for name in ("check-wording.py", "wording-hashes.txt", "install-hooks.sh"):
+            shutil.copy(os.path.join(S, name), os.path.join(self.d, "scripts", name))
+        shutil.copytree(os.path.join(S, "hooks"), os.path.join(self.d, "scripts", "hooks"))
+        p = run(["bash", "scripts/install-hooks.sh"], cwd=self.d)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(git(self.d, "config", "core.hooksPath"), "scripts/hooks")
+
+    def try_commit(self, msg, files=None):
+        for name, text in (files or {}).items():
+            with open(os.path.join(self.d, name), "w") as f:
+                f.write(text)
+            git(self.d, "add", name)
+        return run(["git", "commit", "-q", "--allow-empty", "-m", msg], cwd=self.d)
+
+    def test_commit_msg_hook_pass_and_fail(self):
+        ok = self.try_commit("Add a plain change (#5)")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        bad = self.try_commit("Tidy the " + T_WORD + " page")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn(NEUTRAL_MSG, bad.stderr)
+        self.assertNotIn(T_WORD, bad.stdout + bad.stderr)
+        self.assertEqual(git(self.d, "rev-list", "--count", "HEAD"), "1", "the rejected commit was not made")
+
+    def test_pre_commit_hook_checks_added_changelog_lines(self):
+        ok = self.try_commit("Add changelog", {"CHANGELOG.md": "# Changelog\n\n- A plain entry\n"})
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        bad = self.try_commit("Add another entry", {"CHANGELOG.md": "# Changelog\n\n- A plain entry\n- Closed a " + T_ACRONYM + " gap\n"})
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("CHANGELOG.md:4: " + NEUTRAL_LINE, bad.stdout + bad.stderr)
+        self.assertNotIn(T_ACRONYM, (bad.stdout + bad.stderr).lower())
+
+    def test_repo_files_do_not_use_listed_terms(self):
+        mine = ["scripts/check-wording.py", "scripts/wording-hashes.txt", "scripts/scan-secrets.py",
+                "scripts/check-no-aur.py", "scripts/check-pending-release.sh", "scripts/install-hooks.sh",
+                "scripts/hooks/commit-msg", "scripts/hooks/pre-commit", "scripts/tests/rules.sh",
+                "scripts/tests/rules_test.py", "docs/rules.md",
+                ".github/workflows/rules.yml", ".github/workflows/scan-logs.yml"]
+        present = [os.path.join(ROOT, m) for m in mine if os.path.exists(os.path.join(ROOT, m))]
+        self.assertGreaterEqual(len(present), 8)
+        p = run([sys.executable, os.path.join(S, "check-wording.py"), "--file", *present])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
+class NoAur(unittest.TestCase):
+    def tree(self, files):
+        d = tempfile.mkdtemp(prefix="aur-test-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        for rel, text in files.items():
+            path = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        return d
+
+    def run_check(self, d):
+        return run([sys.executable, os.path.join(S, "check-no-aur.py"), d])
+
+    def test_this_repo_passes(self):
+        p = self.run_check(ROOT)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_local_pkgbuild_use_passes(self):
+        d = self.tree({
+            "scripts/release.sh": "# then refresh the AUR PKGBUILD from the published .deb\nbash scripts/update-pkgbuild.sh 1.2.3\n",
+            ".github/workflows/linux-package.yml": "      - name: makepkg from the local deb\n        run: makepkg -f --nodeps --noconfirm\n",
+        })
+        self.assertEqual(self.run_check(d).returncode, 0)
+
+    def test_publish_steps_fail(self):
+        bad = {
+            "host": "git remote add aur ssh://aur@aur.archlinux.org/sparkdown-bin.git",
+            "address": "ssh-keyscan aur.archlinux.org >> ~/.ssh/known_hosts",
+            "action": "      - uses: KSXGitHub/github-actions-deploy-aur@v2",
+            "step name": "      - name: Publish to AUR",
+            "job name": "  aur-publish:",
+            "reverse order": "      - name: AUR package upload",
+            "srcinfo": "        run: makepkg --printsrcinfo > .SRCINFO",
+            "secret": "          key: secrets.AUR_SSH_PRIVATE_KEY",
+        }
+        for label, line in bad.items():
+            d = self.tree({".github/workflows/x.yml": "jobs:\n" + line + "\n"})
+            p = self.run_check(d)
+            self.assertEqual(p.returncode, 1, label)
+            self.assertIn(".github/workflows/x.yml:2: AUR publishing is off", p.stdout, label)
+        d = self.tree({"scripts/push.sh": "#!/bin/bash\ngit push aur@aur.archlinux.org:sparkdown-bin.git master\n"})
+        p = self.run_check(d)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("scripts/push.sh:2:", p.stdout)
+
+
+class SecretScan(unittest.TestCase):
+    def scan(self, text, *args):
+        d = tempfile.mkdtemp(prefix="scan-test-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        path = os.path.join(d, "gate.log")
+        with open(path, "w") as f:
+            f.write(text)
+        return run([sys.executable, os.path.join(S, "scan-secrets.py"), d]), path
+
+    def test_clean_output_passes(self):
+        text = "\n".join([
+            "==> cargo test",
+            "TAURI_SIGNING_PRIVATE_KEY: ***",
+            "TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ***",
+            "  TAURI_SIGNING_PRIVATE_KEY: " + "$" + "{{ secrets.TAURI_SIGNING_PRIVATE_KEY }}",
+            "TAURI_SIGNING_PRIVATE_KEY=",
+            "TAURI_SIGNING_PRIVATE_KEY=(set)",
+            "Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue",
+            "-----BEGIN PGP SIGNATURE----- is not a private key",
+            "RWQ" + "A" * 60 + " (a public key is fine)",
+        ]) + "\n"
+        p, _ = self.scan(text)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_hits_report_file_and_line_never_the_value(self):
+        secret_tail = "Zx9Qw3Lm7Vb2Nk5Rt8Yh4Jd6Gf1Ps0Ca"
+        cases = {
+            "private key header": "-----BEGIN " + "OPENSSH PRIVATE KEY-----",
+            "rsign header (base64)": "dW50cnVzdGVkIGNvbW1lbnQ6IHJzaWduIGVuY3J5cHRlZCBzZWNyZXQga2V5" + secret_tail,
+            "minisign body": "RWRTY0Iy" + secret_tail * 3,
+            "env value": "TAURI_SIGNING_PRIVATE_KEY=" + secret_tail,
+            "env value, quoted": 'TAURI_SIGNING_PRIVATE_KEY: "' + secret_tail + '"',
+            "password": "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=hunter2",
+        }
+        for label, line in cases.items():
+            p, path = self.scan("line one\nline two\n" + line + "\nline four\n")
+            self.assertEqual(p.returncode, 1, label)
+            self.assertIn(path + ":3: possible signing secret", p.stdout, label)
+            for piece in (secret_tail, "hunter2"):
+                self.assertNotIn(piece, p.stdout + p.stderr, label)
+
+    def test_stdin_mode(self):
+        p = run([sys.executable, os.path.join(S, "scan-secrets.py"), "--stdin"], stdin="ok\n-----BEGIN " + "PRIVATE KEY-----\n")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("<stdin>:2: possible signing secret", p.stdout)
+
+
+GH_STUB = """#!/bin/bash
+# stand-in for gh: prints the numbers in FAKE_ISSUES / FAKE_PRS (space separated)
+case "$1" in
+  issue) [ "$FAKE_FAIL" = issue ] && exit 1; for n in $FAKE_ISSUES; do echo "$n"; done ;;
+  pr)    [ "$FAKE_FAIL" = pr ] && exit 1; for n in $FAKE_PRS; do echo "$n"; done ;;
+esac
+exit 0
+"""
+
+
+class PendingRelease(unittest.TestCase):
+    def setUp(self):
+        self.bin = tempfile.mkdtemp(prefix="gh-stub-")
+        self.addCleanup(shutil.rmtree, self.bin, ignore_errors=True)
+        path = os.path.join(self.bin, "gh")
+        with open(path, "w") as f:
+            f.write(GH_STUB)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+        self.env = {"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_ISSUES": "", "FAKE_PRS": "", "FAKE_FAIL": ""}
+
+    def check(self, **kw):
+        env = dict(self.env, **kw)
+        return run(["bash", os.path.join(S, "check-pending-release.sh")], env=env)
+
+    def test_nothing_open_passes(self):
+        p = self.check()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("ok:", p.stdout)
+
+    def test_open_issue_or_pr_refuses(self):
+        p = self.check(FAKE_ISSUES="12 15")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("#12 #15", p.stderr)
+        p = self.check(FAKE_PRS="40")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("#40", p.stderr)
+
+    def test_failed_lookup_refuses(self):
+        for which in ("issue", "pr"):
+            p = self.check(FAKE_FAIL=which)
+            self.assertEqual(p.returncode, 2, which)
+            self.assertIn("refusing to release", p.stderr)
+
+    def test_release_script_stops_before_doing_anything_else(self):
+        d = new_repo("release-test-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        os.makedirs(os.path.join(d, "scripts"))
+        for name in ("release.sh", "check-pending-release.sh", "release-notes.py"):
+            shutil.copy(os.path.join(S, name), os.path.join(d, "scripts", name))
+        shutil.copy(os.path.join(ROOT, "CHANGELOG.md"), os.path.join(d, "CHANGELOG.md"))
+        git(d, "add", "-A")
+        git(d, "commit", "-q", "-m", "Start")
+        git(d, "checkout", "-q", "-b", "feature")  # a run that gets past the check stops at the branch test
+        version = None
+        with open(os.path.join(d, "CHANGELOG.md")) as f:
+            for line in f:
+                if line.startswith("## ["):
+                    version = line[4:line.index("]")]
+                    break
+        self.assertIsNotNone(version)
+        blocked = run(["bash", "scripts/release.sh", version], cwd=d, env=dict(self.env, FAKE_ISSUES="7"))
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("pending-release label: #7", blocked.stderr)
+        self.assertNotIn("releases are cut from main", blocked.stderr)
+        passed = run(["bash", "scripts/release.sh", version], cwd=d, env=self.env)
+        self.assertEqual(passed.returncode, 1)
+        self.assertIn("releases are cut from main", passed.stderr)
+        self.assertNotIn("pending-release label", passed.stderr)
+        self.assertEqual(git(d, "tag", "--list"), "", "no tag was made")
+
+
+if __name__ == "__main__":
+    unittest.main()

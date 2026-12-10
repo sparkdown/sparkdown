@@ -189,6 +189,10 @@ if [ "$MANIFEST_ONLY" -eq 1 ]; then
   exit 0
 fi
 
+# One release, no piecemeal: refuse while any open issue or pull request has
+# the pending-release label (scripts/check-pending-release.sh, docs/rules.md).
+bash scripts/check-pending-release.sh || exit 1
+
 BRANCH=$(git branch --show-current)
 if [ "$BRANCH" != "main" ]; then
   echo "error: releases are cut from main (currently on '$BRANCH')" >&2
