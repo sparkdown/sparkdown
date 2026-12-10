@@ -246,3 +246,4 @@ export function restoreLayout(saved: unknown, live: string[]): LayoutNode | null
   }
   return tree;
 }
+// (reworded)
