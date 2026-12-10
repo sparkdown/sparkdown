@@ -86,3 +86,12 @@ release:
    check its theme and layout once on a real desktop.
 8. **Open Folder dialog:** CI opens folders with `sparkdown <dir>` (same routing
    code); pick a folder once in the native dialog per OS.
+
+## Regression journeys (verify-sparkdown)
+
+`.cursor/skills/verify-sparkdown` replays the past UI regressions (one journey
+per entry in its `scenarios/journeys.json`) against a release build on Linux,
+with screenshots and logs as evidence. It uses tauri-driver and needs no
+test-only feature. See its SKILL.md for the bed (private Xvfb, test sshd,
+update stand-in) and the desktop route for macOS. The scenario list belongs to
+the PM and changes only in its own PR (the Scenarios guard workflow checks this).

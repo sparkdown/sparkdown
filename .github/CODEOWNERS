@@ -1,0 +1,5 @@
+# The verify-sparkdown scenario set belongs to the PM (see its README). A
+# scenario change is its own PR, labelled "scenarios"; the Scenarios guard
+# workflow enforces that, and the box gate pins the set's hash.
+/.cursor/skills/verify-sparkdown/scenarios/ @paulovitorjp
+/.github/workflows/scenarios-guard.yml @paulovitorjp
