@@ -18,14 +18,18 @@ When this file and `docs/rules.md` differ, follow `docs/rules.md`.
 
 ## Label queue: pending-release
 
-The GitHub label `pending-release` is the queue of work for the next release.
+The GitHub label `pending-release` (added by PR #277) is the queue of work for
+the next release. Use it; do not add a second label or check.
 
 1. An item merged to main that should go in the next release gets the label
    (on its pull request or issue).
 2. Before a release, list the queue:
    `gh pr list --label pending-release --state merged` and
    `gh issue list --label pending-release`.
-3. When the release is published, remove the label from the items it shipped
+3. `scripts/release.sh` calls `scripts/check-pending-release.sh` and refuses
+   to cut a release while an *open* issue or pull request has the label. A
+   merged pull request with the label does not block it.
+4. When the release is published, remove the label from the items it shipped
    and add a ledger row for the release.
 
 ## Build environment and load caps
@@ -39,7 +43,7 @@ The GitHub label `pending-release` is the queue of work for the next release.
 
 | Check | What it is | Where |
 |---|---|---|
-| Gate | full check of one commit from a fresh clone, prints a PASS/FAIL table (`gate.sh <sha> <ver>`). The box copy was deleted on Dec 9, 2026; it is not in this repository | box |
+| Release gate | full check of one commit from a fresh clone, prints a PASS/FAIL table: `scripts/release-gate.sh <sha> <ver>` (in the repo from pull request #278, not merged yet; the old box copy was deleted on Dec 9, 2026) | `scripts/release-gate.sh` |
 | verify-sparkdown | scripted UI journeys, one per past regression; in progress (pull request #275) | `.cursor/skills/verify-sparkdown` when merged |
 | Post-release verifier | after each publish: latest release, assets, signatures, SHA256SUMS, latest.json, site, Homebrew cask | `scripts/verify-release.py`, `.github/workflows/verify-release.yml`, [docs/verify-release.md](docs/verify-release.md) |
 | Capacity auto-rerun | reruns only the failed jobs of a run that was cancelled because no runner picked it up | `.github/workflows/ci-rerun-capacity.yml` |

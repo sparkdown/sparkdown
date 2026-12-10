@@ -54,6 +54,6 @@ The flow is in `worker.md`:
 3. When the release is published, the label is removed from the items it
    shipped, and a ledger row records the release with the release URL.
 
-A parallel change (`scripts/check-pending-release.sh`) makes the release
+PR #277 added `scripts/check-pending-release.sh`, which makes the release
 script refuse while an *open* issue or pull request still has the label. A
 merged pull request with the label does not block it.

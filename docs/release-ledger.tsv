@@ -14,6 +14,3 @@ date	actor	decision	evidence
 2026-12-09T20:09:24-06:00	unknown	PR #271 merged to main: post-release verifier and its workflow	https://github.com/sparkdown/sparkdown/pull/271 ; merge a96160b283c1227fb8f6918c266f30125002b2b4
 2026-12-09T20:48:23-06:00	unknown	PR #272 merged to main: CI reruns failed jobs when a job was cancelled because no runner picked it up	https://github.com/sparkdown/sparkdown/pull/272 ; merge f371b3da9d5339dd4cee428f8aefe07170097e84
 2026-12-09T20:54:04-06:00	unknown	PR #273 merged to main: check that bug-fix commits have a test that fails on the parent	https://github.com/sparkdown/sparkdown/pull/273 ; merge 97a800b7d128db4f215537f439e6dc938aff9442
-2026-12-09T21:01:31-06:00	Sparky	ship it	PR #1
-2026-12-09T10:00:00-06:00	a	one two three	e
-2026-12-09T21:01:38-06:00	a	d	e
