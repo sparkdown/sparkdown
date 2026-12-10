@@ -46,9 +46,14 @@ The flow is in `worker.md`:
 
 1. An item that is merged to main and should go out in the next release (a
    fix, a feature, a site change) gets the label `pending-release`, on its
-   pull request or its issue.
+   pull request or its issue. An open item can carry it too, to say it is
+   planned for the next release.
 2. Before a release, the queue is the list of labelled items:
    `gh pr list --label pending-release --state merged` and
    `gh issue list --label pending-release`.
 3. When the release is published, the label is removed from the items it
    shipped, and a ledger row records the release with the release URL.
+
+A parallel change (`scripts/check-pending-release.sh`) makes the release
+script refuse while an *open* issue or pull request still has the label. A
+merged pull request with the label does not block it.

@@ -31,7 +31,7 @@ The GitHub label `pending-release` is the queue of work for the next release.
 
 ## Build environment and load caps
 
-- Build environment on the box: `source /workspace/sec-049/env.sh` (Rust and
+- Build environment on the box: `source /workspace/build-env/env.sh` (Rust and
   the library paths for the Debian sysroot).
 - Load caps: `CARGO_BUILD_JOBS=2`, run heavy commands with `nice -n 19`, and
   run vitest with `--maxWorkers=2`.
@@ -40,7 +40,7 @@ The GitHub label `pending-release` is the queue of work for the next release.
 
 | Check | What it is | Where |
 |---|---|---|
-| Gate | full check of one commit from a fresh clone, prints a PASS/FAIL table: `bash gate.sh <sha> <ver>` (box script `/workspace/sec-043/ship/gate.sh`) | box |
+| Gate | full check of one commit from a fresh clone, prints a PASS/FAIL table (`gate.sh <sha> <ver>`). The box copy was deleted on Dec 9, 2026; it is not in this repository | box |
 | verify-sparkdown | scripted UI journeys, one per past regression; in progress (pull request #275) | `.cursor/skills/verify-sparkdown` when merged |
 | Post-release verifier | after each publish: latest release, assets, signatures, SHA256SUMS, latest.json, site, Homebrew cask | `scripts/verify-release.py`, `.github/workflows/verify-release.yml`, [docs/verify-release.md](docs/verify-release.md) |
 | Capacity auto-rerun | reruns only the failed jobs of a run that was cancelled because no runner picked it up | `.github/workflows/ci-rerun-capacity.yml` |
