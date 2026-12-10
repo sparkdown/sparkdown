@@ -57,10 +57,12 @@ def main():
     head = subprocess.run(["git", "-C", a.repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     print(f"verify-sparkdown: {ver} ({sha[:12]}), repo {head[:12]}, scenarios sha256 {digest}")
     rows = []
+    found_ids = set()
     for sc in scen["journeys"]:
         jid = sc["id"]
         if only and jid not in only:
             continue
+        found_ids.add(jid)
         fn = journeys.ALL.get(jid)
         t0 = time.time()
         if fn is None:
@@ -96,6 +98,11 @@ def main():
     for r in rows:
         lines.append(f"| {r['id']} {r['title']} | {r['recheck']} | {r['status']} | {r['seconds']}s | {r['detail'].replace('|', '/')} |")
     (ctx.ev / "summary.md").write_text("\n".join(lines) + "\n")
+    if only:
+        missing = only - found_ids
+        if missing:
+            print(f"VERIFY: FAILED - requested journey IDs not found: {','.join(sorted(missing))}")
+            return 1
     bad = [r["id"] for r in rows if r["status"] not in OK]
     print(f"VERIFY: {'ALL OK' if not bad else 'FAILED ' + ','.join(bad)} ({len(rows)} journeys) -> {ctx.ev}/summary.md")
     return 1 if bad else 0

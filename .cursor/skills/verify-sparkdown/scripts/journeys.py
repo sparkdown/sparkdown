@@ -111,7 +111,9 @@ def j01(ctx):
         A.shot("restored-remote")
         loc3 = sd_sessions(A.lsessions())
         check(not loc3, f"restoring the remote window started local sessions: {loc3}")
-        return "PASS", f"switch closed the local session; Disconnect asked ({t.splitlines()[1] if t else 'text n/a'} … sleep), Cancel kept, Close Terminals stopped the host session; restore came back connected, no local session"
+        lines = t.splitlines() if t else []
+        prompt_text = lines[1] if len(lines) > 1 else (lines[0] if lines else 'text n/a')
+        return "PASS", f"switch closed the local session; Disconnect asked ({prompt_text} … sleep), Cancel kept, Close Terminals stopped the host session; restore came back connected, no local session"
     finally:
         A.close()
 
@@ -346,6 +348,7 @@ def j05(ctx):
         x, y = A.el_center(A.s.find(".update-notes-link", 5))
         A.xclick(x, y, 1)
         call2 = wait_for(lambda: ctx.xdg_open_calls()[n1:], 8, what="xdg-open after a left click")
+        check(any(c.strip() == "https://github.com/sparkdown/sparkdown/releases/tag/v9.9.9" for c in call2), f"left click opened {call2}")
         return "PASS", (f"real middle-click and right-click: nothing opened, dialog stayed, no Open Link; "
                         f"Tab Tab focuses the link, Enter -> xdg-open {call[0].strip()}; left click -> {call2[0].strip()}; no navigation")
     finally:
@@ -574,7 +577,7 @@ def j16(ctx):
         time.sleep(1)
         s2 = sd_sessions(A.lsessions())
         A.shot("handoff")
-        prefixes = {k.rsplit("-bash-", 1)[0] for k in s2}
+        prefixes = {"-".join(k.split("-")[:-2]) for k in s2}
         check(len(s2) == 2 and len(prefixes) == 1 and not any("none" in k for k in s2), f"sessions after the handoff: {s2}")
         marks = {k: ("BBB-MARK" in A.capture(k)) for k in s2}
         check(any(marks.values()), f"no pane in A holds B's shell: {marks}")
@@ -596,8 +599,9 @@ def j16(ctx):
         s3 = sd_sessions(A.lsessions())
         A.s.switch(hF)
         A.shot("folder-window-not-target")
-        check("sd-none-bash-1" in s3, f"with only a folder window left the shell should stay as sd-none-bash-1: {s3}")
-        return "PASS", f"B's shell joined A as a second pane under A's prefix {sorted(s2)}; a folder window is never the target (sd-none-bash-1 kept)"
+        check(any(k.startswith("sd-none-") and k.endswith("-1") for k in s3), f"with only a folder window left the shell should stay as sd-none-<shell>-1: {s3}")
+        none_session = next((k for k in s3 if k.startswith("sd-none-") and k.endswith("-1")), "sd-none-<shell>-1")
+        return "PASS", f"B's shell joined A as a second pane under A's prefix {sorted(s2)}; a folder window is never the target ({none_session} kept)"
     finally:
         A.close()
 

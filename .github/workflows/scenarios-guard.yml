@@ -41,7 +41,7 @@ jobs:
             if ! git cat-file -e "$before:$DIR" 2>/dev/null; then
               echo "no scenario set at $before yet: first import, allowed"; return 0
             fi
-            local files; files=$(git diff --name-only "$@")
+            local files; files=$(git diff --name-only --no-renames "$@")
             local inside outside
             inside=$(printf '%s\n' "$files" | grep -c "^$DIR" || true)
             outside=$(printf '%s\n' "$files" | grep -v "^$DIR" | grep -c . || true)
@@ -58,6 +58,10 @@ jobs:
           }
           if [ "$EVENT" = pull_request ]; then
             MB=$(git merge-base "$BASE" "$HEAD")
+            if [ $(echo "$MB" | wc -l) -ne 1 ]; then
+              echo "::error::Multiple merge bases (criss-cross history). Scenario changes must have a single merge base."
+              exit 1
+            fi
             check "$MB" "$MB" "$HEAD"
           else
             if [ -z "$BEFORE" ] || [ "$BEFORE" = 0000000000000000000000000000000000000000 ]; then
