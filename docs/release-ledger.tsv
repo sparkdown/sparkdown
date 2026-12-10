@@ -1,0 +1,16 @@
+date	actor	decision	evidence
+2026-10-20T12:01:44-06:00	unknown	v0.4.0 published	https://github.com/sparkdown/sparkdown/releases/tag/v0.4.0 ; commit 0cdc94bfb544 ; CI https://github.com/sparkdown/sparkdown/actions/runs/39356360082
+2026-11-05T08:47:11-06:00	unknown	v0.4.1 published	https://github.com/sparkdown/sparkdown/releases/tag/v0.4.1 ; commit a138f339bf43 ; CI https://github.com/sparkdown/sparkdown/actions/runs/39982959334
+2026-11-10T16:25:21-06:00	unknown	v0.4.2 published	https://github.com/sparkdown/sparkdown/releases/tag/v0.4.2 ; commit 2a4682065579 ; CI https://github.com/sparkdown/sparkdown/actions/runs/42740178955
+2026-11-17T12:37:21-06:00	unknown	v0.4.3 published	https://github.com/sparkdown/sparkdown/releases/tag/v0.4.3 ; commit 0679c3ac4f98 ; CI https://github.com/sparkdown/sparkdown/actions/runs/43895958328
+2026-11-20T21:14:16-06:00	unknown	v0.4.4 published	https://github.com/sparkdown/sparkdown/releases/tag/v0.4.4 ; commit 12a5445a0778 ; CI https://github.com/sparkdown/sparkdown/actions/runs/44859020190
+2026-11-21T09:46:49-06:00	unknown	v0.4.5 published	https://github.com/sparkdown/sparkdown/releases/tag/v0.4.5 ; commit 65064fdc8174 ; CI https://github.com/sparkdown/sparkdown/actions/runs/44919647779
+2026-11-26T09:48:49-06:00	unknown	v0.4.6 published	https://github.com/sparkdown/sparkdown/releases/tag/v0.4.6 ; commit 269cf9dd14e4 ; CI https://github.com/sparkdown/sparkdown/actions/runs/45849656063
+2026-11-26T23:48:31-06:00	unknown	v0.4.7 published	https://github.com/sparkdown/sparkdown/releases/tag/v0.4.7 ; commit cded83e6c936 ; CI https://github.com/sparkdown/sparkdown/actions/runs/45946691453
+2026-12-07T16:01:32-06:00	unknown	v0.4.8 published	https://github.com/sparkdown/sparkdown/releases/tag/v0.4.8 ; commit 4d5e289e0883 ; CI https://github.com/sparkdown/sparkdown/actions/runs/47926853553
+2026-12-08T11:50:13-06:00	unknown	v0.4.9 published	https://github.com/sparkdown/sparkdown/releases/tag/v0.4.9 ; commit 6aa4cb7e66fc ; CI https://github.com/sparkdown/sparkdown/actions/runs/48121206035
+2026-12-08T12:12:44-06:00	unknown	PR #269 merged to main: website links to the v0.4.9 downloads and What's new has 0.4.9	https://github.com/sparkdown/sparkdown/pull/269 ; merge 54b73c45b656dfc6c6c1dd97308159bd3773efd6
+2026-12-08T13:29:34-06:00	unknown	PR #270 merged to main: website takes the DMG size from the pinned release	https://github.com/sparkdown/sparkdown/pull/270 ; merge e6eefa03f1f64f07b6b8a5aaeafd5304750aa0c8
+2026-12-09T20:09:24-06:00	unknown	PR #271 merged to main: post-release verifier and its workflow	https://github.com/sparkdown/sparkdown/pull/271 ; merge a96160b283c1227fb8f6918c266f30125002b2b4
+2026-12-09T20:48:23-06:00	unknown	PR #272 merged to main: CI reruns failed jobs when a job was cancelled because no runner picked it up	https://github.com/sparkdown/sparkdown/pull/272 ; merge f371b3da9d5339dd4cee428f8aefe07170097e84
+2026-12-09T20:54:04-06:00	unknown	PR #273 merged to main: check that bug-fix commits have a test that fails on the parent	https://github.com/sparkdown/sparkdown/pull/273 ; merge 97a800b7d128db4f215537f439e6dc938aff9442
