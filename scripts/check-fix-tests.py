@@ -541,7 +541,7 @@ def collect_units(repo, args):
         considered = 0
     for sha in args.commit or []:
         add(sha, forced=True)
-    return units, considered, base
+    return units, considered, base, head
 
 
 def main(argv):
@@ -565,12 +565,12 @@ def main(argv):
         print(msg, flush=True)
 
     try:
-        units, considered, base = collect_units(repo, args)
+        units, considered, base, head = collect_units(repo, args)
     except GitError as e:
         say(f"ERROR  {e}")
         return 2
     if base:
-        say(f"range {base}..{args.head}: {considered} commit(s), {len(units)} fix commit(s) to check")
+        say(f"range {base}..{head}: {considered} commit(s), {len(units)} fix commit(s) to check")
     if args.plan:
         needs_rust = needs_node = False
         node_dirs = set()
