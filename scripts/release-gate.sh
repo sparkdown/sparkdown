@@ -3,7 +3,9 @@
 # exact commit and prints a PASS/FAIL table. Nothing is pushed, tagged or
 # released.
 #
-# Usage:   scripts/release-gate.sh <full-or-short-sha> [expected-version]
+# Usage:   scripts/release-gate.sh [--release] <full-or-short-sha> [expected-version]
+#          --release: the run is for a release (scripts/release.sh passes it);
+#          GATE_ALLOW_PENDING is refused.
 #          expected-version defaults to the version in src-tauri/tauri.conf.json
 #          at that commit. Pass it to also pin the version.
 #
@@ -17,10 +19,13 @@
 #          CARGO_BUILD_JOBS    default 2
 #          SMOKE_SECONDS       headless launch length (default 15)
 #          KEEP_TARGET=1       keep the cargo target dir after the run
-#          SCENARIOS_PIN       sha256 of .cursor/skills/verify-sparkdown/scenarios
-#                              (default: the value pinned below)
 #          VERIFY_ENV=<file>   env file for the verify-sparkdown test bed
-#          GATE_STRICT=1       a PENDING step fails the gate
+#          GATE_ALLOW_PENDING=1  local runs only: PENDING steps do not fail the
+#                              run. The summary says so, and it never prints
+#                              ALL PASS. Refused with --release.
+#
+# Exit status: 0 every step PASS; 1 a step failed or is PENDING; 2 the gate
+# could not start (missing tool, bad arguments, refused setting).
 #
 # The gate reads no credentials. Before the first step it removes the usual
 # token and signing variables from its own environment, so no step (and no
@@ -37,16 +42,26 @@ if [ "${SPARKDOWN_GATE_NICED:-}" != 1 ] && command -v nice >/dev/null; then
 fi
 
 # Pinned scenario set (see .cursor/skills/verify-sparkdown/scenarios/README.md).
-# Only the PM changes this value, in a commit of its own.
-SCENARIOS_PIN_DEFAULT="630cb4d80e6dcde2915e331fe9556ab09cc395c0526b8c3cf1162c7087535362"
+# Only the PM changes this value, in a commit of its own; CODEOWNERS lists
+# this file. There is no environment override.
+readonly SCENARIOS_PIN="630cb4d80e6dcde2915e331fe9556ab09cc395c0526b8c3cf1162c7087535362"
 
-SHA="${1:?usage: release-gate.sh <sha> [expected-version]}"
+RELEASE_MODE=0
+if [ "${1:-}" = --release ]; then RELEASE_MODE=1; shift; fi
+ALLOW_PENDING=0
+if [ -n "${GATE_ALLOW_PENDING:-}" ] && [ "$GATE_ALLOW_PENDING" != 0 ]; then
+  if [ $RELEASE_MODE -eq 1 ]; then
+    echo "release-gate: GATE_ALLOW_PENDING is for local runs only; a release run refuses it" >&2
+    exit 2
+  fi
+  ALLOW_PENDING=1
+fi
+SHA="${1:?usage: release-gate.sh [--release] <sha> [expected-version]}"
 EXPECT_VERSION="${2:-}"
 GATE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="${SRC:-https://github.com/sparkdown/sparkdown.git}"
 WORK="${WORK:-${TMPDIR:-/tmp}/sparkdown-gate-${SHA:0:7}}"
 SMOKE_SECONDS="${SMOKE_SECONDS:-15}"
-SCENARIOS_PIN="${SCENARIOS_PIN:-$SCENARIOS_PIN_DEFAULT}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export CARGO_TERM_COLOR=never
 export CI=true
@@ -88,6 +103,12 @@ else
   BUILD_ENV_NOTE="build env: system toolchain (no $BUILD_ENV)"
 fi
 
+# A fresh box can have rustup with no default toolchain: use stable then.
+if command -v rustup >/dev/null && [ -z "${RUSTUP_TOOLCHAIN:-}" ] && ! rustup show active-toolchain >/dev/null 2>&1; then
+  export RUSTUP_TOOLCHAIN=stable
+  BUILD_ENV_NOTE="$BUILD_ENV_NOTE; no default Rust toolchain, using RUSTUP_TOOLCHAIN=stable"
+fi
+
 missing=()
 for t in git node npm npx cargo python3 xvfb-run timeout setsid; do
   command -v "$t" >/dev/null || missing+=("$t")
@@ -111,6 +132,8 @@ find "$LOGS" -mindepth 1 -maxdepth 1 -name '*.log' -type f -delete
 
 echo "=== gate start $(date '+%Y-%m-%d %H:%M:%S %Z') ==="
 echo "$BUILD_ENV_NOTE"
+[ $RELEASE_MODE -eq 1 ] && echo "mode: release (PENDING fails, GATE_ALLOW_PENDING refused)"
+[ $ALLOW_PENDING -eq 1 ] && echo "mode: GATE_ALLOW_PENDING=1 (local only; this run is not valid for a release)"
 free_gb=$(df -Pk "$WORK" | awk 'NR==2 {print int($4/1048576)}')
 echo "free space in $WORK: ${free_gb}G"
 [ "${free_gb:-0}" -lt 25 ] && echo "WARNING: less than 25G free"
@@ -191,7 +214,25 @@ step npm-ci      in_frontend npm ci --no-fund
 step tsc-noemit  in_frontend npx --no-install tsc --noEmit
 step npm-test    in_frontend npx --no-install vitest run --maxWorkers=2
 step npm-build   in_frontend npm run build
-step npm-audit   in_frontend npm audit --audit-level=high
+# Same retry as CI (up to 3 attempts, 15 s apart), but only when the output
+# shows a registry or network error. Audit findings fail on the first attempt.
+npm_audit() {
+  local attempt=1 max=3 rc out
+  while :; do
+    out=$(cd "$REPO/frontend" && npm audit --audit-level=high 2>&1); rc=$?
+    printf '%s
+' "$out"
+    [ $rc -eq 0 ] && return 0
+    if [ $attempt -ge $max ] || ! printf '%s
+' "$out" | grep -qiE 'ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|socket hang up|network (error|request)|audit endpoint returned an error|code E(429|5[0-9][0-9])|(429|500|502|503|504) (Too Many|Internal|Bad Gateway|Service Unavailable|Gateway)'; then
+      return $rc
+    fi
+    echo "npm audit: registry or network error (exit $rc); retry $attempt/$max in 15s"
+    attempt=$((attempt + 1))
+    sleep 15
+  done
+}
+step npm-audit   npm_audit
 
 # --- 4. rust -------------------------------------------------------------------
 in_rust() { (cd "$REPO/src-tauri" && "$@"); }
@@ -276,18 +317,63 @@ if [ -f "$SKILL/scripts/verify.py" ]; then
     [ "$got" = "$SCENARIOS_PIN" ]
   }
   step verify-scenarios-pin scenarios_pin
+  # Reads results.json, not only the exit code: every journey must be PASS.
+  # PARTIAL (or any other status) fails. DESKTOP passes only when the row
+  # names its evidence ("evidence": a path or a list of paths, relative to the
+  # evidence dir) and each file exists and is not empty.
+  verify_results() {
+    python3 - "$1" "$2" "$FULL_SHA" "$BIN" <<'PY'
+import hashlib, json, os, sys
+path, ev, sha, binp = sys.argv[1:5]
+res = json.load(open(path))
+rows = res.get("journeys") or []
+bad = []
+if not rows:
+    bad.append("results.json lists no journeys")
+if res.get("repo_head") and res["repo_head"] != sha:
+    bad.append(f"results.json is for {res['repo_head']}, not {sha}")
+h = hashlib.sha256(open(binp, "rb").read()).hexdigest()
+if res.get("binary_sha256") != h:
+    bad.append("binary sha256 in results.json does not match the gate's binary")
+for r in rows:
+    jid, st = r.get("id", "?"), r.get("status", "?")
+    if st == "PASS":
+        verdict = "ok"
+    elif st == "DESKTOP":
+        att = r.get("evidence")
+        files = [att] if isinstance(att, str) else list(att or [])
+        missing = [f for f in files
+                   if not os.path.isfile(os.path.join(ev, f)) or os.path.getsize(os.path.join(ev, f)) == 0]
+        if not files:
+            verdict = "FAIL (DESKTOP with no evidence attached)"
+        elif missing:
+            verdict = "FAIL (DESKTOP evidence missing: " + ", ".join(missing) + ")"
+        else:
+            verdict = "ok (DESKTOP, evidence: " + ", ".join(files) + ")"
+    else:
+        verdict = f"FAIL ({st})"
+    print(f"{jid:5} {st:8} {verdict}")
+    if not verdict.startswith("ok"):
+        bad.append(f"{jid} {st}")
+if bad:
+    print("verify-ui FAILED: " + "; ".join(bad))
+    sys.exit(1)
+print(f"verify-ui: {len(rows)} journeys ok")
+PY
+  }
   verify_ui() {
     local ev="$WORK/verify-evidence" rc
     if [ -n "${VERIFY_ENV:-}" ]; then set +u; source "$VERIFY_ENV"; set -u; fi
-    mkdir -p "$ev"
+    rm -rf "$ev"; mkdir -p "$ev"
     if ! (cd "$SKILL/scripts" && python3 harness.py up); then
       (cd "$SKILL/scripts" && python3 harness.py down)
       return 1
     fi
     (cd "$SKILL/scripts" && python3 verify.py --bin "$BIN" --evidence "$ev" --repo "$REPO"); rc=$?
     (cd "$SKILL/scripts" && python3 harness.py down)
-    echo "evidence: $ev"
-    return $rc
+    echo "verify.py exit $rc; evidence: $ev"
+    [ -f "$ev/results.json" ] || { echo "no results.json"; return 1; }
+    verify_results "$ev/results.json" "$ev"
   }
   step verify-ui verify_ui
 else
@@ -316,11 +402,16 @@ echo "================ GATE SUMMARY @ ${FULL_SHA:0:12} ================"
 printf '%s\n' "${RESULTS[@]}"
 echo "total: $(( $(date +%s) - START ))s   logs: $LOGS"
 if [ $FAILED -ne 0 ]; then
+  [ ${#PENDING[@]} -gt 0 ] && echo "PENDING: ${PENDING[*]}"
   echo "GATE: FAILED"; exit 1
 fi
 if [ ${#PENDING[@]} -gt 0 ]; then
-  echo "GATE: ALL PASS, ${#PENDING[@]} PENDING (${PENDING[*]})"
-  [ "${GATE_STRICT:-}" = 1 ] && exit 1
-  exit 0
+  if [ $ALLOW_PENDING -eq 1 ]; then
+    echo "GATE: NOT A RELEASE PASS. No step failed, but ${#PENDING[@]} step(s) are PENDING (${PENDING[*]})."
+    echo "      GATE_ALLOW_PENDING=1 was used (local only); a release run fails on PENDING."
+    exit 0
+  fi
+  echo "GATE: FAILED, ${#PENDING[@]} step(s) PENDING (${PENDING[*]}). PENDING fails the gate."
+  exit 1
 fi
 echo "GATE: ALL PASS"
