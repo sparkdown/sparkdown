@@ -342,3 +342,32 @@ jobs:
         run: |
           python3 scripts/check-fix-tests.py --base-ref "origin/$BASE_REF" --pr-title "$PR_TITLE" \
             --pr-body-file "$RUNNER_TEMP/pr-body.txt"
+
+  release-ledger:
+    name: Release ledger (append-only)
+    # docs/release-ledger.tsv only grows: earlier lines cannot change or be
+    # removed, and every line has the four columns (docs/release-ledger.md).
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Ledger scripts' tests
+        run: bash scripts/tests/ledger.sh
+      - name: Compare the ledger with the earlier commit
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "pull_request" ]; then
+            base="$PR_BASE_SHA"
+          elif [ "$EVENT" = "push" ] && [ -n "${PUSH_BEFORE:-}" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            base="$PUSH_BEFORE"
+          else
+            base="$(git rev-parse HEAD)"
+          fi
+          python3 scripts/ledger-check.py --base "$base"
