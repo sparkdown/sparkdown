@@ -10,6 +10,7 @@
 /scripts/release.sh @paulovitorjp
 /scripts/check-gate-pass.py @paulovitorjp
 /scripts/release-tag.sh @paulovitorjp
+/scripts/check-release-versions.py @paulovitorjp
 /.github/workflows/release-gate.yml @paulovitorjp
 /.github/workflows/release-gate-ledger.yml @paulovitorjp
 

@@ -43,6 +43,7 @@ on:
       - scripts/check-fix-tests.py
       - scripts/release.sh
       - scripts/release-tag.sh
+      - scripts/check-release-versions.py
       - scripts/ledger-append.py
       - scripts/ledger-check.py
       - scripts/ledger_common.py

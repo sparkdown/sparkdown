@@ -716,7 +716,48 @@ class ReleaseTag(unittest.TestCase):
         self.git(self.mac, "add", "x.txt")
         p = self.tag()
         self.assertEqual(p.returncode, 1)
-        self.assertIn("files are staged", p.stderr)
+        self.assertIn("tracked files are changed or staged", p.stderr)
+        self.git(self.mac, "reset", "-q")
+        with open(os.path.join(self.mac, "scripts", "release-tag.sh"), "a") as f:
+            f.write("# edited\n")
+        p = self.tag()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("tracked files are changed or staged", p.stderr)
+
+
+class ReleaseVersions(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="release-versions-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        for p in ("src-tauri/tauri.conf.json", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock",
+                  "frontend/package.json", "frontend/package-lock.json"):
+            os.makedirs(os.path.join(self.dir, os.path.dirname(p)), exist_ok=True)
+            shutil.copy(os.path.join(ROOT, p), os.path.join(self.dir, p))
+        import json
+        with open(os.path.join(ROOT, "src-tauri/tauri.conf.json")) as f:
+            self.version = json.load(f)["version"]
+
+    def check(self, version):
+        return run([sys.executable, os.path.join(S, "check-release-versions.py"), version, self.dir])
+
+    def test_repo_versions_agree(self):
+        p = self.check(self.version)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_each_field_is_checked(self):
+        p = self.check("99.0.0")
+        self.assertEqual(p.returncode, 1)
+        for name in ("tauri.conf.json", "Cargo.toml", "Cargo.lock (sparkdown)", "frontend/package.json",
+                     "frontend/package-lock.json", 'packages[""]'):
+            self.assertIn(name, p.stderr)
+        path = os.path.join(self.dir, "src-tauri/Cargo.lock")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(text.replace('name = "sparkdown"\nversion = "%s"' % self.version, 'name = "sparkdown"\nversion = "0.0.1"'))
+        p = self.check(self.version)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("Cargo.lock (sparkdown) is at 0.0.1", p.stderr)
 
 
 class ReleaseScriptGate(unittest.TestCase):
@@ -743,6 +784,14 @@ class ReleaseScriptGate(unittest.TestCase):
         with open(os.path.join(S, "release-tag.sh")) as f:
             tag = "\n".join(l for l in f.read().splitlines() if not l.lstrip().startswith("#"))
         self.assertEqual([l.strip() for l in tag.splitlines() if "git push" in l], ['git push origin "refs/tags/v$VERSION"'])
+
+    def test_nothing_is_rewritten_before_the_tag(self):
+        for cmd in ("npm version", "cargo update", "sed -i", "git add"):
+            self.assertNotIn(cmd, self.code, cmd)
+        self.assertIn('python3 scripts/check-release-versions.py "$VERSION"', self.code)
+        self.assertLess(self.src.index("check-release-versions.py"), self.src.index("Loading the updater signing key"))
+        build = self.src.index("bash scripts/package-macos.sh")
+        self.assertIn("--untracked-files=no", self.src[build:self.src.index("sign-macos-updater.sh")])
 
     def test_aur_pkgbuild_is_not_committed_or_pushed(self):
         self.assertNotIn("update-pkgbuild.sh", self.code)

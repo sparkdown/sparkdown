@@ -20,8 +20,9 @@
 # Steps: verify clean tree on main, HEAD on origin/main -> check that a strict
 # release-gate PASS is on record for HEAD (scripts/check-gate-pass.py; the
 # gate itself runs in the Strict release gate workflow, never on the Mac) ->
-# load the updater signing key -> run full test suite -> check the versions
-# (already bumped on main) -> build + package .dmg and the signed updater
+# check every version is already <version> (scripts/check-release-versions.py;
+# nothing is rewritten) -> load the updater signing key -> run full test suite
+# -> build + package .dmg and the signed updater
 # .app.tar.gz -> tag v<version> and push only the tag (scripts/release-tag.sh;
 # main is never pushed) -> create GitHub release -> wait for the Linux workflow ->
 # write + upload latest.json (the auto-update manifest).
@@ -235,12 +236,9 @@ if ! git merge-base --is-ancestor "$RELEASE_SHA" origin/main; then
   echo "error: HEAD $RELEASE_SHA is not on origin/main; release a commit of main" >&2
   exit 1
 fi
-CONF_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' src-tauri/tauri.conf.json)
-if [ "$CONF_VERSION" != "$VERSION" ]; then
-  echo "error: src-tauri/tauri.conf.json is at $CONF_VERSION, not $VERSION. Bump the versions on main," >&2
-  echo "       run the Release gate workflow on that commit, then run release.sh again from it." >&2
-  exit 1
-fi
+# Every version field must already be $VERSION: nothing is rewritten here, so
+# the tag goes on the gated commit as it is.
+python3 scripts/check-release-versions.py "$VERSION" || exit 1
 echo "==> Checking for a strict release-gate PASS on $RELEASE_SHA"
 if ! python3 scripts/check-gate-pass.py "$RELEASE_SHA"; then
   echo "error: run the Release gate workflow on $RELEASE_SHA first:" >&2
@@ -300,18 +298,14 @@ else
   echo "warning: cargo-audit not installed; skipping (CI still runs it)" >&2
 fi
 
-echo "==> Bumping versions to $VERSION"
-# tauri.conf.json drives the bundle; Cargo.toml and package.json follow.
-sed -i '' "s/^  \"version\": \".*\",/  \"version\": \"$VERSION\",/" src-tauri/tauri.conf.json
-sed -i '' "s/^version = \".*\"/version = \"$VERSION\"/" src-tauri/Cargo.toml
-# --allow-same-version so a re-run after a partial release (versions already
-# bumped) doesn't abort here.
-(cd frontend && npm version "$VERSION" --allow-same-version --no-git-tag-version >/dev/null)
-# Refresh Cargo.lock's own-package version entry.
-(cd src-tauri && cargo update --workspace --quiet)
-
 echo "==> Building release bundle"
 bash scripts/package-macos.sh
+# The build must not change tracked files: what was built is the gated commit.
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  echo "error: the build changed tracked files; nothing was signed, tagged or pushed:" >&2
+  git status --short --untracked-files=no >&2
+  exit 1
+fi
 
 # Sign the updater tarball with its final published name. Key and password
 # are passed only to the signer (not the build), then unset.
@@ -339,8 +333,6 @@ MAC_TGZ_LOCAL_SIZE=$(stat -f %z "$UPDATER_TGZ")
 cp "$UPDATER_TGZ" "$UPDATER_TGZ.sig" "$UPLOAD_DIR/"
 
 echo "==> Tagging v$VERSION and pushing the tag"
-git add src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock \
-        frontend/package.json frontend/package-lock.json
 # The versions were bumped on main before the gate ran, so there is nothing to
 # commit: the tag goes on the gated commit. release-tag.sh checks that nothing
 # is staged, that HEAD is still the gated commit and that the PASS is on record
