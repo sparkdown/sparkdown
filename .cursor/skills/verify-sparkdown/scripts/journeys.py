@@ -511,6 +511,9 @@ def j17(ctx):
     ev.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, CARGO_BUILD_JOBS=os.environ.get("CARGO_BUILD_JOBS", "2"))
     env.setdefault("RUSTUP_TOOLCHAIN", "stable")  # a rustup home without a default toolchain
+    sysroot = env.get("SD_SYSROOT")
+    if sysroot and not shutil.which("pkg-config") and (pathlib.Path(sysroot) / "usr/bin/pkgconf").exists():
+        env.setdefault("PKG_CONFIG", str(pathlib.Path(sysroot) / "usr/bin/pkgconf"))  # the build sysroot's own pkgconf
     rc, out = run_cmd(["nice", "-n", "19", "cargo", "test", "--locked", "user_run::tests::run_argv"], ctx.repo / "src-tauri", env, 3600)
     (ev / "cargo-test.log").write_text(out)
     m = re.search(r"test result: ok\. (\d+) passed", out)
