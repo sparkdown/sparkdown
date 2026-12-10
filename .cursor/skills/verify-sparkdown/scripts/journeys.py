@@ -513,7 +513,11 @@ def j17(ctx):
     env.setdefault("RUSTUP_TOOLCHAIN", "stable")  # a rustup home without a default toolchain
     sysroot = env.get("SD_SYSROOT")
     if sysroot and not shutil.which("pkg-config") and (pathlib.Path(sysroot) / "usr/bin/pkgconf").exists():
-        env.setdefault("PKG_CONFIG", str(pathlib.Path(sysroot) / "usr/bin/pkgconf"))  # the build sysroot's own pkgconf
+        sr = pathlib.Path(sysroot)
+        env.setdefault("PKG_CONFIG", str(sr / "usr/bin/pkgconf"))
+        env.setdefault("PKG_CONFIG_SYSROOT_DIR", sysroot)
+        env.setdefault("PKG_CONFIG_LIBDIR", f"{sr}/usr/lib/x86_64-linux-gnu/pkgconfig:{sr}/usr/share/pkgconfig")
+        env.setdefault("LD_LIBRARY_PATH", f"{sr}/usr/lib/x86_64-linux-gnu:{sr}/usr/lib")
     rc, out = run_cmd(["nice", "-n", "19", "cargo", "test", "--locked", "user_run::tests::run_argv"], ctx.repo / "src-tauri", env, 3600)
     (ev / "cargo-test.log").write_text(out)
     m = re.search(r"test result: ok\. (\d+) passed", out)
