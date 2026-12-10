@@ -1,0 +1,389 @@
+﻿2026-12-08T15:15:44.1420049Z Current runner version: '2.338.2'
+2026-12-08T15:15:44.1449026Z ##[group]Runner Image Provisioner
+2026-12-08T15:15:44.1450283Z Hosted Compute Agent
+2026-12-08T15:15:44.1451027Z Version: 20261111.635
+2026-12-08T15:15:44.1451835Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-12-08T15:15:44.1452852Z Build Date: 2026-11-11T01:49:01Z
+2026-12-08T15:15:44.1453695Z Worker ID: {ad6b7fda-be46-4e28-8fd6-2a7cc3c15f22}
+2026-12-08T15:15:44.1454619Z Region: eastus2
+2026-12-08T15:15:44.1455343Z Cloud: Azure
+2026-12-08T15:15:44.1456007Z ##[endgroup]
+2026-12-08T15:15:44.1457908Z ##[group]Operating System
+2026-12-08T15:15:44.1458680Z Ubuntu
+2026-12-08T15:15:44.1459370Z 26.04.1
+2026-12-08T15:15:44.1460024Z LTS
+2026-12-08T15:15:44.1460686Z ##[endgroup]
+2026-12-08T15:15:44.1461428Z ##[group]Runner Image
+2026-12-08T15:15:44.1462157Z Image: ubuntu-26.04
+2026-12-08T15:15:44.1462833Z Version: 20261129.15.1
+2026-12-08T15:15:44.1464504Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261129.15/images/ubuntu/Ubuntu2604-Readme.md
+2026-12-08T15:15:44.1466677Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261129.15
+2026-12-08T15:15:44.1467914Z ##[endgroup]
+2026-12-08T15:15:44.1469820Z ##[group]GITHUB_TOKEN Permissions
+2026-12-08T15:15:44.1472241Z Contents: read
+2026-12-08T15:15:44.1473085Z Metadata: read
+2026-12-08T15:15:44.1473770Z ##[endgroup]
+2026-12-08T15:15:44.1476292Z Secret source: Actions
+2026-12-08T15:15:44.1477690Z Cache mode: write
+2026-12-08T15:15:44.1479167Z Prepare workflow directory
+2026-12-08T15:15:44.1944620Z Prepare all required actions
+2026-12-08T15:15:44.2002231Z Getting action download info
+2026-12-08T15:15:44.3944107Z Download action repository 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' (SHA:3d3c42e5aac5ba805825da76410c181273ba90b1)
+2026-12-08T15:15:44.7211694Z Download action repository 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333' (SHA:9000827ccba6bdab643e8b6fd33ac0654aef8333)
+2026-12-08T15:15:44.9094819Z Download action repository 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9' (SHA:cf430e030ddbb5b0abf93d22962f4752f3646cd9)
+2026-12-08T15:15:45.2156886Z Complete job name: E2E summary (all OSes)
+2026-12-08T15:15:45.2925513Z ##[group]Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+2026-12-08T15:15:45.2926681Z with:
+2026-12-08T15:15:45.2927065Z   persist-credentials: false
+2026-12-08T15:15:45.2927542Z   repository: sparkdown/sparkdown
+2026-12-08T15:15:45.2931712Z   token: ***
+2026-12-08T15:15:45.2932091Z   ssh-strict: true
+2026-12-08T15:15:45.2932476Z   ssh-user: git
+2026-12-08T15:15:45.2932843Z   clean: true
+2026-12-08T15:15:45.2933220Z   sparse-checkout-cone-mode: true
+2026-12-08T15:15:45.2933697Z   fetch-depth: 1
+2026-12-08T15:15:45.2934129Z   fetch-tags: false
+2026-12-08T15:15:45.2934531Z   show-progress: true
+2026-12-08T15:15:45.2934935Z   lfs: false
+2026-12-08T15:15:45.2935288Z   submodules: false
+2026-12-08T15:15:45.2935682Z   set-safe-directory: true
+2026-12-08T15:15:45.2936163Z   allow-unsafe-pr-checkout: false
+2026-12-08T15:15:45.2936925Z env:
+2026-12-08T15:15:45.2937278Z   CARGO_TERM_COLOR: always
+2026-12-08T15:15:45.2937692Z ##[endgroup]
+2026-12-08T15:15:45.9125510Z Syncing repository: sparkdown/sparkdown
+2026-12-08T15:15:45.9128661Z ##[group]Getting Git version info
+2026-12-08T15:15:45.9129735Z Working directory is '/home/runner/work/sparkdown/sparkdown'
+2026-12-08T15:15:45.9131825Z [command]/usr/bin/git version
+2026-12-08T15:15:45.9137218Z git version 2.56.1
+2026-12-08T15:15:45.9155232Z ##[endgroup]
+2026-12-08T15:15:45.9167069Z Temporarily overriding HOME='/home/runner/work/_temp/089ccedc-3bb6-42af-8bc2-13fb1f5eb8e5' before making global git config changes
+2026-12-08T15:15:45.9171401Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-08T15:15:45.9175734Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/sparkdown/sparkdown
+2026-12-08T15:15:45.9244593Z Deleting the contents of '/home/runner/work/sparkdown/sparkdown'
+2026-12-08T15:15:45.9249094Z ##[group]Determining repository object format
+2026-12-08T15:15:45.9251911Z ##[endgroup]
+2026-12-08T15:15:45.9254623Z ##[group]Initializing the repository
+2026-12-08T15:15:45.9257245Z [command]/usr/bin/git init /home/runner/work/sparkdown/sparkdown
+2026-12-08T15:15:45.9362057Z hint: Using 'master' as the name for the initial branch. This default branch name
+2026-12-08T15:15:45.9365554Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+2026-12-08T15:15:45.9369256Z hint: to use in all of your new repositories, which will suppress this warning,
+2026-12-08T15:15:45.9372256Z hint: call:
+2026-12-08T15:15:45.9374125Z hint:
+2026-12-08T15:15:45.9376235Z hint: 	git config --global init.defaultBranch <name>
+2026-12-08T15:15:45.9379136Z hint:
+2026-12-08T15:15:45.9380793Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+2026-12-08T15:15:45.9383524Z hint: 'development'. The just-created branch can be renamed via this command:
+2026-12-08T15:15:45.9385718Z hint:
+2026-12-08T15:15:45.9387010Z hint: 	git branch -m <name>
+2026-12-08T15:15:45.9388151Z hint:
+2026-12-08T15:15:45.9389526Z hint: Disable this message with "git config set advice.defaultBranchName false"
+2026-12-08T15:15:45.9392356Z Initialized empty Git repository in /home/runner/work/sparkdown/sparkdown/.git/
+2026-12-08T15:15:45.9397081Z [command]/usr/bin/git remote add origin https://github.com/sparkdown/sparkdown
+2026-12-08T15:15:45.9448559Z ##[endgroup]
+2026-12-08T15:15:45.9451363Z ##[group]Disabling automatic garbage collection
+2026-12-08T15:15:45.9453322Z [command]/usr/bin/git config --local gc.auto 0
+2026-12-08T15:15:45.9512005Z ##[endgroup]
+2026-12-08T15:15:45.9514587Z ##[group]Setting up auth
+2026-12-08T15:15:45.9515662Z Removing SSH command configuration
+2026-12-08T15:15:45.9517478Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-08T15:15:45.9559818Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-08T15:15:46.0031915Z Removing HTTP extra header
+2026-12-08T15:15:46.0038005Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-08T15:15:46.0072422Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-08T15:15:46.0339829Z Removing includeIf entries pointing to credentials config files
+2026-12-08T15:15:46.0342292Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-08T15:15:46.0384409Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-08T15:15:46.0649048Z [command]/usr/bin/git config --file /home/runner/work/_temp/git-credentials-5d5bc661-fe53-449b-b600-1f2432a37750.config http.https://github.com/.extraheader AUTHORIZATION: basic ***
+2026-12-08T15:15:46.0688174Z [command]/usr/bin/git config --local includeIf.gitdir:/home/runner/work/sparkdown/sparkdown/.git.path /home/runner/work/_temp/git-credentials-5d5bc661-fe53-449b-b600-1f2432a37750.config
+2026-12-08T15:15:46.0723812Z [command]/usr/bin/git config --local includeIf.gitdir:/home/runner/work/sparkdown/sparkdown/.git/worktrees/*.path /home/runner/work/_temp/git-credentials-5d5bc661-fe53-449b-b600-1f2432a37750.config
+2026-12-08T15:15:46.0761998Z [command]/usr/bin/git config --local includeIf.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-5d5bc661-fe53-449b-b600-1f2432a37750.config
+2026-12-08T15:15:46.0804317Z [command]/usr/bin/git config --local includeIf.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-5d5bc661-fe53-449b-b600-1f2432a37750.config
+2026-12-08T15:15:46.0837586Z ##[endgroup]
+2026-12-08T15:15:46.0839946Z ##[group]Fetching the repository
+2026-12-08T15:15:46.0845063Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +d1388233c0b49bd09fe70b524b81820a57e3a140:refs/remotes/origin/wip/049-batch
+2026-12-08T15:15:46.7594064Z From https://github.com/sparkdown/sparkdown
+2026-12-08T15:15:46.7597232Z  * [new ref]         d1388233c0b49bd09fe70b524b81820a57e3a140 -> origin/wip/049-batch
+2026-12-08T15:15:46.7603217Z [command]/usr/bin/git branch --list --remote origin/wip/049-batch
+2026-12-08T15:15:46.7630679Z   origin/wip/049-batch
+2026-12-08T15:15:46.7641362Z [command]/usr/bin/git rev-parse refs/remotes/origin/wip/049-batch
+2026-12-08T15:15:46.7668992Z d1388233c0b49bd09fe70b524b81820a57e3a140
+2026-12-08T15:15:46.7684714Z ##[endgroup]
+2026-12-08T15:15:46.7686984Z ##[group]Determining the checkout info
+2026-12-08T15:15:46.7689419Z ##[endgroup]
+2026-12-08T15:15:46.7690881Z [command]/usr/bin/git sparse-checkout disable
+2026-12-08T15:15:46.7767618Z [command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+2026-12-08T15:15:46.7807223Z ##[group]Checking out the ref
+2026-12-08T15:15:46.7812040Z [command]/usr/bin/git checkout --progress --force -B wip/049-batch refs/remotes/origin/wip/049-batch
+2026-12-08T15:15:46.8262211Z Switched to a new branch 'wip/049-batch'
+2026-12-08T15:15:46.8266667Z branch 'wip/049-batch' set up to track 'origin/wip/049-batch'.
+2026-12-08T15:15:46.8275907Z ##[endgroup]
+2026-12-08T15:15:46.8328931Z [command]/usr/bin/git log -1 --format=%H
+2026-12-08T15:15:46.8360898Z d1388233c0b49bd09fe70b524b81820a57e3a140
+2026-12-08T15:15:46.8370290Z ##[group]Removing auth
+2026-12-08T15:15:46.8371243Z Removing SSH command configuration
+2026-12-08T15:15:46.8373971Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-08T15:15:46.8411597Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-08T15:15:46.8711336Z Removing HTTP extra header
+2026-12-08T15:15:46.8714493Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-08T15:15:46.8749790Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-08T15:15:46.9006034Z Removing includeIf entries pointing to credentials config files
+2026-12-08T15:15:46.9008876Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-08T15:15:46.9046000Z includeif.gitdir:/home/runner/work/sparkdown/sparkdown/.git.path
+2026-12-08T15:15:46.9048659Z includeif.gitdir:/home/runner/work/sparkdown/sparkdown/.git/worktrees/*.path
+2026-12-08T15:15:46.9050674Z includeif.gitdir:/github/workspace/.git.path
+2026-12-08T15:15:46.9052351Z includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-08T15:15:46.9056946Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/sparkdown/sparkdown/.git.path
+2026-12-08T15:15:46.9083590Z /home/runner/work/_temp/git-credentials-5d5bc661-fe53-449b-b600-1f2432a37750.config
+2026-12-08T15:15:46.9101711Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/sparkdown/sparkdown/.git.path \/home\/runner\/work\/_temp\/git\-credentials\-5d5bc661\-fe53\-449b\-b600\-1f2432a37750\.config
+2026-12-08T15:15:46.9139727Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/sparkdown/sparkdown/.git/worktrees/*.path
+2026-12-08T15:15:46.9164955Z /home/runner/work/_temp/git-credentials-5d5bc661-fe53-449b-b600-1f2432a37750.config
+2026-12-08T15:15:46.9186810Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/sparkdown/sparkdown/.git/worktrees/*.path \/home\/runner\/work\/_temp\/git\-credentials\-5d5bc661\-fe53\-449b\-b600\-1f2432a37750\.config
+2026-12-08T15:15:46.9222124Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git.path
+2026-12-08T15:15:46.9249929Z /github/runner_temp/git-credentials-5d5bc661-fe53-449b-b600-1f2432a37750.config
+2026-12-08T15:15:46.9259235Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path \/github\/runner_temp\/git\-credentials\-5d5bc661\-fe53\-449b\-b600\-1f2432a37750\.config
+2026-12-08T15:15:46.9297374Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-08T15:15:46.9322645Z /github/runner_temp/git-credentials-5d5bc661-fe53-449b-b600-1f2432a37750.config
+2026-12-08T15:15:46.9333285Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path \/github\/runner_temp\/git\-credentials\-5d5bc661\-fe53\-449b\-b600\-1f2432a37750\.config
+2026-12-08T15:15:46.9372097Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-08T15:15:46.9646625Z Removing credentials config '/home/runner/work/_temp/git-credentials-5d5bc661-fe53-449b-b600-1f2432a37750.config'
+2026-12-08T15:15:46.9655684Z ##[endgroup]
+2026-12-08T15:15:47.0015786Z ##[group]Run actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+2026-12-08T15:15:47.0017418Z with:
+2026-12-08T15:15:47.0018127Z   pattern: e2e-*-attempt-*
+2026-12-08T15:15:47.0018967Z   path: results-all-attempts
+2026-12-08T15:15:47.0019843Z   merge-multiple: false
+2026-12-08T15:15:47.0020670Z   repository: sparkdown/sparkdown
+2026-12-08T15:15:47.0021560Z   run-id: 48080394338
+2026-12-08T15:15:47.0022343Z   skip-decompress: false
+2026-12-08T15:15:47.0023160Z   digest-mismatch: error
+2026-12-08T15:15:47.0023936Z env:
+2026-12-08T15:15:47.0024622Z   CARGO_TERM_COLOR: always
+2026-12-08T15:15:47.0025411Z ##[endgroup]
+2026-12-08T15:15:47.2861520Z Found 12 artifact(s)
+2026-12-08T15:15:47.2864724Z Filtering artifacts by pattern 'e2e-*-attempt-*'
+2026-12-08T15:15:47.2881135Z Preparing to download the following artifacts:
+2026-12-08T15:15:47.2883900Z - e2e-summary-attempt-2 (ID: 16179284376, Size: 2447, Expected Digest: sha256:d072590c6a4dcee18e2c7d7bea3dac4604a46db2350d1d10641a96a68adf0674)
+2026-12-08T15:15:47.2888071Z - e2e-omarchy-hyprland-pinned-tmux-on-attempt-1 (ID: 16178760577, Size: 2898879, Expected Digest: sha256:8a0243decbcbd06a5ea6b2186ea2da58cdb099b8b7648d23d66d9d558329e1d5)
+2026-12-08T15:15:47.2892567Z - e2e-summary-attempt-1 (ID: 16178521769, Size: 2447, Expected Digest: sha256:94c5c7cf7389ab1b95cc9223c86b7244e458a70004a5d994d2114e567faaa6f3)
+2026-12-08T15:15:47.2895806Z - e2e-ubuntu-tmux-on-attempt-1 (ID: 16177929286, Size: 2419381, Expected Digest: sha256:3e5d2ce7fc81319aba464cefbf1437b70bedab5558c78c779d58d8078ad71966)
+2026-12-08T15:15:47.2899359Z - e2e-ubuntu-tmux-off-attempt-1 (ID: 16177865991, Size: 1770256, Expected Digest: sha256:03f1d594c70360f435292a9e76881305036c7f21ef986c13f9ff4e692bab4764)
+2026-12-08T15:15:47.2905025Z - e2e-omarchy-hyprland-latest-tmux-off-attempt-1 (ID: 16177698279, Size: 2251044, Expected Digest: sha256:7cbf96534ec1aaea228b52e10b00424ff772c7b446660311ed281641c4021f0c)
+2026-12-08T15:15:47.2910190Z - e2e-omarchy-hyprland-latest-tmux-on-attempt-1 (ID: 16177337956, Size: 2717109, Expected Digest: sha256:c958d03dee8d85e62395ee1f0f1711dd54daf0faa63555c031340466accd71b3)
+2026-12-08T15:15:47.2915350Z - e2e-windows-attempt-1 (ID: 16177184379, Size: 1462035, Expected Digest: sha256:c6c6d1af55d7182cbe9594cb9109ad2cf7e12689c38bf5a0e348188e3693d972)
+2026-12-08T15:15:47.2920678Z - e2e-macos-tmux-on-attempt-1 (ID: 16176903244, Size: 6549946, Expected Digest: sha256:ec81b1ed381da9ed24a8c659938efe4fd6f45d7a7fc3aab8fc0460639e7e5650)
+2026-12-08T15:15:47.2925447Z - e2e-omarchy-hyprland-pinned-tmux-off-attempt-1 (ID: 16176573434, Size: 2128533, Expected Digest: sha256:b7f9ac5cc82df0b197224544948566457f3019c736280ad5b7c97c477591f878)
+2026-12-08T15:15:47.2929562Z - e2e-release-gate-attempt-1 (ID: 16175842622, Size: 642, Expected Digest: sha256:0337b26fc4f918225b10e17f41461bdb5e1e873ca0a1f088476e427979fd8995)
+2026-12-08T15:15:47.6428953Z Redirecting to blob download url: https://productionresultssa13.blob.core.windows.net/actions-results/4ef918cb-b742-8e95-8429-514ddbf3baff/workflow-job-run-32a00a83-88dd-5faa-bdf2-f56da037f12f/artifacts/1e673c4fb23c18778ab291f14327b54145b935acd65156692772c54d2c2f10fa.zip
+2026-12-08T15:15:47.6430872Z Starting download of artifact to: /home/runner/work/sparkdown/sparkdown/results-all-attempts/e2e-summary-attempt-2
+2026-12-08T15:15:47.6587781Z Redirecting to blob download url: https://productionresultssa13.blob.core.windows.net/actions-results/b959b2a1-25df-465d-b6f1-b2f0c786c6fa/workflow-job-run-3acb9356-ccde-5b46-b786-3178465fe1d2/artifacts/7c918e41ee27c276bebad8c03420f02c657738cbd952064e51017e3dba63cf27.zip
+2026-12-08T15:15:47.6589032Z Starting download of artifact to: /home/runner/work/sparkdown/sparkdown/results-all-attempts/e2e-ubuntu-tmux-on-attempt-1
+2026-12-08T15:15:47.6627496Z Redirecting to blob download url: https://productionresultssa13.blob.core.windows.net/actions-results/b959b2a1-25df-465d-b6f1-b2f0c786c6fa/workflow-job-run-d9d48816-83b9-5555-94b9-74a5e8133fa0/artifacts/f5be14922e1ec34ff58bfe95d2632cfcb65794334821fa9160dd6ed4bc31131e.zip
+2026-12-08T15:15:47.6630431Z Starting download of artifact to: /home/runner/work/sparkdown/sparkdown/results-all-attempts/e2e-ubuntu-tmux-off-attempt-1
+2026-12-08T15:15:47.6648279Z Redirecting to blob download url: https://productionresultssa13.blob.core.windows.net/actions-results/b959b2a1-25df-465d-b6f1-b2f0c786c6fa/workflow-job-run-0dcbb96c-c595-52e7-8903-38c63d063a0d/artifacts/d25441f2cf06c1e9f9899d07b0ee7fab77060c90c813d223632d58b5943e27ac.zip
+2026-12-08T15:15:47.6650259Z Starting download of artifact to: /home/runner/work/sparkdown/sparkdown/results-all-attempts/e2e-omarchy-hyprland-latest-tmux-on-attempt-1
+2026-12-08T15:15:47.6666146Z Redirecting to blob download url: https://productionresultssa13.blob.core.windows.net/actions-results/b959b2a1-25df-465d-b6f1-b2f0c786c6fa/workflow-job-run-64220d5b-0ae7-5056-b03b-80ca3b881c5d/artifacts/793e1a4de067225269b734123c51c1335d076c0be012cbf8d766b508133730ae.zip
+2026-12-08T15:15:47.6668467Z Starting download of artifact to: /home/runner/work/sparkdown/sparkdown/results-all-attempts/e2e-windows-attempt-1
+2026-12-08T15:15:47.6674326Z Redirecting to blob download url: https://productionresultssa13.blob.core.windows.net/actions-results/b959b2a1-25df-465d-b6f1-b2f0c786c6fa/workflow-job-run-343b2b13-e9ca-5645-a9dd-bc4f5fa7947b/artifacts/f8b69aa7a26aa14c30d0d1a76b8d19efa611eb7f6f8c4532f924c280d642a169.zip
+2026-12-08T15:15:47.6676281Z Starting download of artifact to: /home/runner/work/sparkdown/sparkdown/results-all-attempts/e2e-release-gate-attempt-1
+2026-12-08T15:15:47.6845561Z Redirecting to blob download url: https://productionresultssa13.blob.core.windows.net/actions-results/b959b2a1-25df-465d-b6f1-b2f0c786c6fa/workflow-job-run-5b9c68b1-6b6d-5495-b6a3-4ead9895f6ab/artifacts/e4bbff38550f6a43274acd8f741f5117f813e2bd5c29406d040f8269607416d5.zip
+2026-12-08T15:15:47.6847900Z Starting download of artifact to: /home/runner/work/sparkdown/sparkdown/results-all-attempts/e2e-omarchy-hyprland-pinned-tmux-on-attempt-1
+2026-12-08T15:15:47.6876802Z Redirecting to blob download url: https://productionresultssa13.blob.core.windows.net/actions-results/b959b2a1-25df-465d-b6f1-b2f0c786c6fa/workflow-job-run-50b2a5bb-f2d0-5202-9ef3-c5e8bf19a545/artifacts/5635852f8cd93da6c125a4b687b6824f8bff6583428dd3954bdd8bbe84a4da63.zip
+2026-12-08T15:15:47.6878816Z Starting download of artifact to: /home/runner/work/sparkdown/sparkdown/results-all-attempts/e2e-macos-tmux-on-attempt-1
+2026-12-08T15:15:47.6910067Z Redirecting to blob download url: https://productionresultssa13.blob.core.windows.net/actions-results/b959b2a1-25df-465d-b6f1-b2f0c786c6fa/workflow-job-run-abce0881-8d55-584e-9247-9f5c143d1940/artifacts/f979d29c6d4e79958b4a9f8307b2a0ddd0e3f4d2003d46a1dc1ee8a9d37f9a25.zip
+2026-12-08T15:15:47.6912208Z Starting download of artifact to: /home/runner/work/sparkdown/sparkdown/results-all-attempts/e2e-summary-attempt-1
+2026-12-08T15:15:47.7080068Z (node:2303) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.
+2026-12-08T15:15:47.7081556Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-08T15:15:47.7629061Z Redirecting to blob download url: https://productionresultssa13.blob.core.windows.net/actions-results/b959b2a1-25df-465d-b6f1-b2f0c786c6fa/workflow-job-run-4278ef13-c260-5f7f-bd60-ede29259024a/artifacts/88a4cd41ba0333c096cdd1f141e2c440d1abb32da4e51a208e6c7c10e02f7539.zip
+2026-12-08T15:15:47.7631209Z Starting download of artifact to: /home/runner/work/sparkdown/sparkdown/results-all-attempts/e2e-omarchy-hyprland-latest-tmux-off-attempt-1
+2026-12-08T15:15:47.7731377Z Redirecting to blob download url: https://productionresultssa13.blob.core.windows.net/actions-results/b959b2a1-25df-465d-b6f1-b2f0c786c6fa/workflow-job-run-cd0530b9-c5b8-55c5-a761-5338a490b034/artifacts/8b842963748eef0668370666a41d941f4e598bce2a582a86514f58757eedc68a.zip
+2026-12-08T15:15:47.7733893Z Starting download of artifact to: /home/runner/work/sparkdown/sparkdown/results-all-attempts/e2e-omarchy-hyprland-pinned-tmux-off-attempt-1
+2026-12-08T15:15:47.7982162Z SHA256 digest of downloaded artifact is d072590c6a4dcee18e2c7d7bea3dac4604a46db2350d1d10641a96a68adf0674
+2026-12-08T15:15:47.7983020Z Artifact download completed successfully.
+2026-12-08T15:15:47.8011142Z SHA256 digest of downloaded artifact is 0337b26fc4f918225b10e17f41461bdb5e1e873ca0a1f088476e427979fd8995
+2026-12-08T15:15:47.8012807Z Artifact download completed successfully.
+2026-12-08T15:15:47.8441944Z SHA256 digest of downloaded artifact is 94c5c7cf7389ab1b95cc9223c86b7244e458a70004a5d994d2114e567faaa6f3
+2026-12-08T15:15:47.8442938Z Artifact download completed successfully.
+2026-12-08T15:15:47.9670294Z SHA256 digest of downloaded artifact is 3e5d2ce7fc81319aba464cefbf1437b70bedab5558c78c779d58d8078ad71966
+2026-12-08T15:15:47.9689976Z Artifact download completed successfully.
+2026-12-08T15:15:47.9768370Z SHA256 digest of downloaded artifact is 03f1d594c70360f435292a9e76881305036c7f21ef986c13f9ff4e692bab4764
+2026-12-08T15:15:47.9798038Z Artifact download completed successfully.
+2026-12-08T15:15:48.0388509Z SHA256 digest of downloaded artifact is c6c6d1af55d7182cbe9594cb9109ad2cf7e12689c38bf5a0e348188e3693d972
+2026-12-08T15:15:48.0390224Z Artifact download completed successfully.
+2026-12-08T15:15:48.0749708Z SHA256 digest of downloaded artifact is c958d03dee8d85e62395ee1f0f1711dd54daf0faa63555c031340466accd71b3
+2026-12-08T15:15:48.0751057Z Artifact download completed successfully.
+2026-12-08T15:15:48.0765352Z SHA256 digest of downloaded artifact is b7f9ac5cc82df0b197224544948566457f3019c736280ad5b7c97c477591f878
+2026-12-08T15:15:48.0766172Z Artifact download completed successfully.
+2026-12-08T15:15:48.0791980Z SHA256 digest of downloaded artifact is 7cbf96534ec1aaea228b52e10b00424ff772c7b446660311ed281641c4021f0c
+2026-12-08T15:15:48.0792826Z Artifact download completed successfully.
+2026-12-08T15:15:48.0812323Z SHA256 digest of downloaded artifact is 8a0243decbcbd06a5ea6b2186ea2da58cdb099b8b7648d23d66d9d558329e1d5
+2026-12-08T15:15:48.0813169Z Artifact download completed successfully.
+2026-12-08T15:15:48.1051380Z SHA256 digest of downloaded artifact is ec81b1ed381da9ed24a8c659938efe4fd6f45d7a7fc3aab8fc0460639e7e5650
+2026-12-08T15:15:48.1052657Z Artifact download completed successfully.
+2026-12-08T15:15:48.1053450Z Total of 11 artifact(s) downloaded
+2026-12-08T15:15:48.1060770Z Download artifact has finished successfully
+2026-12-08T15:15:48.1271929Z ##[group]Run set -euo pipefail
+2026-12-08T15:15:48.1272394Z [36;1mset -euo pipefail[0m
+2026-12-08T15:15:48.1272725Z [36;1mmkdir -p results[0m
+2026-12-08T15:15:48.1272989Z [36;1m[0m
+2026-12-08T15:15:48.1273337Z [36;1m# Find all artifact directories and extract base name + attempt number[0m
+2026-12-08T15:15:48.1273746Z [36;1mdeclare -A latest_attempts[0m
+2026-12-08T15:15:48.1274026Z [36;1m[0m
+2026-12-08T15:15:48.1274475Z [36;1mfor dir in results-all-attempts/*/; do[0m
+2026-12-08T15:15:48.1274795Z [36;1m  if [ -d "$dir" ]; then[0m
+2026-12-08T15:15:48.1275100Z [36;1m    artifact_name=$(basename "$dir")[0m
+2026-12-08T15:15:48.1275435Z [36;1m    # Match pattern: e2e-{name}-attempt-{N}[0m
+2026-12-08T15:15:48.1275827Z [36;1m    if [[ "$artifact_name" =~ ^(.+)-attempt-([0-9]+)$ ]]; then[0m
+2026-12-08T15:15:48.1276181Z [36;1m      base_name="${BASH_REMATCH[1]}"[0m
+2026-12-08T15:15:48.1276639Z [36;1m      attempt="${BASH_REMATCH[2]}"[0m
+2026-12-08T15:15:48.1276961Z [36;1m      [0m
+2026-12-08T15:15:48.1277251Z [36;1m      # Track the highest attempt for each base name[0m
+2026-12-08T15:15:48.1277790Z [36;1m      if [ -z "${latest_attempts[$base_name]:-}" ] || [ "$attempt" -gt "${latest_attempts[$base_name]}" ]; then[0m
+2026-12-08T15:15:48.1278260Z [36;1m        latest_attempts[$base_name]=$attempt[0m
+2026-12-08T15:15:48.1278556Z [36;1m      fi[0m
+2026-12-08T15:15:48.1278780Z [36;1m    fi[0m
+2026-12-08T15:15:48.1279014Z [36;1m  fi[0m
+2026-12-08T15:15:48.1279226Z [36;1mdone[0m
+2026-12-08T15:15:48.1279439Z [36;1m[0m
+2026-12-08T15:15:48.1279737Z [36;1m# Copy only the latest-attempt artifacts to results/[0m
+2026-12-08T15:15:48.1280114Z [36;1mfor base_name in "${!latest_attempts[@]}"; do[0m
+2026-12-08T15:15:48.1280471Z [36;1m  attempt="${latest_attempts[$base_name]}"[0m
+2026-12-08T15:15:48.1280875Z [36;1m  src_dir="results-all-attempts/${base_name}-attempt-${attempt}"[0m
+2026-12-08T15:15:48.1281250Z [36;1m  dst_dir="results/${base_name}"[0m
+2026-12-08T15:15:48.1281524Z [36;1m  [0m
+2026-12-08T15:15:48.1281751Z [36;1m  if [ -d "$src_dir" ]; then[0m
+2026-12-08T15:15:48.1282126Z [36;1m    echo "Selected: ${base_name}-attempt-${attempt} -> ${base_name}"[0m
+2026-12-08T15:15:48.1282518Z [36;1m    cp -r "$src_dir" "$dst_dir"[0m
+2026-12-08T15:15:48.1282793Z [36;1m  fi[0m
+2026-12-08T15:15:48.1283025Z [36;1mdone[0m
+2026-12-08T15:15:48.1283239Z [36;1m[0m
+2026-12-08T15:15:48.1283458Z [36;1m# Show what we selected[0m
+2026-12-08T15:15:48.1283779Z [36;1mecho "Latest-attempt artifacts selected:"[0m
+2026-12-08T15:15:48.1284096Z [36;1mls -la results/[0m
+2026-12-08T15:15:48.1320975Z shell: /usr/bin/bash -e {0}
+2026-12-08T15:15:48.1321309Z env:
+2026-12-08T15:15:48.1321565Z   CARGO_TERM_COLOR: always
+2026-12-08T15:15:48.1321829Z ##[endgroup]
+2026-12-08T15:15:48.1742721Z Selected: e2e-release-gate-attempt-1 -> e2e-release-gate
+2026-12-08T15:15:48.1761384Z Selected: e2e-omarchy-hyprland-pinned-tmux-on-attempt-1 -> e2e-omarchy-hyprland-pinned-tmux-on
+2026-12-08T15:15:48.1815307Z Selected: e2e-ubuntu-tmux-off-attempt-1 -> e2e-ubuntu-tmux-off
+2026-12-08T15:15:48.1852435Z Selected: e2e-omarchy-hyprland-latest-tmux-off-attempt-1 -> e2e-omarchy-hyprland-latest-tmux-off
+2026-12-08T15:15:48.1901675Z Selected: e2e-windows-attempt-1 -> e2e-windows
+2026-12-08T15:15:48.1935746Z Selected: e2e-omarchy-hyprland-latest-tmux-on-attempt-1 -> e2e-omarchy-hyprland-latest-tmux-on
+2026-12-08T15:15:48.1988451Z Selected: e2e-ubuntu-tmux-on-attempt-1 -> e2e-ubuntu-tmux-on
+2026-12-08T15:15:48.2030334Z Selected: e2e-macos-tmux-on-attempt-1 -> e2e-macos-tmux-on
+2026-12-08T15:15:48.2085130Z Selected: e2e-omarchy-hyprland-pinned-tmux-off-attempt-1 -> e2e-omarchy-hyprland-pinned-tmux-off
+2026-12-08T15:15:48.2132093Z Selected: e2e-summary-attempt-2 -> e2e-summary
+2026-12-08T15:15:48.2148942Z Latest-attempt artifacts selected:
+2026-12-08T15:15:48.2186741Z total 48
+2026-12-08T15:15:48.2187189Z drwxr-xr-x 12 runner runner 4096 Dec  8 15:15 .
+2026-12-08T15:15:48.2188139Z drwxr-xr-x 15 runner runner 4096 Dec  8 15:15 ..
+2026-12-08T15:15:48.2188709Z drwxr-xr-x  2 runner runner 4096 Dec  8 15:15 e2e-macos-tmux-on
+2026-12-08T15:15:48.2189380Z drwxr-xr-x  2 runner runner 4096 Dec  8 15:15 e2e-omarchy-hyprland-latest-tmux-off
+2026-12-08T15:15:48.2190131Z drwxr-xr-x  2 runner runner 4096 Dec  8 15:15 e2e-omarchy-hyprland-latest-tmux-on
+2026-12-08T15:15:48.2190829Z drwxr-xr-x  2 runner runner 4096 Dec  8 15:15 e2e-omarchy-hyprland-pinned-tmux-off
+2026-12-08T15:15:48.2191499Z drwxr-xr-x  2 runner runner 4096 Dec  8 15:15 e2e-omarchy-hyprland-pinned-tmux-on
+2026-12-08T15:15:48.2191936Z drwxr-xr-x  2 runner runner 4096 Dec  8 15:15 e2e-release-gate
+2026-12-08T15:15:48.2192330Z drwxr-xr-x  2 runner runner 4096 Dec  8 15:15 e2e-summary
+2026-12-08T15:15:48.2192731Z drwxr-xr-x  2 runner runner 4096 Dec  8 15:15 e2e-ubuntu-tmux-off
+2026-12-08T15:15:48.2193195Z drwxr-xr-x  2 runner runner 4096 Dec  8 15:15 e2e-ubuntu-tmux-on
+2026-12-08T15:15:48.2193716Z drwxr-xr-x  2 runner runner 4096 Dec  8 15:15 e2e-windows
+2026-12-08T15:15:48.2228957Z ##[group]Run python3 e2e/aggregate.py results
+2026-12-08T15:15:48.2229335Z [36;1mpython3 e2e/aggregate.py results[0m
+2026-12-08T15:15:48.2260857Z shell: /usr/bin/bash -e {0}
+2026-12-08T15:15:48.2261140Z env:
+2026-12-08T15:15:48.2261387Z   CARGO_TERM_COLOR: always
+2026-12-08T15:15:48.2261643Z ##[endgroup]
+2026-12-08T15:15:48.2669353Z ## E2E multi-window must-pass — all OSes
+2026-12-08T15:15:48.2669729Z 
+2026-12-08T15:15:48.2670628Z | Check | macOS · tmux on | Windows · tmux off | Ubuntu (X11, WebKitWebDriver) · tmux off | Ubuntu (X11, WebKitWebDriver) · tmux on | Arch + Hyprland (vkms) · tmux off | Arch + Hyprland (vkms) · tmux on | Arch + Hyprland latest (vkms) · tmux off | Arch + Hyprland latest (vkms) · tmux on |
+2026-12-08T15:15:48.2671576Z |---|---|---|---|---|---|---|---|---|
+2026-12-08T15:15:48.2672144Z | Same folder twice: one app process, its window focused | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PARTIAL** | **PARTIAL** |
+2026-12-08T15:15:48.2672859Z | Two folders: two windows | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2673530Z | Empty window (Ctrl/Cmd+Shift+N) reused by `sparkdown C` | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2674188Z | Window menu: one entry per open window | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2674864Z | Per-window MCP routing (agent tools see only their folder) | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2675658Z | Quit: one prompt lists the running job and unsaved changes; Cancel keeps everything | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2676675Z | Quit from the app menu: same single prompt; Cancel keeps everything | **PASS** | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2677519Z | Quit from A after B (running job) sat 45 s in the background (hidden behind A on macOS): prompt still names B's job | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2678228Z | Same, quitting from the app menu | **PASS** | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2678708Z | Same, with B minimized | **PASS** | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2679491Z | `sparkdown <A>` from another app with A and B open: one process, A focused, B's webview still shows B (frontend root + rendered text) | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PARTIAL** | **PARTIAL** |
+2026-12-08T15:15:48.2680490Z | `open -a SparkDown <A>` (Apple Event) with A and B open: B stays on B, A focused, and a new window afterwards starts empty | **PASS** | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2681474Z | Both webviews reloaded (web-content process ended / location.reload): the quit prompt still lists every window's tmux job, and they survive a real Quit | **PASS** | n/a | n/a | **PASS** | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2682746Z | B's tmux pane wraps its shell in a nested pty (kiro-cli-term style, python pty wrapper); `sleep 301` is foreground on the inner tty: the quit prompt lists sleep — beta | **PASS** | n/a | n/a | **PASS** | n/a | **PASS** | n/a | **PASS** |
+2026-12-08T15:15:48.2684378Z | 0.4.0 step 3 (Paulo's setup): split B with sleep, agent-like job in A, A unsaved, physical ⌘Q: combined prompt; with tmux, a real Quit leaves the sleep running | **PASS** | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2685886Z | Step 3 after a relaunch (windows and B's split reattached to the surviving tmux sessions): physical ⌘Q still lists the sleep | **PASS** | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2687162Z | B's tmux window split (idle pane active, sleep in the other pane): quit prompt still lists sleep | **PASS** | n/a | n/a | **PASS** | n/a | **PASS** | n/a | **PASS** |
+2026-12-08T15:15:48.2688078Z | B's tmux session briefly unresolvable (transient failure) while sleep runs: B's tab survives, quit prompt still lists sleep | **PASS** | n/a | n/a | **PASS** | n/a | **PASS** | n/a | **PASS** |
+2026-12-08T15:15:48.2689005Z | Job check can't finish (tmux server wedged): quit still prompts, says it couldn't check, Cancel keeps everything | **PASS** | n/a | n/a | **PASS** | n/a | **PASS** | n/a | **PASS** |
+2026-12-08T15:15:48.2689798Z | Closing one window closes only that window | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2690931Z | File > Close Folder (#127) on gamma: the job prompt and the save prompt each Cancel cleanly; confirmed, the same window goes empty, gamma's terminals and tmux sessions stop, the folder is freed, and `sparkdown gamma` reopens it fresh in that window | n/a | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2692159Z | A folder closed with Close Folder (#127) is not restored by quit + relaunch | n/a | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2692825Z | Dock click with no visible window brings a window back | **PASS** | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2693572Z | Quit with an unsaved note and answer Save at the prompt: the app exits only with the note's text on disk (Linux) | n/a | n/a | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2694425Z | Clean quit + relaunch restores the open windows (a closed one stays closed) | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2695277Z | Ctrl+Q with the terminal focused: the combined job + unsaved prompt, Cancel keeps all (Windows/Linux) | n/a | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2696165Z | Right after a relaunch, Ctrl+Q from the focused terminal quits (nothing running, no prompt) | n/a | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2697124Z | Two more quit + relaunch cycles: every window keeps the same size and position (#112) | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2697903Z | Web content (WebDriver): sidebar folder, editor text, unsaved marker | n/a | **PASS** | **PASS** | **PASS** | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2698854Z | Changes view Commit / Pull / Push against a local bare remote: empty message blocked, commit, rejected push leaves the remote untouched, pull merges, push lands (#122) | n/a | **MANUAL** | **PASS** | **PASS** | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2699817Z | Linux terminal: Ctrl+V and Shift+Insert paste, Ctrl+C with no selection interrupts (#130) | n/a | n/a | **PASS** | **PASS** | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2700756Z | Explorer Delete… asks, then moves the file to the trash (#121) | n/a | n/a | **PASS** | **PASS** | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2702003Z | A real PNG on the system clipboard, Ctrl/Cmd+V into a saved markdown document: image-*.png beside it with the PNG's bytes and the ![](…) link inserted; into an untitled document: "Save this document first" and nothing written | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** | **PASS** |
+2026-12-08T15:15:48.2702995Z | save-dialog-dir | **PARTIAL** | **MANUAL** | **PASS** | **PASS** | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2703718Z | Gatekeeper first launch of the signed, notarized build | **MANUAL** | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2704663Z | Commit / Pull / Push with your real setup (#122): signed commit (gpg / ssh pinentry), Keychain / HTTPS credential helper, SSH agent key, and a locked key failing with the auth error instead of a prompt | **MANUAL** | n/a | **MANUAL** | **MANUAL** | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2705717Z | Spaces / Mission Control / gestures / notifications | **MANUAL** | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2706235Z | explorer-menu | n/a | **MANUAL** | **PASS** | **PASS** | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2706891Z | SmartScreen and the installer (first run of the downloaded setup.exe) | n/a | **MANUAL** | n/a | n/a | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2707518Z | Notifications, snap layouts, multi-monitor DPI | n/a | **MANUAL** | n/a | n/a | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2708026Z | type-then-save | n/a | n/a | **PASS** | **PASS** | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2708492Z | Quit prompt look on a real GTK desktop | n/a | n/a | **MANUAL** | **MANUAL** | n/a | n/a | n/a | n/a |
+2026-12-08T15:15:48.2709100Z | Real Omarchy config (keybindings, Waybar, walker) and a real GPU | n/a | n/a | n/a | n/a | **MANUAL** | **MANUAL** | **MANUAL** | **MANUAL** |
+2026-12-08T15:15:48.2709480Z 
+2026-12-08T15:15:48.2710202Z | Totals | PASS 24 · PARTIAL 1 · MANUAL 3 (506s) | PASS 17 · MANUAL 5 (370s) | PASS 24 · MANUAL 2 (297s) | PASS 29 · MANUAL 2 (362s) | PASS 17 · MANUAL 1 (324s) | PASS 21 · MANUAL 1 (372s) | PASS 15 · PARTIAL 2 · MANUAL 1 (323s) | PASS 19 · PARTIAL 2 · MANUAL 1 (373s) |
+2026-12-08T15:15:48.2710824Z 
+2026-12-08T15:15:48.2711086Z **Missing results (job failed before reporting): macOS · tmux off**
+2026-12-08T15:15:48.2711341Z 
+2026-12-08T15:15:48.2748374Z ##[error]Process completed with exit code 1.
+2026-12-08T15:15:48.2888041Z ##[group]Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+2026-12-08T15:15:48.2888473Z with:
+2026-12-08T15:15:48.2888703Z   name: e2e-summary-attempt-3
+2026-12-08T15:15:48.2888981Z   path: results/summary.md
+2026-12-08T15:15:48.2889238Z   if-no-files-found: warn
+2026-12-08T15:15:48.2889494Z   compression-level: 6
+2026-12-08T15:15:48.2889735Z   overwrite: false
+2026-12-08T15:15:48.2889975Z   include-hidden-files: false
+2026-12-08T15:15:48.2890233Z   archive: true
+2026-12-08T15:15:48.2890456Z env:
+2026-12-08T15:15:48.2890664Z   CARGO_TERM_COLOR: always
+2026-12-08T15:15:48.2890913Z ##[endgroup]
+2026-12-08T15:15:48.4227837Z With the provided path, there will be 1 file uploaded
+2026-12-08T15:15:48.4228650Z Artifact name is valid!
+2026-12-08T15:15:48.4229028Z Root directory input is valid!
+2026-12-08T15:15:48.6382352Z Uploading artifact: e2e-summary-attempt-3.zip
+2026-12-08T15:15:48.6418061Z Beginning upload of artifact content to blob storage
+2026-12-08T15:15:48.7616878Z Uploaded bytes 2447
+2026-12-08T15:15:48.7804916Z Finished uploading artifact content to blob storage!
+2026-12-08T15:15:48.7805799Z SHA256 digest of uploaded artifact is da47c10dde3ceae7b960ecd8409545d21f0211a109b4da14c3a4ab3f29b78968
+2026-12-08T15:15:48.7806678Z Finalizing artifact upload
+2026-12-08T15:15:49.1654673Z Artifact e2e-summary-attempt-3 successfully finalized. Artifact ID 16182381180
+2026-12-08T15:15:49.1655617Z Artifact e2e-summary-attempt-3 has been successfully uploaded! Final size is 2447 bytes. Artifact ID is 16182381180
+2026-12-08T15:15:49.1658906Z Artifact download URL: https://github.com/sparkdown/sparkdown/actions/runs/48080394338/artifacts/16182381180
+2026-12-08T15:15:49.1835835Z Post job cleanup.
+2026-12-08T15:15:49.2557617Z [command]/usr/bin/git version
+2026-12-08T15:15:49.2600671Z git version 2.56.1
+2026-12-08T15:15:49.2634621Z Temporarily overriding HOME='/home/runner/work/_temp/3a30dd10-b7f3-4fbb-a804-0305de0bc553' before making global git config changes
+2026-12-08T15:15:49.2635687Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-08T15:15:49.2639988Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/sparkdown/sparkdown
+2026-12-08T15:15:49.2678446Z Removing SSH command configuration
+2026-12-08T15:15:49.2685231Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-08T15:15:49.2723862Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-08T15:15:49.3022216Z Removing HTTP extra header
+2026-12-08T15:15:49.3027913Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-08T15:15:49.3070704Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-08T15:15:49.3375547Z Removing includeIf entries pointing to credentials config files
+2026-12-08T15:15:49.3381444Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-08T15:15:49.3413398Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-08T15:15:49.3821875Z Cleaning up orphan processes
