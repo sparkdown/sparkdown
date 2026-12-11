@@ -4,12 +4,17 @@
     check-fix-tests.py [--range BASE..HEAD | --since-last-tag | --base-ref REF]
                        [--head REV] [--commit SHA ...] [--pr-title TEXT]
                        [--pr-body-file FILE] [--plan] [--workdir DIR]
-                       [--timeout SECONDS]
+                       [--timeout SECONDS] [--suite-cmd COMMAND]
 
-What counts as a bug fix, how the check works and the opt-out are in
-docs/fix-tests.md. In short, a non-merge commit is a fix when its subject
-starts with "fix:" / "fix(scope):", or it carries a "Fixes-Test: <test>"
-trailer, or it is named with --commit. For each fix commit the check:
+What is checked, how the check works and the opt-out are in docs/fix-tests.md.
+In short, a non-merge commit is checked when it changes a code path
+(src-tauri/src/, frontend/src/, scripts/, .github/workflows/; a symlink or a
+path with a control character anywhere counts too), whatever its subject says,
+or when its subject starts with "fix:" / "fix(scope):", or it carries a
+"Fixes-Test: <test>" trailer, or it is named with --commit. A "refactor:"
+commit that changes no test file is exempt when the full suite passes on its
+parent and on the commit (--suite-cmd names the suite; the default runs the
+script tests, the vitest tests and the Rust tests). For each checked commit the check:
 
   1. finds the tests the commit added or changed: vitest files (*.test.ts and
      friends), Rust #[test] fns, and shell or Python tests under scripts/tests;
@@ -51,19 +56,52 @@ def trailer(message, name):
     return m.group(1) if m else None
 
 
-def classify(message, forced=False):
-    """Return (is_fix, why, fixes_test, no_test_reason)."""
+# Paths whose change needs a test whatever the commit says. Plain Markdown files are not code.
+GUARDED_PREFIXES = ("src-tauri/src/", "frontend/src/", "scripts/", ".github/workflows/")
+REFACTOR_SUBJECT_RE = re.compile(r"^refactor(\([^)]*\))?!?:\s*\S", re.I)
+
+
+class Change:
+    """One changed path. special: a symlink or a submodule, on either side (code even when named .md)."""
+
+    def __init__(self, path, status="M", special=False):
+        self.path, self.status, self.special = path, status, special
+
+    def __repr__(self):
+        return f"Change({self.path!r}, {self.status!r}, special={self.special})"
+
+
+def has_control_chars(path):
+    return any(ord(c) < 32 or ord(c) == 127 for c in path)
+
+
+def guarded_paths(changes):
+    """The changed paths that need a test: a code path (GUARDED_PREFIXES, not plain Markdown), a symlink or
+    submodule anywhere, or a path with a control character."""
+    out = []
+    for c in changes:
+        if c.special or has_control_chars(c.path) or (c.path.startswith(GUARDED_PREFIXES) and not c.path.endswith(".md")):
+            out.append(c.path)
+    return out
+
+
+def classify(message, changes=(), forced=False):
+    """Return (is_checked, why, fixes_test, no_test_reason). A commit is checked because of what it changes
+    (guarded_paths), not because of its subject; the subject fix: and a Fixes-Test trailer still check it."""
     subject = message.splitlines()[0] if message.strip() else ""
     fixes_test = trailer(message, "Fixes-Test")
     reason = trailer(message, "No-Test-Reason")
+    guarded = guarded_paths(changes)
     if forced:
         why = "named with --commit"
     elif FIX_SUBJECT_RE.match(subject):
         why = "subject starts with fix:"
     elif fixes_test is not None:
         why = "has a Fixes-Test trailer"
+    elif guarded:
+        why = "changes " + ", ".join(guarded[:3]) + (" ..." if len(guarded) > 3 else "")
     else:
-        return False, "not a fix", fixes_test, reason
+        return False, "not checked", fixes_test, reason
     return True, why, fixes_test, reason
 
 
@@ -78,6 +116,20 @@ def git(repo, *args, check=True):
     if check and p.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {p.stderr.strip() or p.stdout.strip()}")
     return p.stdout
+
+
+def changed_files(repo, parent, sha):
+    """The changes from parent to sha as Change objects. git diff -z gives NUL-separated, unquoted paths, so a
+    path with a space, a quote or a newline stays one path."""
+    out = git(repo, "diff", "--raw", "-z", "--no-renames", "--no-abbrev", parent, sha)
+    parts = out.split("\0")
+    changes, i = [], 0
+    while i + 1 < len(parts) and parts[i].startswith(":"):
+        meta = parts[i][1:].split()
+        old_mode, new_mode, status = meta[0], meta[1], meta[4][0]
+        changes.append(Change(parts[i + 1], status, bool({old_mode, new_mode} & {"120000", "160000"})))
+        i += 2
+    return changes
 
 
 def show(repo, rev, path):
@@ -249,8 +301,15 @@ NO_CODE_SUFFIXES = (".md",)
 
 
 def code_paths(paths):
-    """The paths in the list that need a test: everything except documentation (see NO_CODE_PREFIXES)."""
-    return [p for p in paths if not (p.startswith(NO_CODE_PREFIXES) or p.endswith(NO_CODE_SUFFIXES))]
+    """The paths in the list that need a test: everything except documentation (see NO_CODE_PREFIXES).
+    Items are path strings or Change objects. A symlink or submodule is code even when named .md, and so is a
+    path with a control character."""
+    out = []
+    for item in paths:
+        path, special = (item.path, item.special) if isinstance(item, Change) else (item, False)
+        if special or has_control_chars(path) or not (path.startswith(NO_CODE_PREFIXES) or path.endswith(NO_CODE_SUFFIXES)):
+            out.append(path)
+    return out
 
 
 # A failed assert!, assert_eq! or assert_ne! (also debug_assert*). A panic from unwrap, expect, an index,
@@ -327,8 +386,9 @@ def eval_cargo(output, exit_code, names):
 # ----------------------------------------------------------- the check
 
 class Unit:
-    def __init__(self, label, sha, parent, message, forced=False):
+    def __init__(self, label, sha, parent, message, forced=False, changes=None):
         self.label, self.sha, self.parent, self.message, self.forced = label, sha, parent, message, forced
+        self.changes = changes if changes is not None else []
 
 
 class Tests:
@@ -374,10 +434,9 @@ def crate_dir(repo, rev, path):
 
 def find_tests(repo, unit):
     t = Tests()
-    changes = git(repo, "diff", "--name-status", "--no-renames", unit.parent, unit.sha).splitlines()
-    for line in changes:
-        status, _, path = line.partition("\t")
-        if status not in ("A", "M"):
+    for change in changed_files(repo, unit.parent, unit.sha):
+        status, path = change.status, change.path
+        if status not in ("A", "M") or change.special:
             continue
         if TS_TEST_RE.search(path):
             pkg = package_dir(repo, unit.sha, path)
@@ -402,8 +461,8 @@ def find_tests(repo, unit):
 
 
 class Runner:
-    def __init__(self, repo, workdir, timeout):
-        self.repo, self.timeout = repo, timeout
+    def __init__(self, repo, workdir, timeout, suite_cmd=None):
+        self.repo, self.timeout, self.suite_cmd = repo, timeout, suite_cmd
         os.makedirs(workdir, exist_ok=True)
         self.dir = tempfile.mkdtemp(prefix="fixtest-", dir=workdir)
         self.wt = os.path.join(self.dir, "wt")
@@ -446,6 +505,41 @@ class Runner:
             raise RuntimeError(f"cannot run {argv[0]}: {ex}")
         with open(log, errors="replace") as f:
             return code, f.read(), log
+
+    def suite_steps(self):
+        """[(name, argv, cwd, env)] for the full suite on the checked out commit."""
+        if self.suite_cmd:
+            return [("suite", ["bash", "-c", self.suite_cmd], self.wt, {})]
+        steps = []
+        scripts = os.path.join(self.wt, "scripts", "tests")
+        if os.path.isdir(scripts):
+            for name in sorted(os.listdir(scripts)):
+                if name.endswith(".sh"):
+                    steps.append((f"script scripts/tests/{name}", ["bash", f"scripts/tests/{name}"], self.wt, {}))
+        if os.path.isfile(os.path.join(self.wt, "frontend", "package.json")):
+            self.link_node_modules("frontend")
+            steps.append(("vitest frontend", ["npx", "--no-install", "vitest", "run", "--maxWorkers=2"],
+                          os.path.join(self.wt, "frontend"), {}))
+        if os.path.isfile(os.path.join(self.wt, "src-tauri", "Cargo.toml")):
+            steps.append(("cargo src-tauri", ["cargo", "test", "--locked"], os.path.join(self.wt, "src-tauri"),
+                          {"CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_TERM_COLOR": "never"}))
+        return steps
+
+    def run_suite(self):
+        """Run the full suite on the checked out commit. Return (status, detail, log): passed, failed or error."""
+        steps = self.suite_steps()
+        if not steps:
+            raise RuntimeError("no tests found to run as the suite")
+        last = ""
+        for name, argv, cwd, env in steps:
+            code, _, log = self.run(argv, cwd, env)
+            last = log
+            if code == 0:
+                continue
+            if code in (124, 126, 127):
+                return "error", f"{name}: exit {code}", log
+            return "failed", f"{name}: exit {code}", log
+        return "passed", f"{len(steps)} step(s)", last
 
     def run_tests(self, tests, overlay):
         """Run every group on the checked out commit; with overlay, Rust files get the new tests applied.
@@ -505,9 +599,42 @@ def needs_run_failure(repo, sha, since):
     return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, since], capture_output=True).returncode != 0
 
 
+def is_test_path(path):
+    return bool(TS_TEST_RE.search(path) or path.startswith("scripts/tests/") or "/tests/" in "/" + path
+                or "/__tests__/" in "/" + path)
+
+
+def refactor_exempt(runner, unit, say):
+    """A refactor: commit that changes no test file is exempt when the full suite passes on the parent and on
+    the commit. Return True when exempt; otherwise say why and return False (the normal rule then applies)."""
+    tests = [c.path for c in unit.changes if is_test_path(c.path)]
+    if not tests and not find_tests(runner.repo, unit).empty():
+        tests = ["a test inside a source file"]
+    if tests:
+        say("   refactor exemption refused: the commit changes test files (" + ", ".join(tests[:5])
+            + (" ..." if len(tests) > 5 else "") + "); the normal rule applies")
+        return False
+    say("   refactor: running the full suite on the parent and on the commit")
+    for label, sha in (("parent", unit.parent), ("commit", unit.sha)):
+        try:
+            runner.checkout(sha)
+            status, detail, log = runner.run_suite()
+        except (RuntimeError, GitError) as e:
+            say(f"   refactor exemption refused: the suite could not run on the {label} ({e}); the normal rule applies")
+            return False
+        say(f"   suite on the {label} {short(sha)}: {status.upper()} ({detail})" + (f" [{log}]" if status != "passed" else ""))
+        if status != "passed":
+            tail_log(say, log)
+            say(f"   refactor exemption refused: the suite did not pass on the {label}; the normal rule applies")
+            return False
+    say(f"   REFACTOR EXEMPT: no test required for {short(unit.sha)} (no test file changed; the suite passes on both sides)")
+    gha("warning", f"REFACTOR EXEMPT {short(unit.sha)}")
+    return True
+
+
 def check_unit(runner, unit, say):
     """Return 'pass', 'fail', 'error' or 'optout'."""
-    is_fix, why, fixes_test, reason = classify(unit.message, unit.forced)
+    is_fix, why, fixes_test, reason = classify(unit.message, unit.changes, unit.forced)
     subject = unit.message.splitlines()[0] if unit.message.strip() else ""
     say(f"== {unit.label} {short(unit.sha)} {subject}  [{why}]")
     if reason is not None:
@@ -515,8 +642,7 @@ def check_unit(runner, unit, say):
             say("   FAIL  No-Test-Reason trailer has no text")
             return "fail"
         if needs_run_failure(runner.repo, unit.sha, runner.run_failure_since):
-            changed = git(runner.repo, "diff", "--name-only", "--no-renames", unit.parent, unit.sha).splitlines()
-            code = code_paths(changed)
+            code = code_paths(unit.changes)
             if code:
                 say("   FAIL  No-Test-Reason is allowed only when every changed path is a Markdown file (*.md, CHANGELOG.md,"
                     " docs/**/*.md) or under website/whats-new/; everything else needs a test. Needs a test: "
@@ -525,6 +651,9 @@ def check_unit(runner, unit, say):
         say(f"   NO-TEST OPT-OUT: no test required for {short(unit.sha)}. Reason: {reason}")
         gha("warning", f"NO-TEST OPT-OUT {short(unit.sha)}: {reason}")
         return "optout"
+    if REFACTOR_SUBJECT_RE.match(subject) and not unit.forced and fixes_test is None:
+        if refactor_exempt(runner, unit, say):
+            return "refactor"
     tests = find_tests(runner.repo, unit)
     if tests.empty():
         say("   FAIL  this fix commit adds or changes no test (add one that fails without the fix, or give a No-Test-Reason trailer)")
@@ -604,6 +733,9 @@ def gha(level, msg):
 
 # ---------------------------------------------------------------- main
 
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
 def collect_units(repo, args):
     head = args.head
     units, seen = [], set()
@@ -618,8 +750,11 @@ def collect_units(repo, args):
                 raise GitError(f"{sha} is a merge or root commit; name a regular commit")
             return
         message = git(repo, "log", "-1", "--format=%B", sha)
+        changes = changed_files(repo, parents[0], sha)
+        if not forced and not classify(message, changes)[0]:
+            return
         seen.add(sha)
-        units.append(Unit("commit", sha, parents[0], message, forced))
+        units.append(Unit("commit", sha, parents[0], message, forced, changes))
 
     base = None
     if args.range:
@@ -639,17 +774,18 @@ def collect_units(repo, args):
         base = git(repo, "merge-base", args.base_ref, head).strip()
     if base:
         for sha in git(repo, "rev-list", "--no-merges", "--reverse", f"{base}..{head}").split():
-            message = git(repo, "log", "-1", "--format=%B", sha)
-            if classify(message)[0]:
-                add(sha)
-        if args.pr_title and FIX_SUBJECT_RE.match(args.pr_title):
+            add(sha)
+        head_sha = git(repo, "rev-parse", f"{head}^{{commit}}").strip()
+        merge_base = git(repo, "merge-base", base, head_sha).strip()
+        whole = changed_files(repo, merge_base, head_sha) if merge_base != head_sha else []
+        # The pull request is squash-merged, so what lands is one commit with the title as its subject. It is
+        # checked as one change when the title says fix: or when the whole change touches a code path.
+        if args.pr_title and (FIX_SUBJECT_RE.match(args.pr_title) or guarded_paths(whole)):
             body = ""
             if args.pr_body_file and os.path.isfile(args.pr_body_file):
                 with open(args.pr_body_file, encoding="utf-8") as f:
                     body = f.read()
-            head_sha = git(repo, "rev-parse", f"{head}^{{commit}}").strip()
-            units.append(Unit("pull request", head_sha, git(repo, "merge-base", base, head_sha).strip(),
-                              args.pr_title + "\n\n" + body))
+            units.append(Unit("pull request", head_sha, merge_base, args.pr_title + "\n\n" + body, False, whole))
         considered = len(git(repo, "rev-list", "--no-merges", f"{base}..{head}").split())
     else:
         considered = 0
@@ -670,6 +806,8 @@ def main(argv):
     ap.add_argument("--plan", action="store_true", help="list the fix commits and their tests; run nothing")
     ap.add_argument("--workdir", default=os.environ.get("TMPDIR", "/tmp"), help="where the temporary worktree goes")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds per test run")
+    ap.add_argument("--suite-cmd", help="shell command that runs the full suite, for the refactor: exemption "
+                    "(default: scripts/tests/*.sh, vitest in frontend/, cargo test in src-tauri/)")
     ap.add_argument("--run-failure-since", default=RUN_FAILURE_SINCE, metavar="SHA",
                     help="fix commits that are not ancestors of SHA need a test that runs and fails on the parent "
                          "(default: the commit the rule came in with; tests use their own)")
@@ -687,13 +825,17 @@ def main(argv):
         say(f"ERROR  {e}")
         return 2
     if base:
-        say(f"range {base}..{head}: {considered} commit(s), {len(units)} fix commit(s) to check")
+        say(f"range {base}..{head}: {considered} commit(s), {len(units)} commit(s) to check")
     if args.plan:
         needs_rust = needs_node = False
         node_dirs = set()
         for u in units:
-            is_fix, why, _, reason = classify(u.message, u.forced)
+            is_fix, why, _, reason = classify(u.message, u.changes, u.forced)
             t = find_tests(repo, u)
+            if REFACTOR_SUBJECT_RE.match(u.message.splitlines()[0] if u.message.strip() else "") and not u.forced:
+                needs_rust |= os.path.isfile(os.path.join(repo, "src-tauri", "Cargo.toml"))
+                if os.path.isfile(os.path.join(repo, "frontend", "package.json")):
+                    node_dirs.add("frontend")
             say(f"{short(u.sha)} {u.message.splitlines()[0] if u.message.strip() else ''} [{why}] tests: {t.describe() or 'none'}"
                 + (f" NO-TEST-REASON: {reason}" if reason else ""))
             if reason is None:
@@ -705,10 +847,10 @@ def main(argv):
                 f.write(f"fix_units={len(units)}\nneeds_rust={'true' if needs_rust else 'false'}\nnode_dirs={' '.join(sorted(node_dirs))}\n")
         return 0
     if not units:
-        say("RESULT: PASS (no fix commits to check)")
+        say("RESULT: PASS (no commits to check)")
         return 0
     try:
-        runner = Runner(repo, args.workdir, args.timeout)
+        runner = Runner(repo, args.workdir, args.timeout, args.suite_cmd)
         runner.run_failure_since = args.run_failure_since
     except (GitError, OSError) as e:
         say(f"ERROR  {e}")
@@ -716,11 +858,13 @@ def main(argv):
     results = []
     for u in units:
         results.append((u, check_unit(runner, u, say)))
-    counts = {k: sum(1 for _, r in results if r == k) for k in ("pass", "fail", "error", "optout")}
+    counts = {k: sum(1 for _, r in results if r == k) for k in ("pass", "fail", "error", "optout", "refactor")}
     for u, r in results:
         if r in ("fail", "error"):
             gha("error", f"fix-test check {r}: {short(u.sha)} {u.message.splitlines()[0] if u.message.strip() else ''}")
     tail = f"{counts['pass']} passed, {counts['fail']} failed, {counts['error']} without a verdict, {counts['optout']} opted out"
+    if counts["refactor"]:
+        tail += f", {counts['refactor']} refactor-exempt"
     if counts["fail"]:
         say(f"RESULT: FAIL ({tail})")
         return 1
@@ -731,7 +875,10 @@ def main(argv):
     for u, r in results:
         if r == "optout":
             subject = u.message.splitlines()[0] if u.message.strip() else ""
-            say(f"NO-TEST OPT-OUT {u.sha} {subject} -- Reason: {classify(u.message, u.forced)[3]}")
+            say(f"NO-TEST OPT-OUT {u.sha} {subject} -- Reason: {classify(u.message, u.changes, u.forced)[3]}")
+        elif r == "refactor":
+            subject = u.message.splitlines()[0] if u.message.strip() else ""
+            say(f"REFACTOR EXEMPT {u.sha} {subject} -- the suite passes on the parent and on the commit")
     return 0
 
 

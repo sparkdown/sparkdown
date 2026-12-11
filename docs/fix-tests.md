@@ -1,31 +1,63 @@
-# Fix commits come with a test
+# Code changes come with a test
 
-Every bug-fix commit must add or change a test that **fails on the commit's
-parent and passes on the commit**. The test is what shows the cause was found:
+Every commit that changes code (and every bug-fix commit) must add or change a
+test that **fails on the commit's parent and passes on the commit**. The test is what shows the cause was found:
 a fix whose test already passes before the fix, or that has no test, is not
 shown to fix anything. `scripts/check-fix-tests.py` checks this.
 
-## What counts as a bug fix
+## What is checked
 
-A non-merge commit is a fix when any of these is true:
+The check goes by what a commit **changes**, not by what its subject says. A
+non-merge commit is checked when any of these is true:
 
+- it changes a code path: anything under `src-tauri/src/`, `frontend/src/`,
+  `scripts/` or `.github/workflows/`, whatever its type (`chore:`, `feat:`,
+  `docs:`, `refactor:`, a plain sentence). Plain Markdown files (`*.md`) are not
+  code, so `scripts/README.md` is not a code path. A symlink or a submodule
+  anywhere counts as code even when it is named `.md`, and so does a path with
+  a control character in its name (the diff is read with `-z` and split on NUL, so
+  a path with a space, a quote or a newline stays one path);
 - its subject starts with `fix:` or `fix(scope):` (also `fix!:`), any case;
 - its message has a `Fixes-Test: <name>` trailer. This marks the commit as a
   fix and names the test; the name (a test title, a Rust test name, or a test
   file) must be one of the tests that fail on the parent;
 - it is named on the command line with `--commit SHA`.
 
-Pull requests are squash-merged, so the pull request title counts too: when it
-starts with `fix:`, the whole pull request is checked as one change, from the
-merge base to its head.
+Pull requests are squash-merged, so what lands on main is one commit with the
+pull request title as its subject. A pull request is therefore also checked as
+one change, from the merge base to its head, when its title starts with `fix:`
+or when the whole change touches a code path, whatever the title says. The
+release gate checks every commit since the last tag the same way, so a squash
+commit titled `feat: ...` that changes `scripts/` needs its test too.
 
-Other commits (`feat:`, `docs:`, plain sentences) are not checked.
+A commit that changes no code path and is not a fix by its subject or trailer
+(docs, website text, `e2e/`, packaging, `frontend/package.json`) is not checked.
 
 Every new commit's subject must start with a type (`fix:`, `feat:`, ...; see
-docs/rules.md and `scripts/check-commit-prefix.py`), so a fix says `fix:`. A
-fix from before that rule, or one filed under another type, is checked by
-naming it: `--commit SHA` (repeatable) checks that commit as a fix whatever
-its subject, and needs no range.
+docs/rules.md and `scripts/check-commit-prefix.py`), so a fix says `fix:`. The
+type is only a label for people: a fix filed under another type is checked
+anyway when it changes code, and `--commit SHA` (repeatable) checks any commit as
+a fix, with no range needed.
+
+### The refactor exemption
+
+A `refactor:` commit (also `refactor(scope):` and `refactor!:`) is exempt from the
+test requirement when **both** hold:
+
+1. it changes no test file: nothing under `scripts/tests/`, any `tests/` or
+   `__tests__/` directory, no `*.test.ts` / `*.spec.ts` file, and no Rust `#[test]`
+   fn;
+2. the full suite passes on its parent **and** on the commit. The suite is every
+   `scripts/tests/*.sh`, `vitest run` in `frontend/` and `cargo test --locked` in
+   `src-tauri/` (`--suite-cmd COMMAND` replaces it with one shell command).
+
+If a test file changed, or the suite does not pass on either side (or cannot
+run), the exemption is refused, the output says why, and the normal rule
+applies, so the commit then needs a test that fails on the parent. A refactor
+with a `No-Test-Reason` trailer is not exempt either (that trailer only covers
+documentation). Every exemption is listed at the end of the run as
+`REFACTOR EXEMPT <sha> <subject> -- ...`, and the release gate's summary repeats
+the lines under "fix-tests refactor exemptions".
 
 ## What the check does
 
@@ -64,7 +96,7 @@ Then, in a temporary git worktree (your checkout is not touched):
    another crate;
 3. check out the fix commit and run them again: **all must pass**.
 
-The check fails when a fix commit changes no test, when every test already
+The check fails when a checked commit changes no test, when every test already
 passes on the parent, when the only failures on the parent are compile or load
 failures (`no test runs and fails on an assertion on the parent`), when a
 No-Test-Reason commit changes code (below), or when a test fails on
@@ -104,12 +136,13 @@ test cannot show: wording in docs, a comment in a Markdown file.
 ## Where it runs
 
 - **Pull requests:** the `Fix commits have a test that fails on the parent`
-  job in `.github/workflows/ci.yml`. It lists the fix commits first and only
-  installs npm packages or the Tauri system packages when a fix commit needs
-  them. A pull request without fix commits passes right away.
+  job in `.github/workflows/ci.yml`. It lists the commits to check first and only
+  installs npm packages or the Tauri system packages when one needs them (a
+  `refactor:` commit needs both, for the suite). A pull request that changes no code
+  path passes right away.
 - **The release gate:** `scripts/release-gate.sh` runs
-  `check-fix-tests.py --since-last-tag` after the Rust tests, so every fix
-  commit since the last release tag is checked. The gate runs in the
+  `check-fix-tests.py --since-last-tag` after the Rust tests, so every commit
+  since the last release tag that changes code, or is a fix, is checked. The gate runs in the
   **Strict release gate** workflow (`.github/workflows/release-gate.yml`) on
   the commit to release; `scripts/release.sh` refuses to build or tag without
   its recorded PASS (`scripts/check-gate-pass.py`), so a failure stops the
@@ -125,7 +158,7 @@ test cannot show: wording in docs, a comment in a Markdown file.
   is set, `CARGO_BUILD_JOBS` defaults to 2, and every test run starts with
   `nice -n 19`.
 
-Exit status: 0 pass, 1 a fix commit failed the check, 2 no verdict.
+Exit status: 0 pass, 1 a checked commit failed the check, 2 no verdict.
 
 `bash scripts/tests/check-fix-tests.sh` runs the tests for the script: shell,
 Rust and vitest fixtures in throwaway git repositories.

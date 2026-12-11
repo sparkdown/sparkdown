@@ -42,6 +42,27 @@ class ClassifyTest(unittest.TestCase):
         for s in ("Fixed a thing", "fixes: a", "prefix: a", "Fix the thing", "feat: fix a", "fix:"):
             self.assertFalse(cft.classify(s)[0], s)
 
+    def test_paths_decide_not_the_subject(self):
+        C = cft.Change
+        for subject in ("chore: x", "feat(release): x (#1)", "docs: x", "refactor: x", "Handle a thing", "test: x", "ci: x"):
+            for path in ("scripts/a.py", "scripts/tests/t.sh", "src-tauri/src/a.rs", "frontend/src/a.ts", ".github/workflows/w.yml"):
+                self.assertTrue(cft.classify(subject, [C(path)])[0], (subject, path))
+            for path in ("docs/a.md", "scripts/README.md", "website/index.html", "frontend/package.json", "e2e/a.py",
+                         ".github/CODEOWNERS", "src-tauri/Cargo.toml", "src-tauri/tests/a.rs"):
+                self.assertFalse(cft.classify(subject, [C(path)])[0], (subject, path))
+        why = cft.classify("feat: x", [C("docs/a.md"), C("scripts/a.py"), C("scripts/b.py")])[1]
+        self.assertEqual(why, "changes scripts/a.py, scripts/b.py")
+
+    def test_symlinks_and_control_characters_are_code(self):
+        C = cft.Change
+        self.assertTrue(cft.classify("chore: x", [C("docs/link.md", "A", True)])[0])
+        self.assertTrue(cft.classify("chore: x", [C("docs/a\tb.md")])[0])
+        self.assertTrue(cft.classify("chore: x", [C("docs/a\nb.md")])[0])
+        self.assertTrue(cft.classify("chore: x", [C("docs/a\x7fb.md")])[0])
+        self.assertFalse(cft.classify("chore: x", [C("docs/my notes.md")])[0])
+        self.assertEqual(cft.code_paths([C("docs/link.md", "A", True), C("docs/a.md"), "docs/b\x01.md", "docs/c.md"]),
+                         ["docs/link.md", "docs/b\x01.md"])
+
     def test_trailers(self):
         msg = "Reopened windows focus the pane\n\nbody\n\nFixes-Test: layout_focused_pane\n"
         is_fix, why, fixes_test, reason = cft.classify(msg)
@@ -357,6 +378,168 @@ class ShellRepoTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("NO-TEST OPT-OUT", out)
 
+    SUITE = "bash scripts/tests/t_add.sh"
+
+    def test_a_chore_commit_that_changes_a_python_script_needs_a_failing_test(self):
+        self.r.write("scripts/tool.py", "print(1)\n")
+        self.r.commit("chore: tidy the tool")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("changes scripts/tool.py", out)
+        self.assertIn("adds or changes no test", out)
+
+    def test_a_chore_commit_with_a_test_that_fails_on_the_parent_passes(self):
+        self.fix(message="chore: accept leading zeros")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("changes scripts/lib.sh", out)
+        self.assertIn("fails on the parent, passes on the fix", out)
+
+    def test_a_chore_commit_with_a_test_that_already_passes_fails(self):
+        self.fix(message="chore: accept leading zeros", test='. scripts/lib.sh\n[ "$(add 1 2)" = 3 ] || exit 1\n')
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("already pass on the parent", out)
+
+    def test_a_squash_commit_with_a_feat_title_is_checked_since_the_last_tag(self):
+        # What main gets from a squashed pull request: one commit, the title as its subject.
+        self.fix(message="feat(release): accept leading zeros (#12)", test=False)
+        code, out = self.r.check("--since-last-tag")
+        self.assertEqual(code, 1, out)
+        self.assertIn("feat(release): accept leading zeros (#12)", out)
+        self.assertIn("adds or changes no test", out)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.fix(message="feat(release): accept leading zeros (#12)")
+        code, out = self.r.check("--since-last-tag")
+        self.assertEqual(code, 0, out)
+        self.assertIn("RESULT: PASS (1 passed", out)
+
+    def test_no_test_reason_cannot_hide_a_code_commit_under_another_label(self):
+        self.r.write("scripts/tool.py", "print(1)\n")
+        self.r.commit("chore: tidy\n\nNo-Test-Reason: just tidying")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("Needs a test: scripts/tool.py", out)
+
+    def test_pull_request_is_checked_as_one_change_whatever_its_title(self):
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write("scripts/lib.sh", self.LIB_FIXED)
+        self.r.commit("refactor: tidy")  # no test, and the suite is not run here: refused below
+        code, out = self.r.check("--base-ref", "main", "--pr-title", "feat: accept leading zeros",
+                                 "--suite-cmd", "exit 1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("== pull request", out)
+        self.assertIn("feat: accept leading zeros", out)
+
+    def refactor(self, lib=None, tests=None, message="refactor: tidy add"):
+        self.r.write("scripts/lib.sh", lib or 'add() { echo $(( $1 + $2 )); }  # tidy\n')
+        for path, text in (tests or {}).items():
+            self.r.write(path, text)
+        return self.r.commit(message)
+
+    def test_refactor_commit_is_exempt_when_the_suite_passes_on_both_sides(self):
+        sha = self.refactor()
+        code, out = self.run_range("--suite-cmd", self.SUITE)
+        self.assertEqual(code, 0, out)
+        self.assertIn("REFACTOR EXEMPT: no test required", out)
+        self.assertIn("RESULT: PASS (0 passed, 0 failed, 0 without a verdict, 0 opted out, 1 refactor-exempt)", out)
+        self.assertEqual(out.splitlines()[-1], f"REFACTOR EXEMPT {sha} refactor: tidy add -- the suite passes on the parent and on the commit")
+
+    def test_refactor_exemption_with_the_default_suite(self):
+        self.refactor(message="refactor(scripts)!: tidy add")
+        code, out = self.run_range()  # scripts/tests/*.sh
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+
+    def test_refactor_that_changes_a_test_file_is_not_exempt(self):
+        self.refactor(tests={"scripts/tests/t_add.sh": '. scripts/lib.sh\n[ "$(add 1 2)" = 3 ] || exit 1\n# edited\n'})
+        code, out = self.run_range("--suite-cmd", self.SUITE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("refactor exemption refused: the commit changes test files (scripts/tests/t_add.sh)", out)
+        self.assertIn("already pass on the parent", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_refactor_with_a_test_that_fails_on_the_parent_goes_by_the_normal_rule(self):
+        self.refactor(lib=self.LIB_FIXED, tests={"scripts/tests/t_plus.sh": self.TEST_FAILS_BEFORE})
+        code, out = self.run_range("--suite-cmd", self.SUITE)
+        self.assertEqual(code, 0, out)
+        self.assertIn("refactor exemption refused", out)
+        self.assertIn("fails on the parent, passes on the fix", out)
+        self.assertNotIn("refactor-exempt", out)
+
+    def test_refactor_is_not_exempt_when_the_suite_fails_on_the_commit(self):
+        self.refactor(lib='add() { echo broken; }\n')
+        code, out = self.run_range("--suite-cmd", self.SUITE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("refactor exemption refused: the suite did not pass on the commit", out)
+        self.assertIn("adds or changes no test", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_refactor_is_not_exempt_when_the_suite_fails_on_the_parent(self):
+        self.r.write("scripts/lib.sh", 'add() { echo broken; }\n')
+        broken = self.r.commit("chore: break add")           # not part of the range below
+        self.refactor(lib=self.LIB_FIXED)
+        code, out = self.r.check("--range", f"{broken}..HEAD", "--suite-cmd", self.SUITE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("refactor exemption refused: the suite did not pass on the parent", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_refactor_exemption_does_not_cover_a_no_test_reason_or_a_fixes_test_trailer(self):
+        self.refactor(message="refactor: tidy add\n\nNo-Test-Reason: refactor")
+        code, out = self.run_range("--suite-cmd", self.SUITE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("Needs a test: scripts/lib.sh", out)
+
+    def test_other_labels_get_no_exemption(self):
+        for label in ("chore", "feat", "perf", "docs", "style"):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.refactor(message=label + ": tidy add")
+                code, out = self.run_range("--suite-cmd", self.SUITE)
+                self.assertEqual(code, 1, out)
+                self.assertNotIn("REFACTOR", out)
+
+    def test_symlink_named_markdown_is_code(self):
+        os.makedirs(os.path.join(self.r.dir, "docs"), exist_ok=True)
+        self.r.sh("ln", "-s", "../scripts/lib.sh", "docs/link.md")
+        self.r.commit("chore: add a link")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("changes docs/link.md", out)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        os.makedirs(os.path.join(self.r.dir, "docs"), exist_ok=True)
+        self.r.sh("ln", "-s", "../scripts/lib.sh", "docs/link.md")
+        self.r.commit("fix: add a link\n\nNo-Test-Reason: it is only a document")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("Needs a test: docs/link.md", out)
+
+    def test_paths_with_control_characters_are_code(self):
+        for name in ("docs/tab\there.md", "docs/new\nline.md"):
+            with self.subTest(name=name):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.r.write(name, "x\n")
+                self.r.commit("chore: a document")
+                code, out = self.run_range()
+                self.assertEqual(code, 1, out)
+                self.assertIn("changes ", out)
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.r.write(name, "x\n")
+                self.r.commit("fix: a document\n\nNo-Test-Reason: documentation only")
+                code, out = self.run_range()
+                self.assertEqual(code, 1, out)
+                self.assertIn("Needs a test:", out)
+
+    def test_changed_files_keeps_odd_paths_whole(self):
+        names = ["docs/my notes.md", "docs/new\nline.md", 'docs/quo"te.md', "docs/caf\u00e9.md", "docs/back\\slash.md"]
+        for n in names:
+            self.r.write(n, "x\n")
+        self.r.commit("docs: odd names")
+        changes = cft.changed_files(self.r.dir, self.base, "HEAD")
+        self.assertEqual(sorted(c.path for c in changes), sorted(names))
+        self.assertEqual({c.status for c in changes}, {"A"})
+        self.assertFalse(any(c.special for c in changes))
+
     def test_opt_out_on_an_older_commit_keeps_the_earlier_rule(self):
         sha = self.fix(message="fix: wording in a comment\n\nNo-Test-Reason: comment-only change", test=False)
         code, out = self.run_range("--run-failure-since", sha)
@@ -417,14 +600,14 @@ class ShellRepoTest(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("no text", out)
 
-    def test_commits_that_are_not_fixes_are_ignored(self):
-        self.r.write("scripts/lib.sh", self.LIB_FIXED)
-        self.r.commit("Fixed a thing quietly")
-        self.r.write("notes.txt", "x")
-        self.r.commit("docs: notes")
+    def test_commits_that_change_no_code_path_are_not_checked(self):
+        for path in ("notes.txt", "docs/a.md", "docs/my notes.md", "scripts/README.md", "website/index.html", "e2e/lib/x.py",
+                     "frontend/package.json", ".github/CODEOWNERS", "src-tauri/Cargo.toml", "packaging/a.sh"):
+            self.r.write(path, "x\n")
+            self.r.commit("chore: change " + path)
         code, out = self.run_range()
         self.assertEqual(code, 0, out)
-        self.assertIn("no fix commits", out)
+        self.assertIn("no commits to check", out)
 
     def test_commit_flag_checks_an_unlabelled_commit(self):
         sha = self.fix(message="Leading zeros are accepted now", test=False)
@@ -432,7 +615,8 @@ class ShellRepoTest(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("named with --commit", out)
         code, out = self.run_range()
-        self.assertEqual(code, 0, out)  # by range it is not labelled a fix
+        self.assertEqual(code, 1, out)  # by range it is checked too: it changes scripts/lib.sh
+        self.assertIn("changes scripts/lib.sh", out)
 
     def test_fixes_test_trailer_marks_a_fix_and_names_the_test(self):
         self.fix(message="Leading zeros are accepted\n\nFixes-Test: t_plus.sh")
@@ -450,7 +634,7 @@ class ShellRepoTest(unittest.TestCase):
         code, out = self.r.check("--since-last-tag")
         self.assertEqual(code, 0, out)
         self.assertIn("v1.0.0..HEAD", out)
-        self.assertIn("1 fix commit", out)
+        self.assertIn("1 commit(s) to check", out)
 
     def test_pull_request_with_a_fix_title_is_checked_as_one_change(self):
         self.r.sh("git", "checkout", "-q", "-b", "topic")
@@ -460,13 +644,16 @@ class ShellRepoTest(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("pull request", out)
         self.assertIn("adds or changes no test", out)
+        # Each commit is checked by what it changes, so the work and its test go in one commit.
+        self.r.sh("git", "reset", "-q", "--hard", "main")
+        self.r.write("scripts/lib.sh", self.LIB_FIXED)
         self.r.write("scripts/tests/t_plus.sh", self.TEST_FAILS_BEFORE)
-        self.r.commit("test for it")
+        self.r.commit("work with its test")
         code, out = self.r.check("--base-ref", "main", "--pr-title", "fix: accept leading zeros")
         self.assertEqual(code, 0, out)
         code, out = self.r.check("--base-ref", "main", "--pr-title", "Handle a plus sign")
         self.assertEqual(code, 0, out)
-        self.assertIn("no fix commits", out)
+        self.assertIn("== pull request", out)  # the whole change touches scripts/, whatever the title says
 
     def test_repository_checkout_is_left_alone(self):
         self.fix()
