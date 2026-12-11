@@ -158,9 +158,10 @@ def mask_versions(name, text):
 
 
 NPM_MOVING_FIELDS = ("version", "resolved", "integrity")
-# The range in an engines entry may use "||" (a dependency range may not, see SEMVER_RE).
+# A range in a lockfile table or in engines may join alternatives with "||" (SEMVER_RE, for a manifest, does not allow
+# it); every alternative must be a semver range, so "^1 || git+https://..." is not one.
 _SEMVER_RANGE = rf"(?:{_SEMVER_ONE})(?:\s*(?:,|\s-|\s)\s*(?:{_SEMVER_ONE}))*"
-ENGINES_RE = re.compile(rf"{_SEMVER_RANGE}(?:\s*\|\|\s*{_SEMVER_RANGE})*")
+ALT_RANGE_RE = re.compile(rf"{_SEMVER_RANGE}(?:\s*\|\|\s*{_SEMVER_RANGE})*")
 
 
 def npm_resolve(packages, key, name):
@@ -192,14 +193,14 @@ def npm_tables_ok(x, y, key, packages, moved):
             if name in a and name in b:
                 if a[name] == b[name]:
                     continue
-                if not all(isinstance(v, str) and SEMVER_RE.fullmatch(v) for v in (a[name], b[name])):
+                if not all(isinstance(v, str) and ALT_RANGE_RE.fullmatch(v) for v in (a[name], b[name])):
                     return False
                 if not (npm_resolve(packages, "", name) in moved if root else own):
                     return False
             else:
                 value = a[name] if name in a else b[name]
                 if root or not own or npm_resolve(packages, key, name) not in moved \
-                        or not (isinstance(value, str) and SEMVER_RE.fullmatch(value)):
+                        or not (isinstance(value, str) and ALT_RANGE_RE.fullmatch(value)):
                     return False
     return True
 
@@ -211,7 +212,7 @@ def npm_engines_ok(x, y, own_bumped):
         return True
     if not own_bumped or not isinstance(a, dict) or not isinstance(b, dict) or set(a) != set(b):
         return False
-    return all(a[k] == b[k] or all(isinstance(v, str) and ENGINES_RE.fullmatch(v) for v in (a[k], b[k])) for k in a)
+    return all(a[k] == b[k] or all(isinstance(v, str) and ALT_RANGE_RE.fullmatch(v) for v in (a[k], b[k])) for k in a)
 
 
 def npm_lock_bump_ok(old, new):

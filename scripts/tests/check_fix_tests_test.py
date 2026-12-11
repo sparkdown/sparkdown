@@ -1590,6 +1590,118 @@ NPM_LOCKS = {
   }
 }
 """,
+    "peer-old": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "react": "^18.0.0",
+        "use-sync-external-store": "1.2.0"
+      }
+    },
+    "node_modules/js-tokens": {
+      "version": "4.0.0",
+      "resolved": "https://registry.npmjs.org/js-tokens/-/js-tokens-4.0.0.tgz",
+      "integrity": "sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==",
+      "license": "MIT"
+    },
+    "node_modules/loose-envify": {
+      "version": "1.4.0",
+      "resolved": "https://registry.npmjs.org/loose-envify/-/loose-envify-1.4.0.tgz",
+      "integrity": "sha512-lyuxPGr/Wfhrlem2CL/UcnUc1zcqKAImBDzukY7Y5F/yQiNdko6+fRLevlw1HgMySw7f611UIY408EtxRSoK3Q==",
+      "license": "MIT",
+      "dependencies": {
+        "js-tokens": "^3.0.0 || ^4.0.0"
+      },
+      "bin": {
+        "loose-envify": "cli.js"
+      }
+    },
+    "node_modules/react": {
+      "version": "18.3.1",
+      "resolved": "https://registry.npmjs.org/react/-/react-18.3.1.tgz",
+      "integrity": "sha512-wS+hAgJShR0KhEvPJArfuPVN1+Hz1t0Y6n5jLrGQbkb4urgPE/0Rve+1kMB1v/oWgHgm4WIcV+i7F2pTVj+2iQ==",
+      "license": "MIT",
+      "dependencies": {
+        "loose-envify": "^1.1.0"
+      },
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/use-sync-external-store": {
+      "version": "1.2.0",
+      "resolved": "https://registry.npmjs.org/use-sync-external-store/-/use-sync-external-store-1.2.0.tgz",
+      "integrity": "sha512-eEgnFxGQ1Ife9bzYs6VLi8/4X6CObHMw9Qr9tPY43iKwsPw8xE8+EFsf/2cFZ5S3esXgpWgtSCtLNS41F+sKPA==",
+      "license": "MIT",
+      "peerDependencies": {
+        "react": "^16.8.0 || ^17.0.0 || ^18.0.0"
+      }
+    }
+  }
+}
+""",
+    "peer-new": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "react": "^18.0.0",
+        "use-sync-external-store": "^1.4.0"
+      }
+    },
+    "node_modules/js-tokens": {
+      "version": "4.0.0",
+      "resolved": "https://registry.npmjs.org/js-tokens/-/js-tokens-4.0.0.tgz",
+      "integrity": "sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==",
+      "license": "MIT"
+    },
+    "node_modules/loose-envify": {
+      "version": "1.4.0",
+      "resolved": "https://registry.npmjs.org/loose-envify/-/loose-envify-1.4.0.tgz",
+      "integrity": "sha512-lyuxPGr/Wfhrlem2CL/UcnUc1zcqKAImBDzukY7Y5F/yQiNdko6+fRLevlw1HgMySw7f611UIY408EtxRSoK3Q==",
+      "license": "MIT",
+      "dependencies": {
+        "js-tokens": "^3.0.0 || ^4.0.0"
+      },
+      "bin": {
+        "loose-envify": "cli.js"
+      }
+    },
+    "node_modules/react": {
+      "version": "18.3.1",
+      "resolved": "https://registry.npmjs.org/react/-/react-18.3.1.tgz",
+      "integrity": "sha512-wS+hAgJShR0KhEvPJArfuPVN1+Hz1t0Y6n5jLrGQbkb4urgPE/0Rve+1kMB1v/oWgHgm4WIcV+i7F2pTVj+2iQ==",
+      "license": "MIT",
+      "dependencies": {
+        "loose-envify": "^1.1.0"
+      },
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/use-sync-external-store": {
+      "version": "1.7.0",
+      "resolved": "https://registry.npmjs.org/use-sync-external-store/-/use-sync-external-store-1.7.0.tgz",
+      "integrity": "sha512-6L+EeigHMQhdaIPNIFUKwfWJSwWFQ8gJbJ2DLOs5sDIegTwR9fRxvnM3uciHKjIZhFz+KAv2emhWMRvDmMcY8A==",
+      "license": "MIT",
+      "peerDependencies": {
+        "react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"
+      }
+    }
+  }
+}
+""",
     "transitive-new": """{
   "name": "probe",
   "version": "1.0.0",
@@ -1732,6 +1844,25 @@ class RealNpmLockfileTest(unittest.TestCase):
         old, new = self.pair("major")
         old["packages"]["node_modules/is-odd"]["dependencies"]["left-pad"] = "^1.0.0"
         self.assertFalse(self.ok(old, new))
+
+    PEER = "node_modules/use-sync-external-store"
+
+    def test_a_peer_range_with_alternatives_that_changes_in_a_real_bump_is_a_bump(self):
+        old, new = self.pair("peer")
+        self.assertEqual(old["packages"][self.PEER]["peerDependencies"], {"react": "^16.8.0 || ^17.0.0 || ^18.0.0"})
+        self.assertEqual(new["packages"][self.PEER]["peerDependencies"], {"react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"})
+        self.assertTrue(self.ok(old, new))
+
+    def test_every_alternative_of_a_range_must_be_a_semver_range(self):
+        for tail in ("git+https://example.com/x.git", "file:../x", "github:user/x", "latest", "npm:other@^1.0.0", "workspace:*", ""):
+            with self.subTest(tail):
+                value = "^16.8.0 || " + tail
+                self.refused("peer", lambda p: p[self.PEER].update(peerDependencies={"react": value}))
+                self.refused("peer", lambda p: p[""]["dependencies"].update({"use-sync-external-store": "^1.4.0 || " + tail}))
+        self.refused("peer", lambda p: p[self.PEER].update(peerDependencies={"react": "|| ^16.8.0"}))
+
+    def test_alternatives_of_a_range_stay_ranges_for_a_package_that_does_not_move(self):
+        self.refused("peer", lambda p: p["node_modules/react"].update(peerDependencies={"x": "^1 || ^2"}))
 
     def test_names_resolve_to_the_nearest_copy(self):
         packages = {"": {}, "node_modules/ms": {}, "node_modules/debug": {}, "node_modules/debug/node_modules/ms": {},
