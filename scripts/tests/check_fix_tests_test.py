@@ -1467,6 +1467,45 @@ class LockfileBumpTest(DependencyBumpTest):
         self.assert_not_bump(cargo=self.CARGO_B.replace(
             'source = "registry+https://github.com/rust-lang/crates.io-index"', 'source = "git+https://example.com/serde"'))
 
+    def test_a_workspace_crate_that_stays_as_it_is_does_not_stop_a_bump(self):
+        # demo has no source and does not change; only serde moves.
+        self.assertNotIn("source", self.CARGO_B.split('name = "serde"')[0])
+        self.assert_bump(cargo=self.CARGO_B)
+
+    def test_a_dependency_list_change_of_a_workspace_crate_is_still_a_bump(self):
+        self.assert_bump(cargo=self.CARGO_B.replace('dependencies = ["serde"]', 'dependencies = ["serde 1.0.200"]'))
+
+    def test_a_version_change_of_a_workspace_crate_is_not_a_bump(self):
+        self.assert_not_bump(cargo=self.CARGO_B.replace('name = "demo"\nversion = "0.1.0"', 'name = "demo"\nversion = "0.1.1"'))
+
+    def test_a_version_change_of_a_workspace_crate_alone_is_not_a_bump(self):
+        self.assert_not_bump(cargo=self.CARGO_A.replace('name = "demo"\nversion = "0.1.0"', 'name = "demo"\nversion = "0.1.1"'))
+
+    def test_a_package_that_loses_its_source_is_not_a_bump(self):
+        no_source = self.CARGO_B.replace('source = "registry+https://github.com/rust-lang/crates.io-index"\n', "")
+        self.assertNotEqual(no_source, self.CARGO_B)
+        self.assert_not_bump(cargo=no_source)
+
+    def test_a_package_with_no_source_before_and_after_is_not_a_bump_when_its_version_moves(self):
+        no_source = lambda text: text.replace('source = "registry+https://github.com/rust-lang/crates.io-index"\n', "")
+        self.r.write("crate/Cargo.lock", no_source(self.CARGO_A))
+        self.base = self.r.commit("chore: vendor serde")
+        self.assert_not_bump(cargo=no_source(self.CARGO_B))
+
+    def test_a_package_that_gains_a_source_is_not_a_bump(self):
+        self.assert_not_bump(cargo=self.CARGO_B.replace(
+            'name = "demo"\nversion = "0.1.0"\n', 'name = "demo"\nversion = "0.1.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'))
+
+    def test_a_source_that_is_not_text_does_not_crash_the_check(self):
+        self.assert_not_bump(cargo=self.CARGO_B.replace(
+            'source = "registry+https://github.com/rust-lang/crates.io-index"', 'source = ["registry"]'))
+
+    def test_cargo_lock_bump_ok_answers_for_each_source(self):
+        ok = cft.cargo_lock_bump_ok
+        self.assertTrue(ok(self.CARGO_A, self.CARGO_B))
+        self.assertFalse(ok(self.CARGO_A, self.CARGO_B.replace('name = "demo"\nversion = "0.1.0"', 'name = "demo"\nversion = "0.1.1"')))
+        self.assertFalse(ok(self.CARGO_A, self.CARGO_B.replace('source = "registry+https://github.com/rust-lang/crates.io-index"\n', "")))
+
     def test_an_unreadable_lockfile_is_not_a_bump(self):
         self.assert_not_bump(npm="{not json\n")
         self.r.sh("git", "reset", "-q", "--hard", self.base)

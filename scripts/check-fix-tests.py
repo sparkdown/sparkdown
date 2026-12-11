@@ -193,8 +193,10 @@ def npm_lock_bump_ok(old, new):
 
 
 def cargo_lock_bump_ok(old, new):
-    """True when a Cargo.lock change only moves existing packages to other versions: the same package names from the
-    same registry, the same number of entries per name, and only version, checksum and dependency lists differ."""
+    """True when a Cargo.lock change only moves existing packages to other versions: the same package names, the
+    same number of entries per name, and only version, checksum and dependency lists differ on a package from the
+    crates.io registry. A package with no source (a workspace or path crate) or from another source counts as a
+    dependency bump only when it does not change at all, apart from its dependency list."""
     try:
         import tomllib
         a, b = tomllib.loads(old), tomllib.loads(new)
@@ -202,22 +204,26 @@ def cargo_lock_bump_ok(old, new):
         return False
     if {k: v for k, v in a.items() if k != "package"} != {k: v for k, v in b.items() if k != "package"}:
         return False
-    def groups(doc):
-        out = collections.defaultdict(list)
+
+    def split(doc):
+        """(registry packages by name, sorted fixed entries), or None for a list that cannot be read."""
+        registry, fixed = collections.defaultdict(list), []
         for p in doc.get("package", []):
-            if not isinstance(p, dict) or "name" not in p:
+            if not isinstance(p, dict) or not isinstance(p.get("name"), str):
                 return None
-            out[p["name"]].append(p)
-        return out
-    ga, gb = groups(a), groups(b)
-    if ga is None or gb is None or set(ga) != set(gb):
+            if p.get("source") == CARGO_REGISTRY:
+                registry[p["name"]].append(p)
+            else:
+                fixed.append(json.dumps({k: v for k, v in p.items() if k != "dependencies"}, sort_keys=True, default=str))
+        return registry, sorted(fixed)
+
+    sa, sb = split(a), split(b)
+    if sa is None or sb is None or sa[1] != sb[1] or set(sa[0]) != set(sb[0]):
         return False
-    for name in ga:
-        if len(ga[name]) != len(gb[name]):
+    for name in sa[0]:
+        if len(sa[0][name]) != len(sb[0][name]):
             return False
-        for p in ga[name] + gb[name]:
-            if p.get("source", CARGO_REGISTRY) != CARGO_REGISTRY:
-                return False
+        for p in sa[0][name] + sb[0][name]:
             if set(p) - {"name", "version", "source", "checksum", "dependencies"}:
                 return False
     return True

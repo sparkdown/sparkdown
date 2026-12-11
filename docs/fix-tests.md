@@ -72,8 +72,8 @@ differs from its parent only in versions: the version of a dependency (a version
 not a git URL or a path; a range joined with `||` is not read as a version), or the version of the package.
 A lockfile change is a bump only when it moves packages that already exist to other versions: in
 `package-lock.json` only `version`, `resolved` and `integrity` may differ, no package may be added or
-removed, no package may have an install script, and `resolved` must be the registry URL of that package
-and version; in `Cargo.lock` the package names and the crates.io source must stay. A new or removed dependency, a feature,
+removed, no package that changes may have an install script (a package with one that the commit does not touch is fine), and `resolved` must be the registry URL of that package
+and version; in `Cargo.lock` the package names must stay, a package that moves must come from the crates.io registry (a `source` line equal to it), and a package with no source (a workspace or path crate) or from another source must not change, except for its dependency list. A new or removed dependency, a feature,
 a script, an edition, a name, a source change, a manifest that cannot be read, or any other changed
 path, makes it an ordinary change that needs a test. A bump must pass all three conditions above;
 the output calls it `dependency bump` and lists it as `REFACTOR EXEMPT`. A refactor
