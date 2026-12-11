@@ -225,13 +225,16 @@ class WordingFileAllowlist(unittest.TestCase):
         self.assertIn(":277: " + NEUTRAL_LINE, p.stdout)
 
     def test_a_changed_version_of_the_line_is_flagged(self):
-        real = os.path.join(ROOT, "scripts", "release.sh")
-        with open(real, encoding="utf-8") as f:
-            original = f.read()
-        def restore():
-            with open(real, "w", encoding="utf-8") as f:
-                f.write(original)
-        self.addCleanup(restore)
+        # A copy of the checker's own layout (scripts/check-wording.py and scripts/release.sh) in a temp
+        # directory, so the real scripts/release.sh is never written.
+        shutil.copy(os.path.join(S, "check-wording.py"), self.write("scripts/check-wording.py", ""))
+        shutil.copy(os.path.join(S, "wording-hashes.txt"), os.path.join(self.d, "scripts", "wording-hashes.txt"))
+        copied = os.path.join(self.d, "scripts", "release.sh")
+        script = os.path.join(self.d, "scripts", "check-wording.py")
+        def check_copy():
+            return run([sys.executable, script, "--file", copied])
+        shutil.copy(os.path.join(ROOT, "scripts", "release.sh"), copied)
+        self.assertEqual(check_copy().returncode, 0, "the unchanged copy passes, like the real file")
         changed = {
             "trailing space": self.line + " ",
             "leading space": " " + self.line,
@@ -246,14 +249,11 @@ class WordingFileAllowlist(unittest.TestCase):
                     lines.insert(10, self.line)   # the same text at another line of the same file
                 else:
                     lines[276] = text
-                with open(real, "w", encoding="utf-8") as f:
+                with open(copied, "w", encoding="utf-8", newline="\n") as f:
                     f.write("\n".join(lines) + "\n")
-                p = self.check(real)
+                p = check_copy()
                 self.assertEqual(p.returncode, 1, label + ": " + p.stdout + p.stderr)
                 self.assertIn(NEUTRAL_LINE, p.stdout)
-        with open(real, "w", encoding="utf-8") as f:
-            f.write(original)
-        self.assertEqual(self.check(real).returncode, 0)
 
     def test_the_allowlist_has_one_exact_entry(self):
         import importlib.util

@@ -515,7 +515,7 @@ def check_unit(runner, unit, say):
             say("   FAIL  No-Test-Reason trailer has no text")
             return "fail"
         if needs_run_failure(runner.repo, unit.sha, runner.run_failure_since):
-            changed = git(runner.repo, "diff", "--name-only", "--no-renames", unit.parent, unit.sha).split()
+            changed = git(runner.repo, "diff", "--name-only", "--no-renames", unit.parent, unit.sha).splitlines()
             code = code_paths(changed)
             if code:
                 say("   FAIL  No-Test-Reason is allowed only when every changed path is a Markdown file (*.md, CHANGELOG.md,"

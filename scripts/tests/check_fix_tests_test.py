@@ -350,6 +350,13 @@ class ShellRepoTest(unittest.TestCase):
                 self.assertIn("NO-TEST OPT-OUT", out)
                 self.r.sh("git", "reset", "-q", "--hard", self.base)
 
+    def test_opt_out_for_a_markdown_path_with_a_space(self):
+        self.r.write("docs/my notes.md", "changed wording\n")
+        self.r.commit("fix: wording in docs\n\nNo-Test-Reason: documentation only")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("NO-TEST OPT-OUT", out)
+
     def test_opt_out_on_an_older_commit_keeps_the_earlier_rule(self):
         sha = self.fix(message="fix: wording in a comment\n\nNo-Test-Reason: comment-only change", test=False)
         code, out = self.run_range("--run-failure-since", sha)
