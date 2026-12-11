@@ -60,6 +60,22 @@ def trailer(message, name):
 GUARDED_PREFIXES = ("src-tauri/src/", "frontend/src/", "scripts/", ".github/workflows/")
 REFACTOR_SUBJECT_RE = re.compile(r"^refactor(\([^)]*\))?!?:\s*\S", re.I)
 
+# The test-only exemption: a commit whose every changed path is one of these test files, and none of them is a
+# fixture or helper the gate itself uses (see test_only_blockers). Anything else under scripts/tests/ (a data file,
+# a helper module, a fixtures/ tree) is not a test file.
+TEST_ONLY_FILE_RE = re.compile(r"scripts/tests/[^/]+\.sh|(?:.*/)?[^/]+_test\.py|(?:.*/)?[^/]+\.(?:test|spec)\.ts"
+                               r"|src-tauri/tests/(?:[^/]+/)*[^/]+\.rs")
+# A directory or file name that marks a fixture or a helper, anywhere in the path.
+HELPER_DIRS = {"fixtures", "fixture", "__fixtures__", "__mocks__", "helpers", "helper", "support", "common", "testdata"}
+HELPER_FILES = {"conftest.py", "setup.ts", "setuptests.ts", "vitest.setup.ts", "vitest.config.ts", "mod.rs"}
+# Tests of the release gate's own scripts. The gate runs the checks these cover (check-fix-tests.py, the ledger
+# checks, check-gate-pass.py, release-gate.sh), so a test-only commit must not weaken them without a failing test.
+GATE_TESTS = frozenset({
+    "scripts/tests/check-fix-tests.sh", "scripts/tests/check_fix_tests_test.py",
+    "scripts/tests/rules.sh", "scripts/tests/rules_test.py",
+    "scripts/tests/ledger.sh", "scripts/tests/ledger_test.py",
+})
+
 
 class Change:
     """One changed path. special: a symlink or a submodule, on either side (code even when named .md)."""
@@ -82,6 +98,36 @@ def guarded_paths(changes):
     for c in changes:
         if c.special or has_control_chars(c.path) or (c.path.startswith(GUARDED_PREFIXES) and not c.path.endswith(".md")):
             out.append(c.path)
+    return out
+
+
+def gate_support_reason(path):
+    """Why a path is not covered by the test-only exemption although it may sit among tests: a fixture or helper
+    (scripts/tests/fixtures/gate-pass/ holds the recorded answers that check-gate-pass.py is tested against),
+    a file under scripts/tests/ that is not a test script, or a test of the gate's own scripts. None otherwise."""
+    parts = path.split("/")
+    if any(d.lower() in HELPER_DIRS for d in parts[:-1]) or parts[-1].lower() in HELPER_FILES:
+        return "a fixture or helper"
+    if path.startswith("scripts/tests/") and not re.fullmatch(r"scripts/tests/[^/]+(\.sh|_test\.py)", path):
+        return "a fixture or helper the gate uses (scripts/tests/ keeps only test scripts)"
+    if path in GATE_TESTS:
+        return "a test of the gate's own scripts"
+    return None
+
+
+def test_only_blockers(changes):
+    """[(path, why)] for every changed path that keeps a commit from being test-only. Empty (and changes not
+    empty) means every changed path is a test file that the gate does not itself depend on."""
+    out = []
+    for c in changes:
+        if c.special or has_control_chars(c.path):
+            out.append((c.path, "a symlink, a submodule or a path with a control character"))
+        else:
+            why = gate_support_reason(c.path)
+            if why:
+                out.append((c.path, why))
+            elif not TEST_ONLY_FILE_RE.fullmatch(c.path):
+                out.append((c.path, "not a test file"))
     return out
 
 
@@ -632,6 +678,41 @@ def refactor_exempt(runner, unit, say):
     return True
 
 
+def test_only_exempt(runner, unit, say):
+    """A commit that changes only test files (never a fixture or helper the gate uses) is exempt when the full
+    suite passes on the commit. Return True when exempt; otherwise say why and return False."""
+    if not unit.changes:
+        return False
+    blockers = test_only_blockers(unit.changes)
+    if blockers:
+        say("   test-only exemption refused: " + "; ".join(f"{p} is {w}" for p, w in blockers[:5])
+            + (" ..." if len(blockers) > 5 else "") + "; the normal rule applies")
+        return False
+    say("   test-only: running the full suite on the commit")
+    try:
+        runner.checkout(unit.sha)
+        status, detail, log = runner.run_suite()
+    except (RuntimeError, GitError) as e:
+        say(f"   test-only exemption refused: the suite could not run on the commit ({e}); the normal rule applies")
+        return False
+    say(f"   suite on the commit {short(unit.sha)}: {status.upper()} ({detail})" + (f" [{log}]" if status != "passed" else ""))
+    if status != "passed":
+        tail_log(say, log)
+        say("   test-only exemption refused: the suite did not pass on the commit; the normal rule applies")
+        return False
+    say(f"   TEST-ONLY EXEMPT: no failing test required for {short(unit.sha)} (only test files changed; the suite passes on the commit)")
+    gha("warning", f"TEST-ONLY EXEMPT {short(unit.sha)}")
+    return True
+
+
+def exemption_candidate(unit):
+    """True when check_unit would try the full suite for this unit (the plan step installs the tools for it)."""
+    subject = unit.message.splitlines()[0] if unit.message.strip() else ""
+    if unit.forced or trailer(unit.message, "Fixes-Test") is not None or FIX_SUBJECT_RE.match(subject):
+        return False
+    return bool(REFACTOR_SUBJECT_RE.match(subject)) or (bool(unit.changes) and not test_only_blockers(unit.changes))
+
+
 def check_unit(runner, unit, say):
     """Return 'pass', 'fail', 'error' or 'optout'."""
     is_fix, why, fixes_test, reason = classify(unit.message, unit.changes, unit.forced)
@@ -654,6 +735,9 @@ def check_unit(runner, unit, say):
     if REFACTOR_SUBJECT_RE.match(subject) and not unit.forced and fixes_test is None:
         if refactor_exempt(runner, unit, say):
             return "refactor"
+    if not unit.forced and fixes_test is None and not FIX_SUBJECT_RE.match(subject):
+        if test_only_exempt(runner, unit, say):
+            return "testonly"
     tests = find_tests(runner.repo, unit)
     if tests.empty():
         say("   FAIL  this fix commit adds or changes no test (add one that fails without the fix, or give a No-Test-Reason trailer)")
@@ -736,6 +820,35 @@ def gha(level, msg):
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
+def last_tag(repo, head):
+    """The newest v* tag before head (the one before it when head is itself tagged)."""
+    head_sha = git(repo, "rev-parse", f"{head}^{{commit}}").strip()
+    tag = git(repo, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", head_sha, check=False).strip()
+    if tag and git(repo, "rev-parse", f"{tag}^{{commit}}").strip() == head_sha:
+        tag = git(repo, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", head_sha + "^", check=False).strip()
+    if not tag:
+        raise GitError("no release tag (v*) found before the head commit; use --range")
+    return tag
+
+
+def push_base(repo, before, head):
+    """The base of the range for a push event (github.event.before .. github.event.after). A zero before (a new
+    branch), a before this clone does not have, or a before that is not an ancestor of head (a force-push) cannot
+    give a range, so everything since the last tag is checked instead."""
+    head_sha = git(repo, "rev-parse", f"{head}^{{commit}}").strip()
+    if not before.strip("0"):
+        why = "the before sha is zero (a new branch)"
+    elif subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{before}^{{commit}}"], capture_output=True).returncode != 0:
+        why = f"the before sha {before[:9]} is not in this clone"
+    elif subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", before, head_sha], capture_output=True).returncode != 0:
+        why = f"the before sha {before[:9]} is not an ancestor of {head_sha[:9]} (a force-push)"
+    else:
+        return git(repo, "rev-parse", f"{before}^{{commit}}").strip()
+    tag = last_tag(repo, head)
+    print(f"push range: {why}; checking everything since the last tag {tag}", flush=True)
+    return tag
+
+
 def collect_units(repo, args):
     head = args.head
     units, seen = [], set()
@@ -763,13 +876,9 @@ def collect_units(repo, args):
             raise GitError("--range needs BASE..HEAD")
         head = args.range.split("..", 1)[1] or head
     elif args.since_last_tag:
-        head_sha = git(repo, "rev-parse", f"{head}^{{commit}}").strip()
-        tag = git(repo, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", head_sha, check=False).strip()
-        if tag and git(repo, "rev-parse", f"{tag}^{{commit}}").strip() == head_sha:
-            tag = git(repo, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", head_sha + "^", check=False).strip()
-        if not tag:
-            raise GitError("no release tag (v*) found before the head commit; use --range")
-        base = tag
+        base = last_tag(repo, head)
+    elif args.push_before is not None:
+        base = push_base(repo, args.push_before, head)
     elif args.base_ref:
         base = git(repo, "merge-base", args.base_ref, head).strip()
     if base:
@@ -800,6 +909,8 @@ def main(argv):
     ap.add_argument("--since-last-tag", action="store_true", help="range from the last v* tag before --head")
     ap.add_argument("--base-ref", help="range from the merge base of this ref and --head (pull requests)")
     ap.add_argument("--head", default="HEAD")
+    ap.add_argument("--push-before", metavar="SHA", help="range of a push event: SHA..--head (github.event.before..after); "
+                    "a zero or unknown SHA, or one that is not an ancestor of --head (force-push), means everything since the last tag")
     ap.add_argument("--commit", action="append", help="treat this commit as a fix commit (repeatable)")
     ap.add_argument("--pr-title", help="a pull request title; when it starts with fix: the whole PR is checked as one change")
     ap.add_argument("--pr-body-file", help="file with the pull request text (for a No-Test-Reason trailer)")
@@ -812,8 +923,8 @@ def main(argv):
                     help="fix commits that are not ancestors of SHA need a test that runs and fails on the parent "
                          "(default: the commit the rule came in with; tests use their own)")
     args = ap.parse_args(argv)
-    if not (args.range or args.since_last_tag or args.base_ref or args.commit):
-        ap.error("give --range, --since-last-tag, --base-ref or --commit")
+    if not (args.range or args.since_last_tag or args.base_ref or args.commit or args.push_before is not None):
+        ap.error("give --range, --since-last-tag, --base-ref, --push-before or --commit")
     repo = git(os.getcwd(), "rev-parse", "--show-toplevel").strip()
 
     def say(msg):
@@ -832,7 +943,7 @@ def main(argv):
         for u in units:
             is_fix, why, _, reason = classify(u.message, u.changes, u.forced)
             t = find_tests(repo, u)
-            if REFACTOR_SUBJECT_RE.match(u.message.splitlines()[0] if u.message.strip() else "") and not u.forced:
+            if exemption_candidate(u):
                 needs_rust |= os.path.isfile(os.path.join(repo, "src-tauri", "Cargo.toml"))
                 if os.path.isfile(os.path.join(repo, "frontend", "package.json")):
                     node_dirs.add("frontend")
@@ -858,13 +969,15 @@ def main(argv):
     results = []
     for u in units:
         results.append((u, check_unit(runner, u, say)))
-    counts = {k: sum(1 for _, r in results if r == k) for k in ("pass", "fail", "error", "optout", "refactor")}
+    counts = {k: sum(1 for _, r in results if r == k) for k in ("pass", "fail", "error", "optout", "refactor", "testonly")}
     for u, r in results:
         if r in ("fail", "error"):
             gha("error", f"fix-test check {r}: {short(u.sha)} {u.message.splitlines()[0] if u.message.strip() else ''}")
     tail = f"{counts['pass']} passed, {counts['fail']} failed, {counts['error']} without a verdict, {counts['optout']} opted out"
     if counts["refactor"]:
         tail += f", {counts['refactor']} refactor-exempt"
+    if counts["testonly"]:
+        tail += f", {counts['testonly']} test-only-exempt"
     if counts["fail"]:
         say(f"RESULT: FAIL ({tail})")
         return 1
@@ -879,6 +992,9 @@ def main(argv):
         elif r == "refactor":
             subject = u.message.splitlines()[0] if u.message.strip() else ""
             say(f"REFACTOR EXEMPT {u.sha} {subject} -- the suite passes on the parent and on the commit")
+        elif r == "testonly":
+            subject = u.message.splitlines()[0] if u.message.strip() else ""
+            say(f"TEST-ONLY EXEMPT {u.sha} {subject} -- only test files changed and the suite passes on the commit")
     return 0
 
 

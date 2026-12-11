@@ -665,6 +665,318 @@ class ShellRepoTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.r.work), [])
 
 
+class TestOnlyPathsTest(unittest.TestCase):
+    """Which changed paths keep a commit from being test-only."""
+
+    @staticmethod
+    def blockers(*paths):
+        return {p: w for p, w in cft.test_only_blockers([cft.Change(x) for x in paths])}
+
+    def test_test_files_are_test_only(self):
+        for path in ("scripts/tests/t_add.sh", "scripts/tests/other_test.py", "frontend/src/a.test.ts", "frontend/src/ui/a.spec.ts",
+                     "src-tauri/tests/cli_flags.rs", "src-tauri/tests/sub/x.rs", "tools/x_test.py"):
+            self.assertEqual(self.blockers(path), {}, path)
+
+    def test_fixtures_and_helpers_the_gate_uses_are_excluded(self):
+        got = self.blockers("scripts/tests/fixtures/gate-pass/run.json", "scripts/tests/fixtures/ci-rerun/a/jobs.json",
+                            "scripts/tests/helper.py", "scripts/tests/data.json", "scripts/tests/sub/a.sh",
+                            "frontend/src/__fixtures__/a.test.ts", "frontend/src/helpers/a.test.ts", "src-tauri/tests/common/mod.rs",
+                            "frontend/src/setup.ts", "src-tauri/tests/data.json")
+        self.assertEqual(len(got), 10, got)
+        self.assertIn("fixture or helper", got["scripts/tests/fixtures/gate-pass/run.json"])
+        self.assertIn("fixture or helper", got["scripts/tests/helper.py"])
+        self.assertIn("fixture or helper", got["scripts/tests/sub/a.sh"])
+
+    def test_tests_of_the_gates_own_scripts_are_excluded(self):
+        for name in ("check-fix-tests.sh", "check_fix_tests_test.py", "rules.sh", "rules_test.py", "ledger.sh", "ledger_test.py"):
+            self.assertIn("gate's own scripts", self.blockers("scripts/tests/" + name)["scripts/tests/" + name], name)
+
+    def test_other_files_symlinks_and_odd_paths_are_not_test_only(self):
+        self.assertEqual(self.blockers("scripts/lib.sh", "frontend/src/a.ts", "frontend/src/a.test.tsx")["scripts/lib.sh"], "not a test file")
+        self.assertEqual(len(self.blockers("frontend/src/a.ts", "frontend/src/a.test.tsx")), 2)
+        got = cft.test_only_blockers([cft.Change("scripts/tests/link_test.py", "A", True), cft.Change("scripts/tests/a\nb.sh")])
+        self.assertEqual(len(got), 2, got)
+        self.assertIn("symlink", got[0][1])
+
+
+class TestOnlyExemptionTest(unittest.TestCase):
+    """A commit that changes only test files is exempt when the suite passes on it; a fixture or helper the gate
+    uses, another kind of file, or a failing suite takes the exemption away."""
+
+    SUITE = "bash scripts/tests/t_add.sh"
+    PASSING = '. scripts/lib.sh\n[ "$(add 2 2)" = 4 ] || exit 1\n'
+
+    def setUp(self):
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.r.write("scripts/lib.sh", 'add() { echo $(( $1 + $2 )); }\n')
+        self.r.write("scripts/tests/t_add.sh", '. scripts/lib.sh\n[ "$(add 1 2)" = 3 ] || exit 1\n')
+        self.base = self.r.commit("base")
+
+    def commit_files(self, files, message="test: more cases for add"):
+        for path, text in files.items():
+            self.r.write(path, text)
+        return self.r.commit(message)
+
+    def run_range(self, *extra):
+        return self.r.check("--range", f"{self.base}..HEAD", *extra)
+
+    def test_a_commit_that_changes_only_test_files_is_exempt_when_the_suite_passes(self):
+        sha = self.commit_files({"scripts/tests/t_more.sh": self.PASSING})
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("TEST-ONLY EXEMPT: no failing test required", out)
+        self.assertIn("suite on the commit", out)
+        self.assertIn("RESULT: PASS (0 passed, 0 failed, 0 without a verdict, 0 opted out, 1 test-only-exempt)", out)
+        self.assertEqual(out.splitlines()[-1], f"TEST-ONLY EXEMPT {sha} test: more cases for add -- only test files changed and the suite passes on the commit")
+
+    def test_any_label_but_fix_gets_the_exemption_with_a_suite_command(self):
+        for label in ("test", "chore", "ci", "refactor"):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.commit_files({"scripts/tests/t_more.sh": self.PASSING}, message=label + ": more cases for add")
+                code, out = self.run_range("--suite-cmd", self.SUITE)
+                self.assertEqual(code, 0, out)
+                self.assertIn("1 test-only-exempt", out)
+
+    def test_a_fix_commit_with_only_a_passing_test_is_not_exempt(self):
+        self.commit_files({"scripts/tests/t_more.sh": self.PASSING}, message="fix: more cases for add")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("already pass on the parent", out)
+        self.assertNotIn("TEST-ONLY", out)
+
+    def assert_refused(self, files, reason, message="test: more cases for add"):
+        self.commit_files(files, message)
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: " + reason, out)
+        self.assertIn("already pass on the parent", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+        self.assertNotIn("test-only-exempt", out)
+
+    def test_rejected_when_a_gate_fixture_changed(self):
+        self.assert_refused({"scripts/tests/t_more.sh": self.PASSING, "scripts/tests/fixtures/gate-pass/run.json": "{}\n"},
+                            "scripts/tests/fixtures/gate-pass/run.json is a fixture or helper")
+
+    def test_rejected_when_a_helper_changed(self):
+        self.assert_refused({"scripts/tests/t_more.sh": self.PASSING, "scripts/tests/helper.py": "X = 1\n"},
+                            "scripts/tests/helper.py is a fixture or helper the gate uses")
+
+    def test_rejected_when_a_test_of_the_gates_own_scripts_changed(self):
+        self.assert_refused({"scripts/tests/rules_test.py": "import unittest\n"},
+                            "scripts/tests/rules_test.py is a test of the gate's own scripts")
+
+    def test_rejected_when_a_source_file_changed_too(self):
+        self.assert_refused({"scripts/tests/t_more.sh": self.PASSING, "scripts/lib.sh": 'add() { echo $(( $1 + $2 )); } # tidy\n'},
+                            "scripts/lib.sh is not a test file")
+
+    def test_rejected_when_a_test_file_is_a_symlink(self):
+        os.symlink("t_add.sh", os.path.join(self.r.dir, "scripts", "tests", "t_link.sh"))
+        self.assert_refused({"scripts/tests/t_more.sh": self.PASSING},
+                            "scripts/tests/t_link.sh is a symlink, a submodule or a path with a control character")
+
+    def test_rejected_when_the_suite_fails_on_the_commit(self):
+        self.commit_files({"scripts/tests/t_bad.sh": "exit 1\n"})
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: the suite did not pass on the commit", out)
+        self.assertIn("do not all pass on the fix commit", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+
+    def test_rejected_when_the_suite_command_fails(self):
+        self.commit_files({"scripts/tests/t_more.sh": self.PASSING})
+        code, out = self.run_range("--suite-cmd", "exit 1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: the suite did not pass on the commit", out)
+
+    def test_no_test_reason_does_not_cover_a_test_only_commit(self):
+        self.commit_files({"scripts/tests/t_more.sh": self.PASSING}, message="test: more cases\n\nNo-Test-Reason: only tests")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("Needs a test: scripts/tests/t_more.sh", out)
+
+    def test_a_test_that_fails_on_the_parent_goes_by_the_normal_rule(self):
+        # A commit that adds a failing-on-the-parent test and the code for it is not test-only; it passes as before.
+        self.r.write("scripts/lib.sh", 'add() { echo $(( 10#$1 + 10#$2 )); }\n')
+        self.r.write("scripts/tests/t_plus.sh", '. scripts/lib.sh\n[ "$(add 08 1)" = 9 ] || exit 1\n')
+        self.r.commit("fix: accept leading zeros")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("TEST-ONLY", out)
+
+
+class PushRangeTest(unittest.TestCase):
+    """--push-before: the range of a push event, with the fallbacks for a new branch and a force-push."""
+
+    def setUp(self):
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.r.write("scripts/lib.sh", 'add() { echo $(( $1 + $2 )); }\n')
+        self.r.write("scripts/tests/t_add.sh", '. scripts/lib.sh\n[ "$(add 1 2)" = 3 ] || exit 1\n')
+        self.base = self.r.commit("base")
+        self.r.sh("git", "tag", "v1.0.0")
+        # A squash commit with a feat: title and no test, then a documentation commit on top.
+        self.r.write("scripts/lib.sh", 'add() { echo $(( $1 + $2 )); } # more\n')
+        self.bad = self.r.commit("feat(release): tidy add (#9)")
+        self.r.write("docs/note.md", "note\n")
+        self.after = self.r.commit("docs: note")
+
+    def push(self, before, after=None):
+        return self.r.check("--push-before", before, "--head", after or self.after)
+
+    def test_the_range_is_before_to_after(self):
+        code, out = self.push(self.bad)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"range {self.bad}..", out)
+        self.assertIn("RESULT: PASS (no commits to check)", out)
+        code, out = self.push(self.base)
+        self.assertEqual(code, 1, out)
+        self.assertIn("feat(release): tidy add (#9)", out)
+        self.assertIn("adds or changes no test", out)
+
+    def test_a_zero_before_checks_everything_since_the_last_tag(self):
+        code, out = self.push("0" * 40)
+        self.assertEqual(code, 1, out)
+        self.assertIn("push range: the before sha is zero (a new branch); checking everything since the last tag v1.0.0", out)
+        self.assertIn("feat(release): tidy add (#9)", out)
+
+    def test_a_before_that_is_not_in_the_clone_checks_everything_since_the_last_tag(self):
+        code, out = self.push("1234567890abcdef1234567890abcdef12345678")
+        self.assertEqual(code, 1, out)
+        self.assertIn("is not in this clone; checking everything since the last tag v1.0.0", out)
+
+    def test_a_force_push_before_that_is_not_an_ancestor_checks_everything_since_the_last_tag(self):
+        self.r.sh("git", "checkout", "-q", "-b", "other", self.base)
+        self.r.write("scripts/lib.sh", 'add() { echo $(( $1 + $2 )); } # other\n')
+        self.r.commit("feat: other change")
+        self.r.write("docs/other.md", "other\n")
+        head = self.r.commit("docs: other note")
+        code, out = self.push(self.after, head)   # the old tip (self.after) is not an ancestor of the new one
+        self.assertEqual(code, 1, out)
+        self.assertIn("(a force-push); checking everything since the last tag v1.0.0", out)
+        self.assertIn("feat: other change", out)
+
+    def test_the_release_gate_command_sees_what_the_push_check_failed(self):
+        code, push_out = self.push(self.base)
+        self.assertEqual(code, 1, push_out)
+        code, gate_out = self.r.check("--since-last-tag", "--head", self.after)
+        self.assertEqual(code, 1, gate_out)
+        for out in (push_out, gate_out):
+            self.assertIn("feat(release): tidy add (#9)", out)
+            self.assertIn("RESULT: FAIL", out)
+
+    def test_plan_accepts_a_push_range(self):
+        code, out = self.r.check("--push-before", self.base, "--head", self.after, "--plan")
+        self.assertEqual(code, 0, out)
+        self.assertIn("feat(release): tidy add (#9)", out)
+
+
+CRATE_FILES = {
+    "src-tauri/Cargo.toml": '[package]\nname = "tiny"\nversion = "0.1.0"\nedition = "2021"\n',
+    "frontend/package.json": '{"name": "tiny-frontend", "private": true, "type": "module"}\n',
+    "scripts/tests/ok.sh": "exit 0\n",
+    ".gitignore": "node_modules\ntarget\n",
+}
+
+
+class DefaultSuiteEndToEndTest(unittest.TestCase):
+    """The refactor exemption through the real default suite (scripts/tests/*.sh, vitest in frontend/, cargo test in
+    src-tauri/) on a small repository with a vitest project and a cargo crate. Needs node (frontend/node_modules from
+    npm ci) and cargo; FIXTEST_REQUIRE_TOOLS=1 makes a missing tool a failure."""
+
+    @staticmethod
+    def rs(body):
+        return ("pub fn add(a: i32, b: i32) -> i32 { %s }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n"
+                "    #[test]\n    fn adds() { assert_eq!(add(1, 2), 3); }\n}\n") % body
+
+    @staticmethod
+    def ts(body):
+        return "export const add = (a: number, b: number): number => %s;\n" % body
+
+    TS_TEST = "import { expect, test } from 'vitest';\nimport { add } from './add';\ntest('adds', () => expect(add(1, 2)).toBe(3));\n"
+
+    def setUp(self):
+        nm = os.path.join(ROOT, "frontend", "node_modules")
+        need(self, os.path.isdir(os.path.join(nm, "vitest")) and shutil.which("npx"), "frontend/node_modules (npm ci) and npx")
+        need(self, shutil.which("cargo"), "cargo")
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.target = tempfile.mkdtemp(prefix="fixtest-unit-target-")
+        self.addCleanup(shutil.rmtree, self.target, True)
+        for path, text in CRATE_FILES.items():
+            self.r.write(path, text)
+        self.r.write("src-tauri/src/lib.rs", self.rs("a + b"))
+        self.r.write("frontend/src/add.ts", self.ts("a + b"))
+        self.r.write("frontend/src/add.test.ts", self.TS_TEST)
+        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=os.path.join(self.r.dir, "src-tauri"), check=True,
+                       capture_output=True, env=dict(os.environ, CARGO_TARGET_DIR=self.target))
+        os.symlink(nm, os.path.join(self.r.dir, "frontend", "node_modules"))
+        self.base = self.r.commit("base")
+
+    def run_range(self):
+        return self.r.check("--range", f"{self.base}..HEAD", env={"CARGO_TARGET_DIR": self.target})
+
+    def test_a_real_refactor_passes_through_all_three_suite_steps(self):
+        self.r.write("src-tauri/src/lib.rs", self.rs("b + a"))
+        self.r.write("frontend/src/add.ts", self.ts("b + a"))
+        sha = self.r.commit("refactor: write the sums the other way round")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"suite on the parent {self.base[:9]}: PASSED (3 step(s))", out)
+        self.assertIn(f"suite on the commit {sha[:9]}: PASSED (3 step(s))", out)
+        self.assertIn("RESULT: PASS (0 passed, 0 failed, 0 without a verdict, 0 opted out, 1 refactor-exempt)", out)
+        self.assertEqual(out.splitlines()[-1], f"REFACTOR EXEMPT {sha} refactor: write the sums the other way round -- the suite passes on the parent and on the commit")
+
+    def test_rejected_when_the_cargo_suite_fails_on_the_commit(self):
+        self.r.write("src-tauri/src/lib.rs", self.rs("a - b"))
+        self.r.commit("refactor: change the sum")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("suite on the commit", out)
+        self.assertIn("FAILED (cargo src-tauri: exit 101)", out)
+        self.assertIn("refactor exemption refused: the suite did not pass on the commit", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_rejected_when_the_vitest_suite_fails_on_the_commit(self):
+        self.r.write("frontend/src/add.ts", self.ts("a - b"))
+        self.r.commit("refactor: change the sum")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAILED (vitest frontend: exit 1)", out)
+        self.assertIn("refactor exemption refused: the suite did not pass on the commit", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_rejected_when_a_test_file_changed(self):
+        self.r.write("src-tauri/src/lib.rs", self.rs("b + a"))
+        self.r.write("frontend/src/add.ts", self.ts("b + a"))
+        self.r.write("frontend/src/add.test.ts", self.TS_TEST + "// a comment\n")
+        self.r.commit("refactor: write the sums the other way round")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("refactor exemption refused: the commit changes test files (frontend/src/add.test.ts)", out)
+        self.assertNotIn("suite on the parent", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_a_test_only_commit_passes_through_all_three_suite_steps(self):
+        self.r.write("frontend/src/more.test.ts", self.TS_TEST.replace("'adds'", "'adds again'"))
+        sha = self.r.commit("test: one more vitest case")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"suite on the commit {sha[:9]}: PASSED (3 step(s))", out)
+        self.assertNotIn("suite on the parent", out)
+        self.assertEqual(out.splitlines()[-1], f"TEST-ONLY EXEMPT {sha} test: one more vitest case -- only test files changed and the suite passes on the commit")
+
+    def test_a_test_only_commit_is_rejected_when_the_suite_fails(self):
+        self.r.write("frontend/src/bad.test.ts", self.TS_TEST.replace("toBe(3)", "toBe(4)"))
+        self.r.commit("test: a vitest case that fails")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAILED (vitest frontend: exit 1)", out)
+        self.assertIn("test-only exemption refused: the suite did not pass on the commit", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+
+
 CRATE_TOML = '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n'
 
 
