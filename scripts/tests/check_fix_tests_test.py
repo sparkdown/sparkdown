@@ -911,6 +911,48 @@ class PushRangeTest(unittest.TestCase):
         self.assertIn("feat(release): tidy add (#9)", out)
 
 
+class TestListTest(unittest.TestCase):
+    OUT = ("   Running unittests src/lib.rs (target/debug/deps/tiny-abc)\nadds: test\n\n1 test, 0 benchmarks\n"
+           "   Doc-tests tiny\nsrc/lib.rs - add (line 4): test\n\n1 test, 0 benchmarks\n")
+
+    def listing(self, cargo_output):
+        """Runner.list_tests on a checkout whose cargo gives the output above."""
+        runner = object.__new__(cft.Runner)
+        runner.wt = tempfile.mkdtemp(prefix="fixtest-list-")
+        self.addCleanup(shutil.rmtree, runner.wt, True)
+        os.makedirs(os.path.join(runner.wt, "src-tauri"))
+        open(os.path.join(runner.wt, "src-tauri", "Cargo.toml"), "w").close()
+        runner.run = lambda argv, cwd, env=None: (0, cargo_output, "log")
+        return runner.list_tests()
+
+    def test_a_doctest_that_moved_is_not_a_removed_test(self):
+        before, after = self.listing(self.OUT), self.listing(self.OUT.replace("(line 4)", "(line 6)"))
+        self.assertEqual(cft.removed_tests(before, after), [])
+        self.assertEqual(cft.removed_tests(after, before), [])
+
+    def test_a_listed_test_that_is_gone_is_removed(self):
+        gone = self.OUT.replace("adds: test\n", "")
+        self.assertEqual([n for _, n in cft.removed_tests(self.listing(self.OUT), self.listing(gone))], ["unittests src/lib.rs: adds"])
+
+    def test_doctest_line_numbers_do_not_count(self):
+        out = ("   Running unittests src/lib.rs (target/debug/deps/tiny-abc)\nadds: test\ntests::adds_more: test\n\n2 tests, 0 benchmarks\n"
+               "   Doc-tests tiny\nsrc/lib.rs - add (line 4): test\nsrc/lib.rs - add (line 9): test\nsrc/lib.rs - sub (line 20): test\n")
+        moved = out.replace("(line 4)", "(line 6)").replace("(line 9)", "(line 11)").replace("(line 20)", "(line 22)")
+        before, after = cft.parse_cargo_list(out), cft.parse_cargo_list(moved)
+        self.assertEqual(before, after)
+        self.assertEqual(before[("rust", "tiny: src/lib.rs - add")], 2)
+        self.assertEqual(cft.removed_tests(before, after), [])
+
+    def test_a_removed_test_is_found_also_when_its_name_is_listed_twice(self):
+        before = cft.parse_cargo_list("   Doc-tests tiny\nsrc/lib.rs - add (line 4): test\nsrc/lib.rs - add (line 9): test\n"
+                                      "   Running unittests src/lib.rs (x)\nadds: test\n")
+        after = cft.parse_cargo_list("   Doc-tests tiny\nsrc/lib.rs - add (line 4): test\n   Running unittests src/lib.rs (x)\nadds: test\n")
+        self.assertEqual(cft.removed_tests(before, after), [("rust", "tiny: src/lib.rs - add")])
+        self.assertEqual(cft.removed_tests(after, before), [])
+        gone = cft.parse_cargo_list("   Running unittests src/lib.rs (x)\n")
+        self.assertEqual(cft.removed_tests(after, gone), [("rust", "tiny: src/lib.rs - add"), ("rust", "unittests src/lib.rs: adds")])
+
+
 class DependencyBumpTest(unittest.TestCase):
     """A dependency bump (lockfiles, and manifests that differ only in versions) goes through the refactor exemption
     whatever its subject says; anything else in a manifest needs a test."""
@@ -1142,7 +1184,7 @@ class DefaultSuiteEndToEndTest(unittest.TestCase):
     @staticmethod
     def rs(body, more=True):
         """The crate: add() with an inline test, and a second inline test unless more is False."""
-        return ("pub fn add(a: i32, b: i32) -> i32 { %s }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n"
+        return ("/// Adds.\n///\n/// ```\n/// assert_eq!(tiny::add(1, 2), 3);\n/// ```\npub fn add(a: i32, b: i32) -> i32 { %s }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n"
                 "    #[test]\n    fn adds() { assert_eq!(add(1, 2), 3); }\n%s}\n") % (
                     body, "\n    #[test]\n    fn adds_more() { assert_eq!(add(2, 2), 4); }\n" if more else "")
 
@@ -1219,6 +1261,14 @@ class DefaultSuiteEndToEndTest(unittest.TestCase):
         self.assertIn("refactor exemption refused: the commit changes test files (frontend/src/add.test.ts)", out)
         self.assertNotIn("suite on the parent", out)
         self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_moving_code_does_not_look_like_removing_a_doctest(self):
+        # A line added above the doctest changes its listed line number; the test is still there.
+        self.r.write("src-tauri/src/lib.rs", "// a new first line\n" + self.rs("a + b"))
+        self.r.commit("refactor: add a comment")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
 
     def test_rejected_when_an_inline_rust_test_was_removed(self):
         # The suite passes on both sides and no test file changed: only the test list shows the test is gone.

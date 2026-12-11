@@ -35,6 +35,7 @@ vitest runs with --maxWorkers=2, and every test run is started with nice -n 19.
 """
 import argparse
 import atexit
+import collections
 import json
 import os
 import re
@@ -637,25 +638,17 @@ class Runner:
         return steps
 
     def list_tests(self):
-        """The tests the checked out commit lists, as a set of (kind, name): cargo test -- --list in src-tauri/ (inline
+        """The tests the checked out commit lists, as a Counter of (kind, name): cargo test -- --list in src-tauri/ (inline
         #[test] fns and tests/ files) and vitest list in frontend/ (vitest tests, in-source ones included). Raises
         RuntimeError when a list cannot be made."""
-        names = set()
+        names = collections.Counter()
         crate = os.path.join(self.wt, "src-tauri")
         if os.path.isfile(os.path.join(crate, "Cargo.toml")):
             code, out, log = self.run(["cargo", "test", "--locked", "--", "--list"], crate,
                                       {"CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_TERM_COLOR": "never"})
             if code != 0:
                 raise RuntimeError(f"cargo test -- --list failed (exit {code}) [{log}]")
-            target = ""
-            for line in out.splitlines():
-                m = re.match(r"\s*(?:Running|Doc-tests) (.+?)(?: \(|$)", line)
-                if m:
-                    target = m.group(1)
-                    continue
-                m = re.match(r"(\S.*): test$", line)
-                if m:
-                    names.add(("rust", f"{target}: {m.group(1)}"))
+            names.update(parse_cargo_list(out))
         pkg = os.path.join(self.wt, "frontend")
         if os.path.isfile(os.path.join(pkg, "package.json")):
             self.link_node_modules("frontend")
@@ -664,7 +657,7 @@ class Runner:
                 raise RuntimeError(f"vitest list failed (exit {code}) [{log}]")
             for line in out.splitlines():
                 if re.match(r"\S+\.[cm]?[jt]sx? > ", line):
-                    names.add(("vitest", line.strip()))
+                    names[("vitest", line.strip())] += 1
         return names
 
     def run_suite(self):
@@ -747,8 +740,26 @@ def is_test_path(path):
 
 
 def removed_tests(before, after):
-    """The tests in before that are not in after, sorted: (kind, name) pairs from Runner.list_tests."""
-    return sorted(before - after)
+    """The tests that the parent lists more often than the commit does, sorted: (kind, name) keys of the Counters
+    that Runner.list_tests gives."""
+    return sorted(k for k, n in before.items() if after.get(k, 0) < n)
+
+
+def parse_cargo_list(output):
+    """Counter of ("rust", "<target>: <test>") from the output of cargo test -- --list. A doctest is listed as
+    'src/lib.rs - item (line 12): test'; the line number is dropped so that moving code does not look like
+    removing a test. The same name twice (two doctests of one item) counts twice."""
+    names = collections.Counter()
+    target = ""
+    for line in output.splitlines():
+        m = re.match(r"\s*(?:Running|Doc-tests) (.+?)(?: \(|$)", line)
+        if m:
+            target = m.group(1)
+            continue
+        m = re.match(r"(\S.*): test$", line)
+        if m:
+            names[("rust", f"{target}: " + re.sub(r" \(line \d+\)$", "", m.group(1)))] += 1
+    return names
 
 
 def refactor_exempt(runner, unit, say, kind="refactor"):
