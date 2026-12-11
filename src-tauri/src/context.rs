@@ -1123,7 +1123,13 @@ mod tests {
         assert!(cut.chars().all(|c| c == 'x'));
     }
 
+    /// Uses the real shared context root, which the pref-off tests purge
+    /// wholesale (remove_all_context_dirs). Run under their serial key so a
+    /// purge cannot overlap this clear: on Windows, opening a directory that
+    /// another thread is in the middle of deleting fails with
+    /// "Access is denied. (os error 5)".
     #[test]
+    #[serial_test::serial(session)]
     fn clear_removes_the_context_dir_and_tolerates_absence() {
         let root = format!("/tmp/sd-test-{}", std::process::id());
         let dir = context_dir_for(&root).unwrap();
