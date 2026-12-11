@@ -45,6 +45,18 @@ export const setPendingFiles = (p: string[]) => {
 export const gitChanges: Array<{ path: string; status: string; staged: boolean }> = [];
 /** Reviewed marks `review_state_*` persist, per workspace id. */
 export const reviewStore: Record<string, Record<string, string>> = {};
+/** Holds the review save clock with fake timers, so a test can check the
+ *  debounced save without racing real time. Called through reviewStore so a
+ *  test file that uses it still loads where the helper lacks it. */
+Object.defineProperties(reviewStore, {
+  holdSaveClock: { value: () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }) },
+  advanceSaveClock: {
+    value: async (ms: number) => {
+      await vi.advanceTimersByTimeAsync(ms);
+    },
+  },
+  releaseSaveClock: { value: () => vi.useRealTimers() },
+});
 /** Per-path fingerprint override for `git_change_stats` (default: status). */
 export const changePrints: Record<string, string> = {};
 /** Reply for `search_in_files` (null = no matches). */
