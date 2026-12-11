@@ -686,7 +686,7 @@ const BUSY_WAIT: Duration = Duration::from_millis(25);
 /// starting at that moment: that child holds a copy of the descriptor until
 /// its own exec a moment later, and an exec of the script fails until then.
 /// Any other error, and a program that stays busy, is returned as before.
-fn spawn_retrying_busy(cmd: &mut Command) -> std::io::Result<Child> {
+pub(crate) fn spawn_retrying_busy(cmd: &mut Command) -> std::io::Result<Child> {
     let mut tries = 0;
     loop {
         match cmd.spawn() {

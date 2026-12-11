@@ -1163,8 +1163,10 @@ pub(crate) fn run_command_bytes_with_timeout(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command
-        .spawn()
+    // Retry while the program is "Text file busy": a script that was just
+    // written can still be open for writing in a child another thread is
+    // starting (see `spawn_retrying_busy`).
+    let mut child = crate::user_run::spawn_retrying_busy(&mut command)
         .map_err(|e| format!("could not run the agent CLI: {e}"))?;
     if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
         // Not joined: it ends when the write completes or the child's end
@@ -5484,6 +5486,38 @@ mod tests {
         assert!(
             matches!(outcome, CliOutcome::Exited { code: Some(0), .. }),
             "{outcome:?}"
+        );
+        shell.assert_ran_in_private_cwd();
+    }
+
+    /// A shell script still open for writing makes its exec fail with "Text
+    /// file busy"; the interactive-shell PATH probe waits for the writer
+    /// instead of giving up. Linux only: macOS starts such a script without
+    /// complaint, so there is no failure to wait out there.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn interactive_shell_path_probe_waits_for_a_busy_shell_script() {
+        let shell = cwd_probe::FakeShell::new("interactive-busy");
+        // Hold the script open for writing, as another thread's child can
+        // until its own exec.
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(shell.path())
+            .unwrap();
+        // Without the retry this is the exec error behind the flaky probe test.
+        let mut probe = crate::proc::command(shell.path());
+        let err = probe.spawn().expect_err("busy while open for writing");
+        assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(f);
+        });
+        let path = probe_interactive_path(shell.path());
+        writer.join().unwrap();
+        assert_eq!(
+            path.as_deref().map(|p| !p.is_empty()),
+            Some(true),
+            "probe output: {path:?}"
         );
         shell.assert_ran_in_private_cwd();
     }
