@@ -1892,6 +1892,60 @@ class RealNpmLockfileTest(unittest.TestCase):
         self.assertIn("1 refactor-exempt", out)
 
 
+class RangePatternTest(unittest.TestCase):
+    """The patterns that decide whether a value is a semver range (SEMVER_RE for manifests and lockfile ranges,
+    ALT_RANGE_RE for ranges with "||") match in linear time and refuse a value longer than SEMVER_MAX_LEN."""
+
+    LONG = ["1" + "-a" * 28 + "!", "1.2.3" + "-a" * 28 + "!", "1.2.3" + "-a." * 60 + "!", "1" + " " * 200 + "!", "1" + ".1" * 100 + "!",
+            "1 - " * 60 + "!", "1," * 120 + "!", "^" * 200 + "!", "1.2.3+a" * 30 + "!", "1 || " * 45 + "!"]
+    TIMER = (
+        "import importlib.util, json, sys, time\n"
+        "spec = importlib.util.spec_from_file_location('c', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "rx = getattr(m, sys.argv[2]); worst = 0.0\n"
+        "for v in json.load(sys.stdin):\n"
+        "    t = time.perf_counter(); got = rx.fullmatch(v); worst = max(worst, time.perf_counter() - t)\n"
+        "    assert got is None, v\n"
+        "print(worst)\n")
+
+    def worst_time(self, name, values):
+        try:
+            p = subprocess.run([sys.executable, "-c", self.TIMER, SCRIPT, name], input=json.dumps(values), capture_output=True,
+                               text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail(f"{name} was still matching after 10 s: slow matching on long values")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return float(p.stdout)
+
+    def test_long_values_are_matched_in_linear_time(self):
+        for name in ("SEMVER_RE", "ALT_RANGE_RE"):
+            with self.subTest(name):
+                worst = self.worst_time(name, self.LONG)
+                self.assertLess(worst, 1.0, f"{name}: slowest value took {worst:.2f} s")
+
+    def test_a_value_longer_than_the_limit_is_not_a_range(self):
+        at_limit = "1" + " 1" * 127 + "0"
+        self.assertEqual(len(at_limit), cft.SEMVER_MAX_LEN)
+        for rx in (cft.SEMVER_RE, cft.ALT_RANGE_RE):
+            self.assertTrue(rx.fullmatch(at_limit))
+            self.assertIsNone(rx.fullmatch(at_limit + " 1"))
+            self.assertIsNone(rx.fullmatch("^1.2.3 " * 60))
+            self.assertIsNone(rx.fullmatch(None))
+        self.assertIsNone(cft.ALT_RANGE_RE.fullmatch("1 || " + at_limit))
+
+    def test_ranges_that_were_ranges_still_are(self):
+        for v in ("1.2.3", "^1.2.0", "~1.2", ">=2 <3", "1.x", "*", "x", "v1.2.3", "1.2.3 - 2.0.0", "1.2.3-beta.1+build.5", ">= 1.2.3",
+                  ">=1.2.3,<2", "^1.2.3 ~2", "=1", "1.2.x", "1.*.*", "1.2.3-rc.1"):
+            self.assertTrue(cft.SEMVER_RE.fullmatch(v), v)
+        for v in ("^16 || ^17", "^16.8.0 || ^17.0.0 || >=18", "1 || 2"):
+            self.assertTrue(cft.ALT_RANGE_RE.fullmatch(v), v)
+            self.assertIsNone(cft.SEMVER_RE.fullmatch(v), v)
+
+    def test_a_pre_release_name_after_a_partial_version_is_not_a_range(self):
+        for v in ("1-evil", "1-git+ssh", "1.2-beta", "1.2.3-", "1.2.3-a b", "1..2", "1.2.3.4", "1.2.3 -", "- 1", ""):
+            self.assertIsNone(cft.SEMVER_RE.fullmatch(v), v)
+            self.assertIsNone(cft.ALT_RANGE_RE.fullmatch(v), v)
+
+
 class SuiteCmdTest(unittest.TestCase):
     """--suite-cmd replaces the suite, so it needs the test-only switch and is refused in CI and in the release gate."""
 

@@ -70,8 +70,27 @@ CARGO_DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 NPM_DEP_TABLES = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
 # One version or a range: comparators (^ ~ >= <= > < =), a version, and more of them separated by spaces, commas or
 # " - " (1.2.3 - 2.0.0). "||" is not allowed: "1.3.0 || >=0" would widen a range to everything.
-_SEMVER_ONE = r"(?:\^|~|>=|<=|>|<|=)?\s*v?\d+(?:\.\d+|[.\-xX*+])*(?:[-+][0-9A-Za-z.\-]+)*|[xX*]"
-SEMVER_RE = re.compile(rf"(?:{_SEMVER_ONE})(?:\s*(?:,|\s-|\s)\s*(?:{_SEMVER_ONE}))*")
+# The pattern is written so that no two neighbouring parts can match the same text (one way to match each value), which
+# keeps matching linear in the length of the value; a pre-release or build part comes only after a full x.y.z, and a
+# value longer than SEMVER_MAX_LEN is not a range (LimitedRe).
+SEMVER_MAX_LEN = 256
+_PART = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+_NUM = r"(?:\d+|[xX*])"
+_SEMVER_ONE = (rf"(?:(?:\^|~|>=|<=|>|<|=)\s*)?v?(?:\d+(?:\.{_NUM}(?:\.(?:\d+(?:-{_PART})?(?:\+{_PART})?|[xX*]))?)?|[xX*])")
+_SEMVER_RANGE = rf"{_SEMVER_ONE}(?:(?:\s*,\s*|\s+-\s+|\s+){_SEMVER_ONE})*"
+
+
+class LimitedRe:
+    """A compiled pattern whose fullmatch refuses a value that is not a string or is longer than limit characters."""
+
+    def __init__(self, pattern, limit=SEMVER_MAX_LEN):
+        self.rx, self.limit = re.compile(pattern), limit
+
+    def fullmatch(self, value):
+        return self.rx.fullmatch(value) if isinstance(value, str) and len(value) <= self.limit else None
+
+
+SEMVER_RE = LimitedRe(_SEMVER_RANGE)
 NPM_REGISTRY = "https://registry.npmjs.org/"
 CARGO_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
@@ -160,8 +179,7 @@ def mask_versions(name, text):
 NPM_MOVING_FIELDS = ("version", "resolved", "integrity")
 # A range in a lockfile table or in engines may join alternatives with "||" (SEMVER_RE, for a manifest, does not allow
 # it); every alternative must be a semver range, so "^1 || git+https://..." is not one.
-_SEMVER_RANGE = rf"(?:{_SEMVER_ONE})(?:\s*(?:,|\s-|\s)\s*(?:{_SEMVER_ONE}))*"
-ALT_RANGE_RE = re.compile(rf"{_SEMVER_RANGE}(?:\s*\|\|\s*{_SEMVER_RANGE})*")
+ALT_RANGE_RE = LimitedRe(rf"{_SEMVER_RANGE}(?:\s*\|\|\s*{_SEMVER_RANGE})*")
 
 
 def npm_resolve(packages, key, name):
