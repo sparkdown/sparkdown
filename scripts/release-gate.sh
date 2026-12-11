@@ -414,6 +414,13 @@ if [ -f "$LOGS/fix-tests.log" ] && grep -q '^REFACTOR EXEMPT [0-9a-f]\{40\} ' "$
 else
   echo "fix-tests refactor exemptions: none"
 fi
+# Every commit that changed only test files and that fix-tests let through (the suite passed on the commit).
+if [ -f "$LOGS/fix-tests.log" ] && grep -q '^TEST-ONLY EXEMPT [0-9a-f]\{40\} ' "$LOGS/fix-tests.log"; then
+  echo "fix-tests test-only exemptions:"
+  grep '^TEST-ONLY EXEMPT [0-9a-f]\{40\} ' "$LOGS/fix-tests.log" | sed 's/^/  /'
+else
+  echo "fix-tests test-only exemptions: none"
+fi
 echo "total: $(( $(date +%s) - START ))s   logs: $LOGS"
 if [ $FAILED -ne 0 ]; then
   [ ${#PENDING[@]} -gt 0 ] && echo "PENDING: ${PENDING[*]}"

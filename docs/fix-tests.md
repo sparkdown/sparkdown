@@ -59,6 +59,39 @@ documentation). Every exemption is listed at the end of the run as
 `REFACTOR EXEMPT <sha> <subject> -- ...`, and the release gate's summary repeats
 the lines under "fix-tests refactor exemptions".
 
+### The test-only exemption
+
+A commit that changes **only test files** needs no test that fails on its
+parent: there is nothing it could fail on. It is exempt when **both** hold:
+
+1. every changed path is a test file: a script test directly under
+   `scripts/tests/` (`*.sh`, `*_test.py`), a `*_test.py` file, a
+   `*.test.ts` or `*.spec.ts` file, or a `.rs` file under `src-tauri/tests/`;
+   and none of them is something the gate itself uses (next list);
+2. the full suite (the one the refactor exemption runs) passes on the commit.
+
+These paths are never covered, so a commit that changes any of them goes by the
+normal rule:
+
+- **fixtures and helpers:** everything under `scripts/tests/` that is not a
+  test script (for example `scripts/tests/fixtures/gate-pass/`, the recorded
+  answers that `check-gate-pass.py` is tested against, and
+  `scripts/tests/fixtures/ci-rerun/`), any file in a directory named
+  `fixtures`, `__fixtures__`, `__mocks__`, `helpers`, `support`, `common` or `testdata`,
+  and `conftest.py`, `setup.ts`, `mod.rs`;
+- **tests of the gate's own scripts:** `check-fix-tests.sh`, `check_fix_tests_test.py`, `rules.sh`, `rules_test.py`, `ledger.sh`, `ledger_test.py`
+  in `scripts/tests/` (the list is `GATE_TESTS` in the script). They guard the checks
+  the release gate runs, so changing them needs a test that fails without the change;
+- any other file, a symlink, a submodule, and a path with a control character.
+
+The exemption is for any subject except `fix:`, and not for a commit with a
+`Fixes-Test` or `No-Test-Reason` trailer. When it is refused the output says which
+path or which suite run was the reason, and the normal rule applies. The suite
+runs on the commit only (nothing on the parent needs to pass). Every exemption
+is listed at the end of the run as `TEST-ONLY EXEMPT <sha> <subject> -- ...`, and the
+release gate's summary repeats the lines under "fix-tests test-only
+exemptions" (or says `none`), next to the refactor exemptions.
+
 ## What the check does
 
 For each fix commit it finds the tests the commit added or changed:
@@ -138,8 +171,18 @@ test cannot show: wording in docs, a comment in a Markdown file.
 - **Pull requests:** the `Fix commits have a test that fails on the parent`
   job in `.github/workflows/ci.yml`. It lists the commits to check first and only
   installs npm packages or the Tauri system packages when one needs them (a
-  `refactor:` commit needs both, for the suite). A pull request that changes no code
-  path passes right away.
+  `refactor:` or test-only commit needs both, for the suite). A pull request that
+  changes no code path passes right away.
+- **Pushes to main:** the same job runs on the push, over the pushed range
+  (`--push-before $BEFORE --head $AFTER`, that is `github.event.before..github.event.after`),
+  so a squash commit that lands without its test turns the check on that commit red.
+  A `before` of all zeros (a new branch), a `before` the clone does not have, and a
+  `before` that is not an ancestor of `after` (a force-push) cannot give a range, so
+  the check covers everything since the last release tag instead (the output says
+  which case it was). No repository setting is involved; the job is a plain check on the
+  commit. It is a warning light, not the hard stop: the release gate (next) runs the
+  same script over everything since the last tag, so a commit that failed on
+  push fails the gate too.
 - **The release gate:** `scripts/release-gate.sh` runs
   `check-fix-tests.py --since-last-tag` after the Rust tests, so every commit
   since the last release tag that changes code, or is a fix, is checked. The gate runs in the
@@ -153,6 +196,7 @@ test cannot show: wording in docs, a comment in a Markdown file.
       python3 scripts/check-fix-tests.py --range v0.4.8..v0.4.9
       python3 scripts/check-fix-tests.py --commit 6aa4cb7      # treat one commit as a fix
       python3 scripts/check-fix-tests.py --since-last-tag --plan   # list only
+      python3 scripts/check-fix-tests.py --push-before <sha> --head <sha>   # a push range
 
   Run `npm ci` in `frontend/` first. Cargo uses `CARGO_TARGET_DIR` when it
   is set, `CARGO_BUILD_JOBS` defaults to 2, and every test run starts with
@@ -161,4 +205,10 @@ test cannot show: wording in docs, a comment in a Markdown file.
 Exit status: 0 pass, 1 a checked commit failed the check, 2 no verdict.
 
 `bash scripts/tests/check-fix-tests.sh` runs the tests for the script: shell,
-Rust and vitest fixtures in throwaway git repositories.
+Rust and vitest fixtures in throwaway git repositories. A small repository with a
+vitest project and a cargo crate runs the real default suite (all three steps)
+for a passing refactor, one rejected because the suite fails on the commit, one
+rejected because a test file changed, and a test-only commit. The CI job
+`Fix-test check (script tests)` installs node (`npm ci`) and the stable Rust
+toolchain for it and sets `FIXTEST_REQUIRE_TOOLS=1`, so a missing tool fails the job
+instead of skipping those tests. Locally use `RUSTUP_TOOLCHAIN=stable` and `npm ci` in `frontend/`.
