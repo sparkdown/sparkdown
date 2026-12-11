@@ -1228,6 +1228,19 @@ echo "npx $* in $PWD" >> "$FAKE_LOG"
         self.assertEqual(len(installs), 1, installs)
         self.assertTrue(installs[0].endswith(os.path.join("wt", "worker")), installs)
 
+    def test_a_lockfile_the_commit_deletes_is_installed_on_the_parent_only(self):
+        self.r.write("worker/package.json", self.PKG)
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        self.base = self.r.commit("worker packages")
+        self.r.sh("git", "rm", "-q", "worker/package-lock.json")
+        self.r.commit("refactor: drop the worker lockfile")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 1, installs)
+        self.assertTrue(installs[0].endswith(os.path.join("wt", "worker")), installs)
+
     def test_a_custom_suite_installs_nothing(self):
         self.bump()
         code, out = self.r.check("--range", f"{self.base}..HEAD", "--suite-cmd", "true", env=self.tool_env(FAKE_NPM_FAILS_ON="sha512"))
@@ -1268,7 +1281,7 @@ echo "npx $* in $PWD" >> "$FAKE_LOG"
             modules = os.path.join(runner.wt, "frontend", "node_modules")
             self.assertFalse(os.path.islink(modules))
             self.assertEqual(cft.npm_lock_dirs([cft.Change("frontend/package-lock.json"), cft.Change("a/package-lock.json", "D"),
-                                                cft.Change("frontend/package.json")]), ["frontend"])
+                                                cft.Change("frontend/package.json")]), ["a", "frontend"])
             runner.link_node_modules("frontend")
             self.assertTrue(os.path.islink(modules))
             self.assertEqual(os.path.realpath(modules), os.path.realpath(self.host))

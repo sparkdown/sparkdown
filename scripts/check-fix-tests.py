@@ -936,9 +936,10 @@ def parse_cargo_list(output):
 
 
 def npm_lock_dirs(changes):
-    """The package dirs whose package-lock.json the commit changes (not deletes)."""
+    """The package dirs whose package-lock.json the commit changes, adds or deletes (each side installs only when it
+    has the file: Runner.install_all)."""
     return sorted({os.path.dirname(c.path) for c in changes
-                   if c.path.rsplit("/", 1)[-1] == "package-lock.json" and c.status != "D" and not c.special})
+                   if c.path.rsplit("/", 1)[-1] == "package-lock.json" and not c.special})
 
 
 def refactor_exempt(runner, unit, say, kind="refactor"):
