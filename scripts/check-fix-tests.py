@@ -157,8 +157,9 @@ def mask_versions(name, text):
 
 def npm_lock_bump_ok(old, new):
     """True when a package-lock.json change only moves existing packages to other versions: no package is added or
-    removed, only version, resolved and integrity differ, no package has an install script, and every resolved URL is
-    on the registry host and names the package and its version."""
+    removed, only version, resolved and integrity differ, no package that changes has an install script (one that
+    stays as it is may have one), and every resolved URL is on the registry host and names the package and its
+    version."""
     try:
         a, b = json.loads(old), json.loads(new)
         pa, pb = a["packages"], b["packages"]
@@ -175,7 +176,7 @@ def npm_lock_bump_ok(old, new):
         strip = lambda d: {k: v for k, v in d.items() if k not in ("version", "resolved", "integrity")}
         if strip(x) != strip(y):
             return False
-        if y.get("hasInstallScript") or x.get("hasInstallScript"):
+        if x != y and (y.get("hasInstallScript") or x.get("hasInstallScript")):
             return False
         if not key:
             continue

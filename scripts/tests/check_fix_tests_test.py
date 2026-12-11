@@ -1432,6 +1432,32 @@ class LockfileBumpTest(DependencyBumpTest):
     def test_an_install_script_is_not_a_bump(self):
         self.assert_not_bump(npm=self.npm(lambda d: d["packages"]["node_modules/left-pad"].update({"hasInstallScript": True})))
 
+    def with_install_script_package(self):
+        """Put a package with an install script into the base lockfile, as frontend/package-lock.json has with fsevents."""
+        fsevents = {"version": "2.3.2", "resolved": "https://registry.npmjs.org/fsevents/-/fsevents-2.3.2.tgz",
+                    "integrity": "sha512-fff", "hasInstallScript": True}
+        doc = json.loads(json.dumps(self.NPM_A))
+        doc["packages"]["node_modules/fsevents"] = fsevents
+        self.r.write("pkg/package-lock.json", json.dumps(doc) + "\n")
+        self.base = self.r.commit("chore: add a package with an install script")
+        after = json.loads(json.dumps(self.NPM_B))
+        after["packages"]["node_modules/fsevents"] = dict(fsevents)
+        return after
+
+    def test_a_package_with_an_install_script_that_stays_as_it_is_does_not_stop_a_bump(self):
+        self.assert_bump(npm=json.dumps(self.with_install_script_package()) + "\n")
+
+    def test_a_changed_package_that_gains_an_install_script_is_not_a_bump(self):
+        doc = self.with_install_script_package()
+        doc["packages"]["node_modules/left-pad"]["hasInstallScript"] = True
+        self.assert_not_bump(npm=json.dumps(doc) + "\n")
+
+    def test_a_changed_package_that_has_an_install_script_is_not_a_bump(self):
+        doc = self.with_install_script_package()
+        doc["packages"]["node_modules/fsevents"].update({
+            "version": "2.3.3", "resolved": "https://registry.npmjs.org/fsevents/-/fsevents-2.3.3.tgz", "integrity": "sha512-ggg"})
+        self.assert_not_bump(npm=json.dumps(doc) + "\n")
+
     def test_another_field_of_a_package_is_not_a_bump(self):
         self.assert_not_bump(npm=self.npm(lambda d: d["packages"]["node_modules/left-pad"].update({"license": "GPL"})))
         self.r.sh("git", "reset", "-q", "--hard", self.base)
