@@ -10,6 +10,7 @@ into a failure instead of a skip.
 Run: bash scripts/tests/check-fix-tests.sh
 """
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -922,7 +923,7 @@ class TestListTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, runner.wt, True)
         os.makedirs(os.path.join(runner.wt, "src-tauri"))
         open(os.path.join(runner.wt, "src-tauri", "Cargo.toml"), "w").close()
-        runner.run = lambda argv, cwd, env=None: (0, cargo_output, "log")
+        runner.run = lambda argv, cwd, env=None: (0, "" if "--ignored" in argv else cargo_output, "log")
         return runner.list_tests()
 
     def test_a_doctest_that_moved_is_not_a_removed_test(self):
@@ -962,14 +963,18 @@ class DependencyBumpTest(unittest.TestCase):
     TOML = ('[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nserde = "1.0.100"\n'
             'tokio = { version = "1.2", features = ["rt"] }\n\n[dev-dependencies]\ntempfile = "3.1"\n')
     SUITE = "exit 0"
+    NPM_A = {'lockfileVersion': 3, 'packages': {'': {'name': 'pkg', 'version': '1.0.0', 'dependencies': {'left-pad': '^1.0.0'}}, 'node_modules/left-pad': {'version': '1.0.0', 'resolved': 'https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz', 'integrity': 'sha512-aaa', 'license': 'MIT'}}}
+    NPM_B = {'lockfileVersion': 3, 'packages': {'': {'name': 'pkg', 'version': '1.0.0', 'dependencies': {'left-pad': '^1.0.0'}}, 'node_modules/left-pad': {'version': '1.1.0', 'resolved': 'https://registry.npmjs.org/left-pad/-/left-pad-1.1.0.tgz', 'integrity': 'sha512-bbb', 'license': 'MIT'}}}
+    CARGO_A = 'version = 3\n\n[[package]]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["serde"]\n\n[[package]]\nname = "serde"\nversion = "1.0.100"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "aaa"\n'
+    CARGO_B = 'version = 3\n\n[[package]]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["serde"]\n\n[[package]]\nname = "serde"\nversion = "1.0.200"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "bbb"\n'
 
     def setUp(self):
         self.r = Repo()
         self.addCleanup(self.r.close)
         self.r.write("pkg/package.json", self.PKG)
-        self.r.write("pkg/package-lock.json", '{"lockfileVersion": 3, "packages": {"": {}}}\n')
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_A) + "\n")
         self.r.write("crate/Cargo.toml", self.TOML)
-        self.r.write("crate/Cargo.lock", "version = 3\n")
+        self.r.write("crate/Cargo.lock", self.CARGO_A)
         self.r.write("crate/src/lib.rs", "pub fn f() {}\n")
         self.base = self.r.commit("base")
 
@@ -982,8 +987,8 @@ class DependencyBumpTest(unittest.TestCase):
         if toml:
             self.r.write("crate/Cargo.toml", toml)
         if lock:
-            self.r.write("pkg/package-lock.json", '{"lockfileVersion": 3, "packages": {"": {}, "node_modules/x": {"version": "2.0.0"}}}\n')
-            self.r.write("crate/Cargo.lock", 'version = 3\n\n[[package]]\nname = "serde"\nversion = "1.0.200"\n')
+            self.r.write("pkg/package-lock.json", json.dumps(self.NPM_B) + "\n")
+            self.r.write("crate/Cargo.lock", self.CARGO_B)
         for path, text in (extra or {}).items():
             self.r.write(path, text)
         return self.r.commit(message)
@@ -1074,10 +1079,10 @@ class DependencyBumpTest(unittest.TestCase):
 
     def test_the_plan_installs_the_tools_for_a_bump(self):
         self.r.write("frontend/package.json", self.PKG)
-        self.r.write("frontend/package-lock.json", "{}\n")
+        self.r.write("frontend/package-lock.json", json.dumps(self.NPM_A) + "\n")
         self.base = self.r.commit("base 2")
         self.r.write("frontend/package.json", self.PKG.replace("^1.0.0", "^1.1.0"))
-        self.r.write("frontend/package-lock.json", '{"a": 1}\n')
+        self.r.write("frontend/package-lock.json", json.dumps(self.NPM_B) + "\n")
         self.r.commit("chore(deps): bump left-pad")
         out_file = os.path.join(self.r.work, "gha-output")
         code, out = self.r.check("--range", f"{self.base}..HEAD", "--plan", env={"GITHUB_OUTPUT": out_file})
@@ -1114,7 +1119,7 @@ class SuiteCmdTest(unittest.TestCase):
             self.assertNotIn("REFACTOR EXEMPT", out)
 
     def test_it_is_refused_in_ci_and_in_the_release_gate_even_with_the_switch(self):
-        for env in ({"CI": "true"}, {"CI": "TRUE"}, {"CI": "1"}, {"GITHUB_ACTIONS": "true"}, {"SPARKDOWN_RELEASE_GATE": "1"}):
+        for env in ({"CI": "true"}, {"CI": "TRUE"}, {"CI": "1"}, {"CI": "yes"}, {"CI": "on"}, {"GITHUB_ACTIONS": "true"}, {"SPARKDOWN_RELEASE_GATE": "1"}):
             code, out = self.run_with(dict(env, FIXTEST_ALLOW_SUITE_CMD="1"))
             self.assertEqual(code, 2, (env, out))
             self.assertIn("--suite-cmd is refused in CI and in the release gate", out)
@@ -1131,6 +1136,9 @@ class SuiteCmdTest(unittest.TestCase):
         self.assertIn("needs FIXTEST_ALLOW_SUITE_CMD=1", refused({}))
         self.assertIn("refused in CI", refused({"FIXTEST_ALLOW_SUITE_CMD": "1", "CI": "true"}))
         self.assertIsNone(refused({"FIXTEST_ALLOW_SUITE_CMD": "1", "CI": "false"}))
+        self.assertIsNone(refused({"FIXTEST_ALLOW_SUITE_CMD": "1", "CI": "0"}))
+        for value in ("yes", "on", "TRUE", " true "):
+            self.assertIn("refused in CI", refused({"FIXTEST_ALLOW_SUITE_CMD": "1", "CI": value}), value)
 
 
 class ExemptionLinesOnFailureTest(unittest.TestCase):
@@ -1316,6 +1324,27 @@ class DefaultSuiteEndToEndTest(unittest.TestCase):
         self.assertIn("test-only exemption refused: the commit deletes test files (frontend/src/add.test.ts)", out)
         self.assertNotIn("TEST-ONLY EXEMPT", out)
 
+    def test_rejected_when_a_rust_test_in_tests_dir_is_newly_ignored(self):
+        two = "#[test]\nfn adds() { assert_eq!(tiny::add(1, 2), 3); }\n\n#[test]\nfn adds_more() { assert_eq!(tiny::add(2, 2), 4); }\n"
+        self.r.write("src-tauri/tests/more.rs", "use tiny::add;\n\n" + two.replace("tiny::", ""))
+        base2 = self.r.commit("test: integration tests")
+        self.r.write("src-tauri/tests/more.rs", "use tiny::add;\n\n" + two.replace("tiny::", "").replace("#[test]\nfn adds_more", "#[test]\n#[ignore]\nfn adds_more").replace("4); }\n", "999); }\n"))
+        self.r.commit("test: tidy add tests")
+        code, out = self.r.check("--range", f"{base2}..HEAD", env={"CARGO_TARGET_DIR": self.target})
+        self.assertEqual(code, 1, out)
+        self.assertIn("removes tests (rust-ignored", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+
+    def test_rejected_when_a_refactor_newly_ignores_an_inline_rust_test(self):
+        self.r.write("src-tauri/src/lib.rs", self.rs("a + b").replace("    #[test]\n    fn adds_more", "    #[test]\n    #[ignore]\n    fn adds_more"))
+        self.r.commit("refactor: write the sums the other way round")
+        code, out = self.run_range()
+        self.assertNotEqual(code, 0, out)
+        # The attribute is a change inside a test, so the refactor exemption is refused before the lists are compared.
+        self.assertIn("refactor exemption refused: the commit changes test files (a test inside a source file)", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+
     def test_a_dependency_bump_passes_through_all_three_suite_steps(self):
         with open(os.path.join(self.r.dir, "src-tauri", "Cargo.lock"), "a") as f:
             f.write("# bumped\n")
@@ -1344,6 +1373,119 @@ class DefaultSuiteEndToEndTest(unittest.TestCase):
         self.assertIn("FAILED (vitest frontend: exit 1)", out)
         self.assertIn("test-only exemption refused: the suite did not pass on the commit", out)
         self.assertNotIn("TEST-ONLY EXEMPT", out)
+
+
+class LockfileBumpTest(DependencyBumpTest):
+    """A lockfile change is a dependency bump only when it moves packages that already exist to other versions."""
+
+    def npm(self, mutate):
+        doc = json.loads(json.dumps(self.NPM_B))
+        mutate(doc)
+        return json.dumps(doc) + "\n"
+
+    def cargo(self, text):
+        return text
+
+    def check_lock(self, npm=None, cargo=None):
+        if npm is not None:
+            self.r.write("pkg/package-lock.json", npm)
+        if cargo is not None:
+            self.r.write("crate/Cargo.lock", cargo)
+        self.r.commit("chore(deps): refresh lockfile")
+        return self.run_range()
+
+    def assert_bump(self, **kw):
+        code, out = self.check_lock(**kw)
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out)
+
+    def assert_not_bump(self, **kw):
+        code, out = self.check_lock(**kw)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+        self.assertIn("adds or changes no test", out)
+
+    def test_version_resolved_and_integrity_changes_of_existing_packages_are_a_bump(self):
+        self.assert_bump(npm=json.dumps(self.NPM_B) + "\n", cargo=self.CARGO_B)
+
+    def test_a_resolved_url_on_another_host_is_not_a_bump(self):
+        self.assert_not_bump(npm=self.npm(lambda d: d["packages"]["node_modules/left-pad"].update(
+            {"resolved": "https://evil.example/left-pad/-/left-pad-1.1.0.tgz", "integrity": "sha512-evil"})))
+
+    def test_a_resolved_url_that_names_another_package_or_version_is_not_a_bump(self):
+        self.assert_not_bump(npm=self.npm(lambda d: d["packages"]["node_modules/left-pad"].update(
+            {"resolved": "https://registry.npmjs.org/other-pkg/-/other-pkg-1.1.0.tgz"})))
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.assert_not_bump(npm=self.npm(lambda d: d["packages"]["node_modules/left-pad"].update(
+            {"resolved": "https://registry.npmjs.org/left-pad/-/left-pad-9.9.9.tgz"})))
+
+    def test_a_new_package_is_not_a_bump(self):
+        self.assert_not_bump(npm=self.npm(lambda d: d["packages"].update({"node_modules/new-pkg": {
+            "version": "1.0.0", "resolved": "https://registry.npmjs.org/new-pkg/-/new-pkg-1.0.0.tgz", "integrity": "sha512-n"}})))
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.assert_not_bump(cargo=self.CARGO_B + '\n[[package]]\nname = "newcrate"\nversion = "1.0.0"\n'
+                             'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "n"\n')
+
+    def test_a_removed_package_is_not_a_bump(self):
+        self.assert_not_bump(npm=self.npm(lambda d: d["packages"].pop("node_modules/left-pad")))
+
+    def test_an_install_script_is_not_a_bump(self):
+        self.assert_not_bump(npm=self.npm(lambda d: d["packages"]["node_modules/left-pad"].update({"hasInstallScript": True})))
+
+    def test_another_field_of_a_package_is_not_a_bump(self):
+        self.assert_not_bump(npm=self.npm(lambda d: d["packages"]["node_modules/left-pad"].update({"license": "GPL"})))
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.assert_not_bump(npm=self.npm(lambda d: d.update({"lockfileVersion": 2})))
+
+    def test_a_cargo_package_from_another_source_is_not_a_bump(self):
+        self.assert_not_bump(cargo=self.CARGO_B.replace(
+            'source = "registry+https://github.com/rust-lang/crates.io-index"', 'source = "git+https://example.com/serde"'))
+
+    def test_an_unreadable_lockfile_is_not_a_bump(self):
+        self.assert_not_bump(npm="{not json\n")
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.assert_not_bump(cargo="[[package]\n")
+
+    def test_a_widened_range_in_a_manifest_is_not_a_bump(self):
+        self.r.write("pkg/package.json", self.PKG.replace('"^1.0.0"', '"1.0.0 || >=0"'))
+        self.r.commit("chore(deps): widen left-pad")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+        m = cft.mask_versions
+        self.assertNotEqual(m("package.json", self.PKG), m("package.json", self.PKG.replace('"^1.0.0"', '"1.0.0 || >=0"')))
+        self.assertEqual(m("package.json", self.PKG), m("package.json", self.PKG.replace('"^1.0.0"', '"^1.4.0"')))
+
+
+class GateTestsProtectedTest(unittest.TestCase):
+    """The tests of the release pipeline are not covered by the test-only exemption."""
+
+    NAMES = ("verify-release.sh", "verify_release_test.py", "release-checksums.sh", "install-linux-verify.sh",
+             "ci-rerun-capacity.sh", "release-notes.sh", "site-dmg-size.sh")
+
+    def test_the_release_pipeline_tests_are_gate_tests(self):
+        for name in self.NAMES:
+            path = "scripts/tests/" + name
+            self.assertIn(path, cft.GATE_TESTS, path)
+            self.assertTrue(os.path.isfile(os.path.join(ROOT, path)), path)
+            got = dict(cft.test_only_blockers([cft.Change(path)]))
+            self.assertIn("gate's own scripts", got[path], path)
+
+    def test_a_test_only_commit_that_changes_a_release_pipeline_test_is_not_exempt(self):
+        r = Repo()
+        self.addCleanup(r.close)
+        r.write("scripts/lib.sh", "add() { echo 1; }\n")
+        r.write("scripts/tests/t_add.sh", "exit 0\n")
+        base = r.commit("base")
+        for name in self.NAMES:
+            with self.subTest(name):
+                r.sh("git", "reset", "-q", "--hard", base)
+                r.write("scripts/tests/" + name, "exit 0\n")
+                r.commit("test: adjust " + name)
+                code, out = r.check("--range", f"{base}..HEAD")
+                self.assertEqual(code, 1, out)
+                self.assertIn("is a test of the gate's own scripts", out)
+                self.assertNotIn("TEST-ONLY EXEMPT", out)
 
 
 class PathRuleCutoffTest(unittest.TestCase):

@@ -67,7 +67,12 @@ DEP_LOCKFILES = ("Cargo.lock", "package-lock.json")
 DEP_MANIFESTS = ("Cargo.toml", "package.json")
 CARGO_DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 NPM_DEP_TABLES = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
-SEMVER_RE = re.compile(r"[\^~=<>v]*\d[\w.+\-*\s,<>=^~|]*")
+# One version or a range: comparators (^ ~ >= <= > < =), a version, and more of them separated by spaces, commas or
+# " - " (1.2.3 - 2.0.0). "||" is not allowed: "1.3.0 || >=0" would widen a range to everything.
+_SEMVER_ONE = r"(?:\^|~|>=|<=|>|<|=)?\s*v?\d+(?:\.\d+|[.\-xX*+])*(?:[-+][0-9A-Za-z.\-]+)*|[xX*]"
+SEMVER_RE = re.compile(rf"(?:{_SEMVER_ONE})(?:\s*(?:,|\s-|\s)\s*(?:{_SEMVER_ONE}))*")
+NPM_REGISTRY = "https://registry.npmjs.org/"
+CARGO_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 # The test-only exemption: a commit whose every changed path is one of these test files, and none of them is a
 # fixture or helper the gate itself uses (see test_only_blockers). Anything else under scripts/tests/ (a data file,
@@ -83,6 +88,11 @@ GATE_TESTS = frozenset({
     "scripts/tests/check-fix-tests.sh", "scripts/tests/check_fix_tests_test.py",
     "scripts/tests/rules.sh", "scripts/tests/rules_test.py",
     "scripts/tests/ledger.sh", "scripts/tests/ledger_test.py",
+    # Tests of the release pipeline: verify-release, the release checksums, the Linux installer's bundle check,
+    # the CI rerun check, the release notes and the site's DMG size.
+    "scripts/tests/verify-release.sh", "scripts/tests/verify_release_test.py",
+    "scripts/tests/release-checksums.sh", "scripts/tests/install-linux-verify.sh",
+    "scripts/tests/ci-rerun-capacity.sh", "scripts/tests/release-notes.sh", "scripts/tests/site-dmg-size.sh",
 })
 
 
@@ -145,6 +155,73 @@ def mask_versions(name, text):
     return doc
 
 
+def npm_lock_bump_ok(old, new):
+    """True when a package-lock.json change only moves existing packages to other versions: no package is added or
+    removed, only version, resolved and integrity differ, no package has an install script, and every resolved URL is
+    on the registry host and names the package and its version."""
+    try:
+        a, b = json.loads(old), json.loads(new)
+        pa, pb = a["packages"], b["packages"]
+    except (ValueError, KeyError, TypeError):
+        return False
+    if not isinstance(pa, dict) or not isinstance(pb, dict) or set(pa) != set(pb):
+        return False
+    if {k: v for k, v in a.items() if k != "packages"} != {k: v for k, v in b.items() if k != "packages"}:
+        return False
+    for key in pa:
+        x, y = pa[key], pb[key]
+        if not isinstance(x, dict) or not isinstance(y, dict):
+            return False
+        strip = lambda d: {k: v for k, v in d.items() if k not in ("version", "resolved", "integrity")}
+        if strip(x) != strip(y):
+            return False
+        if y.get("hasInstallScript") or x.get("hasInstallScript"):
+            return False
+        if not key:
+            continue
+        name = key.split("node_modules/")[-1]
+        version = y.get("version")
+        if not isinstance(version, str):
+            return False
+        if "resolved" in y or "resolved" in x:
+            if y.get("resolved") != f"{NPM_REGISTRY}{name}/-/{name.split('/')[-1]}-{version}.tgz":
+                return False
+        if ("integrity" in y) != ("resolved" in y):
+            return False
+    return True
+
+
+def cargo_lock_bump_ok(old, new):
+    """True when a Cargo.lock change only moves existing packages to other versions: the same package names from the
+    same registry, the same number of entries per name, and only version, checksum and dependency lists differ."""
+    try:
+        import tomllib
+        a, b = tomllib.loads(old), tomllib.loads(new)
+    except (ValueError, ImportError):
+        return False
+    if {k: v for k, v in a.items() if k != "package"} != {k: v for k, v in b.items() if k != "package"}:
+        return False
+    def groups(doc):
+        out = collections.defaultdict(list)
+        for p in doc.get("package", []):
+            if not isinstance(p, dict) or "name" not in p:
+                return None
+            out[p["name"]].append(p)
+        return out
+    ga, gb = groups(a), groups(b)
+    if ga is None or gb is None or set(ga) != set(gb):
+        return False
+    for name in ga:
+        if len(ga[name]) != len(gb[name]):
+            return False
+        for p in ga[name] + gb[name]:
+            if p.get("source", CARGO_REGISTRY) != CARGO_REGISTRY:
+                return False
+            if set(p) - {"name", "version", "source", "checksum", "dependencies"}:
+                return False
+    return True
+
+
 def is_dependency_bump(repo, unit):
     """True when every changed path is a modified lockfile (Cargo.lock, package-lock.json) or a modified manifest
     (Cargo.toml, package.json) that differs from its parent only in versions."""
@@ -155,6 +232,12 @@ def is_dependency_bump(repo, unit):
         if c.special or has_control_chars(c.path) or c.status != "M":
             return False
         if name in DEP_LOCKFILES:
+            old, new = show(repo, unit.parent, c.path), show(repo, unit.sha, c.path)
+            if old is None or new is None:
+                return False
+            ok = npm_lock_bump_ok(old, new) if name == "package-lock.json" else cargo_lock_bump_ok(old, new)
+            if not ok:
+                return False
             continue
         if name not in DEP_MANIFESTS:
             return False
@@ -666,6 +749,12 @@ class Runner:
             if code != 0:
                 raise RuntimeError(f"cargo test -- --list failed (exit {code}) [{log}]")
             names.update(parse_cargo_list(out))
+            code, out, log = self.run(["cargo", "test", "--locked", "--", "--list", "--ignored"], crate,
+                                      {"CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_TERM_COLOR": "never"})
+            if code != 0:
+                raise RuntimeError(f"cargo test -- --list --ignored failed (exit {code}) [{log}]")
+            for key, n in parse_cargo_list(out).items():
+                names[("rust-ignored", key[1])] += n
         pkg = os.path.join(self.wt, "frontend")
         if os.path.isfile(os.path.join(pkg, "package.json")):
             self.link_node_modules("frontend")
@@ -759,7 +848,10 @@ def is_test_path(path):
 def removed_tests(before, after):
     """The tests that the parent lists more often than the commit does, sorted: (kind, name) keys of the Counters
     that Runner.list_tests gives."""
-    return sorted(k for k, n in before.items() if after.get(k, 0) < n)
+    gone = [k for k, n in before.items() if after.get(k, 0) < n]
+    # A test that is newly ignored (cargo test -- --list --ignored) no longer runs: it counts as removed.
+    gone += [k for k, n in after.items() if k[0] == "rust-ignored" and before.get(k, 0) < n]
+    return sorted(gone)
 
 
 def parse_cargo_list(output):
@@ -1066,7 +1158,7 @@ def collect_units(repo, args):
 def suite_cmd_refused(env):
     """Why --suite-cmd may not be used here, or None. The flag replaces the suite, so it is for the script's own
     tests only: it needs FIXTEST_ALLOW_SUITE_CMD=1, and it is refused in CI and in the release gate."""
-    if str(env.get("CI", "")).lower() in ("true", "1") or env.get("GITHUB_ACTIONS") or env.get("SPARKDOWN_RELEASE_GATE"):
+    if str(env.get("CI", "")).strip().lower() not in ("", "false", "0") or env.get("GITHUB_ACTIONS") or env.get("SPARKDOWN_RELEASE_GATE"):
         return "--suite-cmd is refused in CI and in the release gate (the real suite must run)"
     if env.get("FIXTEST_ALLOW_SUITE_CMD") != "1":
         return "--suite-cmd is only for the script's own tests; it needs FIXTEST_ALLOW_SUITE_CMD=1 in the environment"

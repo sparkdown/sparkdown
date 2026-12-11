@@ -54,7 +54,8 @@ test requirement when **all** hold:
 2. the full suite passes on its parent **and** on the commit. The suite is every
    `scripts/tests/*.sh`, `vitest run` in `frontend/` and `cargo test --locked` in
    `src-tauri/` (see "Replacing the suite" below for the one switch that changes it);
-3. **no test was removed.** The tests the parent lists and the tests the commit lists are
+3. **no test was removed.** A Rust test that is newly marked `#[ignore]` counts as removed
+   (`cargo test -- --list --ignored`). The tests the parent lists and the tests the commit lists are
    compared: `cargo test -- --list` in `src-tauri/` (inline `#[test]` fns in
    `src/*.rs` and the files in `tests/`) and `vitest list` in `frontend/` (in-source
    tests included). A test that is in the parent's list and not in the commit's (deleted,
@@ -68,7 +69,11 @@ and the normal rule applies, so the commit then needs a test that fails on the p
 a plain sentence). A commit is a dependency bump when every changed path is a modified lockfile
 (`Cargo.lock`, `package-lock.json`) or a modified manifest (`Cargo.toml`, `package.json`) that
 differs from its parent only in versions: the version of a dependency (a version requirement,
-not a git URL or a path), or the version of the package. A new or removed dependency, a feature,
+not a git URL or a path; a range joined with `||` is not read as a version), or the version of the package.
+A lockfile change is a bump only when it moves packages that already exist to other versions: in
+`package-lock.json` only `version`, `resolved` and `integrity` may differ, no package may be added or
+removed, no package may have an install script, and `resolved` must be the registry URL of that package
+and version; in `Cargo.lock` the package names and the crates.io source must stay. A new or removed dependency, a feature,
 a script, an edition, a name, a source change, a manifest that cannot be read, or any other changed
 path, makes it an ordinary change that needs a test. A bump must pass all three conditions above;
 the output calls it `dependency bump` and lists it as `REFACTOR EXEMPT`. A refactor
@@ -99,7 +104,9 @@ normal rule:
   `scripts/tests/fixtures/ci-rerun/`), any file in a directory named
   `fixtures`, `__fixtures__`, `__mocks__`, `helpers`, `support`, `common` or `testdata`,
   and `conftest.py`, `setup.ts`, `mod.rs`;
-- **tests of the gate's own scripts:** `check-fix-tests.sh`, `check_fix_tests_test.py`, `rules.sh`, `rules_test.py`, `ledger.sh`, `ledger_test.py`
+- **tests of the gate's own scripts:** `check-fix-tests.sh`, `check_fix_tests_test.py`, `rules.sh`, `rules_test.py`, `ledger.sh`, `ledger_test.py`,
+  and the tests of the release pipeline: `verify-release.sh`, `verify_release_test.py`, `release-checksums.sh`,
+  `install-linux-verify.sh`, `ci-rerun-capacity.sh`, `release-notes.sh`, `site-dmg-size.sh`
   in `scripts/tests/` (the list is `GATE_TESTS` in the script). They guard the checks
   the release gate runs, so changing them needs a test that fails without the change;
 - any other file, a symlink, a submodule, and a path with a control character.
