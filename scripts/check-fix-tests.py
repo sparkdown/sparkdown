@@ -197,7 +197,23 @@ def test_only_blockers(changes):
     return out
 
 
-def classify(message, changes=(), forced=False):
+# main's head before the path rule of this change (#284) came in. A commit at or before it is judged by the rule that
+# was in force then: a commit was checked only when its subject starts with fix: or it has a Fixes-Test trailer, and it
+# got none of the exemptions. Hardcoded like RUN_FAILURE_SINCE, with no override.
+PATH_RULE_SINCE = "52e51c23b87577c04e26bbcdb2ec0de51d495b0b"
+
+
+def before_path_rule(repo, sha, since=PATH_RULE_SINCE):
+    """True when sha is since or an ancestor of it: the commit is judged by the rule from before the path rule. A
+    cutoff that is not in this clone counts nothing as old, so the new rule applies."""
+    if not since:
+        return False
+    if subprocess.run(["git", "-C", repo, "cat-file", "-e", since + "^{commit}"], capture_output=True).returncode != 0:
+        return False
+    return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, since], capture_output=True).returncode == 0
+
+
+def classify(message, changes=(), forced=False, old_rule=False):
     """Return (is_checked, why, fixes_test, no_test_reason). A commit is checked because of what it changes
     (code_paths), not because of its subject; the subject fix: and a Fixes-Test trailer still check it."""
     subject = message.splitlines()[0] if message.strip() else ""
@@ -210,7 +226,7 @@ def classify(message, changes=(), forced=False):
         why = "subject starts with fix:"
     elif fixes_test is not None:
         why = "has a Fixes-Test trailer"
-    elif guarded:
+    elif guarded and not old_rule:
         why = "changes " + ", ".join(guarded[:3]) + (" ..." if len(guarded) > 3 else "")
     else:
         return False, "not checked", fixes_test, reason
@@ -498,9 +514,10 @@ def eval_cargo(output, exit_code, names):
 # ----------------------------------------------------------- the check
 
 class Unit:
-    def __init__(self, label, sha, parent, message, forced=False, changes=None):
+    def __init__(self, label, sha, parent, message, forced=False, changes=None, old_rule=False):
         self.label, self.sha, self.parent, self.message, self.forced = label, sha, parent, message, forced
         self.changes = changes if changes is not None else []
+        self.old_rule = old_rule
 
 
 class Tests:
@@ -845,7 +862,7 @@ def test_only_exempt(runner, unit, say):
 def exemption_candidate(repo, unit):
     """True when check_unit would try the full suite for this unit (the plan step installs the tools for it)."""
     subject = unit.message.splitlines()[0] if unit.message.strip() else ""
-    if unit.forced or trailer(unit.message, "Fixes-Test") is not None:
+    if unit.forced or unit.old_rule or trailer(unit.message, "Fixes-Test") is not None:
         return False
     if REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit):
         return True
@@ -854,9 +871,9 @@ def exemption_candidate(repo, unit):
 
 def check_unit(runner, unit, say):
     """Return 'pass', 'fail', 'error' or 'optout'."""
-    is_fix, why, fixes_test, reason = classify(unit.message, unit.changes, unit.forced)
+    is_fix, why, fixes_test, reason = classify(unit.message, unit.changes, unit.forced, unit.old_rule)
     subject = unit.message.splitlines()[0] if unit.message.strip() else ""
-    say(f"== {unit.label} {short(unit.sha)} {subject}  [{why}]")
+    say(f"== {unit.label} {short(unit.sha)} {subject}  [{why}]" + ("  [from before the path rule: judged by the earlier rule]" if unit.old_rule else ""))
     if reason is not None:
         if not reason.strip():
             say("   FAIL  No-Test-Reason trailer has no text")
@@ -871,12 +888,12 @@ def check_unit(runner, unit, say):
         say(f"   NO-TEST OPT-OUT: no test required for {short(unit.sha)}. Reason: {reason}")
         gha("warning", f"NO-TEST OPT-OUT {short(unit.sha)}: {reason}")
         return "optout"
-    if not unit.forced and fixes_test is None:
+    if not unit.forced and fixes_test is None and not unit.old_rule:
         bump = is_dependency_bump(runner.repo, unit)
         if (REFACTOR_SUBJECT_RE.match(subject) or bump) and refactor_exempt(
                 runner, unit, say, "dependency bump" if bump and not REFACTOR_SUBJECT_RE.match(subject) else "refactor"):
             return "refactor"
-    if not unit.forced and fixes_test is None and not FIX_SUBJECT_RE.match(subject):
+    if not unit.forced and fixes_test is None and not unit.old_rule and not FIX_SUBJECT_RE.match(subject):
         if test_only_exempt(runner, unit, say):
             return "testonly"
     tests = find_tests(runner.repo, unit)
@@ -1005,10 +1022,11 @@ def collect_units(repo, args):
             return
         message = git(repo, "log", "-1", "--format=%B", sha)
         changes = changed_files(repo, parents[0], sha)
-        if not forced and not classify(message, changes)[0]:
+        old_rule = not forced and before_path_rule(repo, sha)
+        if not forced and not classify(message, changes, old_rule=old_rule)[0]:
             return
         seen.add(sha)
-        units.append(Unit("commit", sha, parents[0], message, forced, changes))
+        units.append(Unit("commit", sha, parents[0], message, forced, changes, old_rule))
 
     base = None
     if args.range:
@@ -1030,12 +1048,13 @@ def collect_units(repo, args):
         whole = changed_files(repo, merge_base, head_sha) if merge_base != head_sha else []
         # The pull request is squash-merged, so what lands is one commit with the title as its subject. It is
         # checked as one change when the title says fix: or when the whole change touches a code path.
-        if args.pr_title and (FIX_SUBJECT_RE.match(args.pr_title) or code_paths(whole)):
+        old_pr = before_path_rule(repo, head_sha)
+        if args.pr_title and (FIX_SUBJECT_RE.match(args.pr_title) or (code_paths(whole) and not old_pr)):
             body = ""
             if args.pr_body_file and os.path.isfile(args.pr_body_file):
                 with open(args.pr_body_file, encoding="utf-8") as f:
                     body = f.read()
-            units.append(Unit("pull request", head_sha, merge_base, args.pr_title + "\n\n" + body, False, whole))
+            units.append(Unit("pull request", head_sha, merge_base, args.pr_title + "\n\n" + body, False, whole, old_pr))
         considered = len(git(repo, "rev-list", "--no-merges", f"{base}..{head}").split())
     else:
         considered = 0
@@ -1097,7 +1116,7 @@ def main(argv):
         needs_rust = needs_node = False
         node_dirs = set()
         for u in units:
-            is_fix, why, _, reason = classify(u.message, u.changes, u.forced)
+            is_fix, why, _, reason = classify(u.message, u.changes, u.forced, u.old_rule)
             t = find_tests(repo, u)
             if exemption_candidate(repo, u):
                 needs_rust |= os.path.isfile(os.path.join(repo, "src-tauri", "Cargo.toml"))

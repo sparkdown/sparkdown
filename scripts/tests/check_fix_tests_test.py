@@ -1346,6 +1346,79 @@ class DefaultSuiteEndToEndTest(unittest.TestCase):
         self.assertNotIn("TEST-ONLY EXEMPT", out)
 
 
+class PathRuleCutoffTest(unittest.TestCase):
+    """Commits at or before PATH_RULE_SINCE (main's head before the path rule) are judged by the earlier rule: only a
+    fix: subject or a Fixes-Test trailer selects a commit. Later commits get the path rule. The cutoff is hardcoded, so
+    the tests of the earlier rule use this repository's own history (54b73c4, #269, is at or before the cutoff)."""
+
+    SITE = "54b73c45b656dfc6c6c1dd97308159bd3773efd6"
+
+    def setUp(self):
+        self.repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        have = subprocess.run(["git", "-C", self.repo, "cat-file", "-e", self.SITE + "^{commit}"], capture_output=True).returncode == 0
+        need(self, have, "the commit 54b73c4 of this repository (a full clone)")
+        self.work = tempfile.mkdtemp(prefix="fixtest-cutoff-")
+        self.addCleanup(shutil.rmtree, self.work, True)
+
+    def real(self, *args):
+        p = subprocess.run([sys.executable, SCRIPT, *args, "--workdir", self.work], cwd=self.repo, env=dict(ENV),
+                           capture_output=True, text=True, timeout=1800)
+        return p.returncode, p.stdout + p.stderr
+
+    def test_the_cutoff_is_mains_head_before_the_path_rule_and_has_no_override(self):
+        self.assertEqual(cft.PATH_RULE_SINCE, "52e51c23b87577c04e26bbcdb2ec0de51d495b0b")
+        p = subprocess.run([sys.executable, SCRIPT, "--help"], capture_output=True, text=True)
+        self.assertNotIn("path-rule-since", p.stdout)
+        self.assertTrue(cft.before_path_rule(self.repo, self.SITE))
+        self.assertTrue(cft.before_path_rule(self.repo, cft.PATH_RULE_SINCE))
+        self.assertFalse(cft.before_path_rule(self.repo, "HEAD"))
+
+    def test_the_website_commit_of_269_passes_under_the_earlier_rule(self):
+        code, out = self.real("--range", "54b73c4^..54b73c4", "--plan")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("Website: link v0.4.9 downloads", out)
+        code, out = self.real("--commit", self.SITE)   # named by hand it is a fix, and it has no test: the check still runs
+        self.assertEqual(code, 1, out)
+
+    def test_a_website_commit_after_the_cutoff_fails(self):
+        r = Repo()
+        self.addCleanup(r.close)
+        r.write("website/index.html", "<p>old</p>\n")
+        base = r.commit("base")
+        r.write("website/index.html", "<p>new</p>\n")
+        r.commit("Website: link the downloads")
+        code, out = r.check("--range", f"{base}..HEAD")   # this repository does not hold the cutoff commit: the new rule applies
+        self.assertEqual(code, 1, out)
+        self.assertIn("changes website/index.html", out)
+        self.assertIn("adds or changes no test", out)
+        self.assertIn("RESULT: FAIL (0 passed, 1 failed", out)
+
+    def test_a_fix_commit_before_the_cutoff_is_still_checked_by_the_earlier_rule(self):
+        # db0ab48 is a fix: commit from before the cutoff: the earlier rule still selects it.
+        have = subprocess.run(["git", "-C", self.repo, "cat-file", "-e", "db0ab48^{commit}"], capture_output=True).returncode == 0
+        need(self, have, "the commit db0ab48 of this repository (a full clone)")
+        code, out = self.real("--range", "db0ab48^..db0ab48", "--plan")
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 commit(s) to check", out)
+        self.assertIn("subject starts with fix:", out)
+
+    def test_the_run_failure_grandfather_still_applies(self):
+        r = Repo()
+        self.addCleanup(r.close)
+        r.write("scripts/lib.sh", 'add() { echo $(( $1 + $2 )); }\n')
+        r.write("scripts/tests/t_add.sh", '. scripts/lib.sh\n[ "$(add 1 2)" = 3 ] || exit 1\n')
+        base = r.commit("base")
+        r.write("scripts/lib.sh", 'add() { echo $(( 10#$1 + 10#$2 )); }\n')
+        r.write("scripts/tests/t_plus.sh", '. scripts/lib.sh\n[ "$(add 08 1)" = 9 ] || exit 3\n')
+        fix = r.commit("fix: accept leading zeros")
+        code, out = r.check("--range", f"{base}..HEAD", "--run-failure-since", fix)
+        self.assertEqual(code, 0, out)
+        self.assertIn("allowed for commits from before the run-failure rule", out)
+        code, out = r.check("--range", f"{base}..HEAD", "--run-failure-since", base)
+        self.assertEqual(code, 1, out)
+        self.assertIn("no test runs and fails on an assertion on the parent", out)
+
+
 CRATE_TOML = '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n'
 
 
