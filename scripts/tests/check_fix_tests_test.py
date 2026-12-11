@@ -1241,6 +1241,25 @@ echo "npx $* in $PWD" >> "$FAKE_LOG"
         self.assertEqual(len(installs), 1, installs)
         self.assertTrue(installs[0].endswith(os.path.join("wt", "worker")), installs)
 
+    def test_a_side_without_a_lockfile_links_the_checkouts_node_modules_again(self):
+        parent = self.r.sh("git", "rev-parse", "HEAD")
+        self.r.sh("git", "rm", "-q", "frontend/package-lock.json")
+        child = self.r.commit("refactor: drop the frontend lockfile")
+        with mock.patch.dict(os.environ, self.tool_env()):
+            runner = cft.Runner(self.r.dir, self.r.work, 60)
+            self.addCleanup(runner.close)
+            modules = os.path.join(runner.wt, "frontend", "node_modules")
+            with runner.installing(["frontend"]):
+                runner.checkout(parent)
+                runner.install_all()
+                self.assertTrue(os.path.isdir(modules) and not os.path.islink(modules))
+                runner.checkout(child)
+                runner.install_all()
+                self.assertFalse(os.path.lexists(modules))
+                runner.link_node_modules("frontend")
+            self.assertTrue(os.path.islink(modules))
+            self.assertEqual(os.path.realpath(modules), os.path.realpath(self.host))
+
     def test_a_custom_suite_installs_nothing(self):
         self.bump()
         code, out = self.r.check("--range", f"{self.base}..HEAD", "--suite-cmd", "true", env=self.tool_env(FAKE_NPM_FAILS_ON="sha512"))

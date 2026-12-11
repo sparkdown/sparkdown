@@ -719,11 +719,16 @@ class Runner:
             self.install_dirs = set()
 
     def install_all(self):
-        """npm ci in every package dir of installing() that has a lockfile in the commit that is checked out (a
-        lockfile the commit adds is not there on the parent)."""
+        """npm ci in every package dir of installing() that has a lockfile in the commit that is checked out. A dir
+        with no lockfile on this side (one the commit adds is not there on the parent, one it deletes is not there on
+        the commit) loses the node_modules of the other side, so that side links the checkout's node_modules again."""
         for pkg in sorted(self.install_dirs):
             if self.has_lockfile(pkg):
                 self.install_node_modules(pkg)
+            else:
+                self.remove_modules(os.path.join(self.wt, pkg, "node_modules"))
+                self.touched.discard(pkg)
+                self.installed.pop(pkg, None)
 
     def has_lockfile(self, pkg):
         return os.path.isfile(os.path.join(self.wt, pkg, "package-lock.json"))
