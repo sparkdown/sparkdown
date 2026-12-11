@@ -719,9 +719,14 @@ class Runner:
             self.install_dirs = set()
 
     def install_all(self):
-        """npm ci in every package dir of installing(), for the commit that is checked out."""
+        """npm ci in every package dir of installing() that has a lockfile in the commit that is checked out (a
+        lockfile the commit adds is not there on the parent)."""
         for pkg in sorted(self.install_dirs):
-            self.install_node_modules(pkg)
+            if self.has_lockfile(pkg):
+                self.install_node_modules(pkg)
+
+    def has_lockfile(self, pkg):
+        return os.path.isfile(os.path.join(self.wt, pkg, "package-lock.json"))
 
     @staticmethod
     def remove_modules(dst):
@@ -732,7 +737,7 @@ class Runner:
 
     def link_node_modules(self, pkg):
         dst = os.path.join(self.wt, pkg, "node_modules")
-        if pkg in self.install_dirs:
+        if pkg in self.install_dirs and self.has_lockfile(pkg):
             self.install_node_modules(pkg)
             return
         if pkg in self.touched:

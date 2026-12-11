@@ -1105,6 +1105,7 @@ class BumpInstallTest(unittest.TestCase):
     FAKE_NPM = """#!/bin/sh
 echo "npm $* in $PWD" >> "$FAKE_LOG"
 [ "$1" = ci ] || exit 2
+[ -f package-lock.json ] || { echo "npm ci: no package-lock.json" >&2; exit 1; }
 if [ -n "$FAKE_NPM_FAILS_ON" ] && grep -q "$FAKE_NPM_FAILS_ON" package-lock.json; then echo "npm ci: cannot install" >&2; exit 1; fi
 rm -rf node_modules
 mkdir node_modules
@@ -1215,6 +1216,17 @@ echo "npx $* in $PWD" >> "$FAKE_LOG"
         self.assertEqual(code, 1, out)
         self.assertIn("npm ci failed in worker for", out)
         self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_a_lockfile_the_commit_adds_is_installed_on_the_commit_only(self):
+        self.r.write("worker/package.json", self.PKG)
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        self.r.commit("refactor: add the worker packages")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 1, installs)
+        self.assertTrue(installs[0].endswith(os.path.join("wt", "worker")), installs)
 
     def test_a_custom_suite_installs_nothing(self):
         self.bump()

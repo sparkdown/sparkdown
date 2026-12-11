@@ -82,7 +82,7 @@ A commit that changes a `package-lock.json` is tested against what that lockfile
 node_modules of the checkout: on each side (the parent, then the commit) the script runs
 `npm ci --no-audit --no-fund` in the package directory of every changed lockfile in the worktree (a directory that the
 suite does not use, such as `worker/`, included), from the lockfile of the commit that is checked out there, and runs
-the suite on the result. The checkout's own node_modules are not read or changed. If an
+the suite on the result (a lockfile that the commit adds is installed on the commit side only). The checkout's own node_modules are not read or changed. If an
 install fails (or `npm` is missing, or the install runs out of time), the exemption is refused and the output says so
 (`npm ci failed in frontend for <sha> (exit N)`), and the normal rule applies. A commit that changes only
 a manifest (a version in `package.json` with the lockfile as it was) keeps using the node_modules of the checkout,
