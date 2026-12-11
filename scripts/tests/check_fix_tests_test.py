@@ -1108,6 +1108,7 @@ echo "npm $* in $PWD" >> "$FAKE_LOG"
 if [ -n "$FAKE_NPM_FAILS_ON" ] && grep -q "$FAKE_NPM_FAILS_ON" package-lock.json; then echo "npm ci: cannot install" >&2; exit 1; fi
 rm -rf node_modules
 mkdir node_modules
+[ -z "$FAKE_NPM_PARTIAL" ] || { echo partial > node_modules/leftover; exit 1; }
 cksum < package-lock.json > node_modules/.installed-from
 """
     FAKE_NPX = """#!/bin/sh
@@ -1197,6 +1198,45 @@ echo "npx $* in $PWD" >> "$FAKE_LOG"
         self.assertEqual(code, 1, out)
         self.assertIn("refactor exemption refused: the suite could not run on the parent", out)
         self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_every_changed_lockfile_is_installed_not_only_the_one_the_suite_uses(self):
+        self.r.write("worker/package.json", self.PKG)
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        self.base = self.r.commit("worker packages")
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_B) + "\n")
+        self.r.commit("chore(deps): bump left-pad in worker")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 2, installs)
+        for line in installs:
+            self.assertTrue(line.endswith(os.path.join("wt", "worker")), line)
+        code, out = self.run_range(FAKE_NPM_FAILS_ON="sha512-bbb")
+        self.assertEqual(code, 1, out)
+        self.assertIn("npm ci failed in worker for", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_a_custom_suite_installs_nothing(self):
+        self.bump()
+        code, out = self.r.check("--range", f"{self.base}..HEAD", "--suite-cmd", "true", env=self.tool_env(FAKE_NPM_FAILS_ON="sha512"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        self.assertEqual(self.calls("npm"), [])
+
+    def test_a_failed_install_leaves_nothing_for_the_next_commit(self):
+        self.bump()
+        with mock.patch.dict(os.environ, self.tool_env(FAKE_NPM_PARTIAL="1")):
+            runner = cft.Runner(self.r.dir, self.r.work, 60)
+            self.addCleanup(runner.close)
+            runner.checkout(self.r.sh("git", "rev-parse", "HEAD"))
+            with runner.installing(["frontend"]):
+                with self.assertRaises(RuntimeError):
+                    runner.link_node_modules("frontend")
+            modules = os.path.join(runner.wt, "frontend", "node_modules")
+            self.assertFalse(os.path.exists(os.path.join(modules, "leftover")))
+            runner.link_node_modules("frontend")
+            self.assertTrue(os.path.islink(modules))
+            self.assertEqual(os.path.realpath(modules), os.path.realpath(self.host))
 
     def test_a_manifest_only_bump_keeps_the_checkouts_node_modules(self):
         self.bump(message="chore(deps): newer range", manifest=self.PKG.replace("^1.0.0", "^1.1.0"))

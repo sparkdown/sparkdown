@@ -694,6 +694,7 @@ class Runner:
         self.head = None          # the commit checked out in the worktree
         self.install_dirs = set()  # package dirs that get their own npm ci (see installing)
         self.installed = {}       # package dir -> commit its node_modules was installed for
+        self.touched = set()      # package dirs where an npm ci was started (whatever came of it)
         atexit.register(self.close)
 
     def close(self):
@@ -709,40 +710,54 @@ class Runner:
 
     @contextlib.contextmanager
     def installing(self, dirs):
-        """Within the block, link_node_modules runs npm ci in these package dirs, for the commit that is checked out,
-        instead of linking the checkout's node_modules."""
+        """Within the block, install_all (and link_node_modules for these package dirs) runs npm ci for the commit that
+        is checked out, instead of linking the checkout's node_modules."""
         self.install_dirs = set(dirs)
         try:
             yield
         finally:
             self.install_dirs = set()
 
+    def install_all(self):
+        """npm ci in every package dir of installing(), for the commit that is checked out."""
+        for pkg in sorted(self.install_dirs):
+            self.install_node_modules(pkg)
+
+    @staticmethod
+    def remove_modules(dst):
+        if os.path.islink(dst):
+            os.unlink(dst)
+        else:
+            shutil.rmtree(dst, ignore_errors=True)
+
     def link_node_modules(self, pkg):
         dst = os.path.join(self.wt, pkg, "node_modules")
         if pkg in self.install_dirs:
-            self.install_node_modules(pkg, dst)
+            self.install_node_modules(pkg)
             return
-        if pkg in self.installed:
-            # Packages installed for a bump must not reach the next commit: back to the checkout's node_modules.
-            shutil.rmtree(dst, ignore_errors=True)
-            del self.installed[pkg]
+        if pkg in self.touched:
+            # What npm ci left (a finished install or a failed one) must not reach the next commit: back to the
+            # checkout's node_modules.
+            self.remove_modules(dst)
+            self.touched.discard(pkg)
+            self.installed.pop(pkg, None)
         src = os.path.join(self.repo, pkg, "node_modules")
         if not os.path.isdir(src):
             raise RuntimeError(f"{os.path.join(pkg, 'node_modules')} is missing; run npm ci there first")
         if not os.path.lexists(dst):
             os.symlink(src, dst)
 
-    def install_node_modules(self, pkg, dst):
+    def install_node_modules(self, pkg):
         """npm ci in the worktree, from the lockfile of the commit that is checked out (once per commit)."""
+        dst = os.path.join(self.wt, pkg, "node_modules")
         if self.head is not None and self.installed.get(pkg) == self.head and os.path.isdir(dst) and not os.path.islink(dst):
             return
-        if os.path.islink(dst):
-            os.unlink(dst)
-        elif os.path.isdir(dst):
-            shutil.rmtree(dst, ignore_errors=True)
+        self.touched.add(pkg)
         self.installed.pop(pkg, None)
+        self.remove_modules(dst)
         code, _, log = self.run(["npm", "ci", "--no-audit", "--no-fund"], os.path.join(self.wt, pkg))
         if code != 0:
+            self.remove_modules(dst)
             raise RuntimeError(f"npm ci failed in {pkg or '.'} for {short(self.head) if self.head else 'the checkout'} (exit {code}) [{log}]")
         self.installed[pkg] = self.head
 
@@ -934,11 +949,14 @@ def refactor_exempt(runner, unit, say, kind="refactor"):
         return False
     say(f"   {kind}: running the full suite on the parent and on the commit")
     lists = {}
-    # A change to an npm lockfile is tested against what that lockfile installs: npm ci in the worktree on each side.
+    # A change to an npm lockfile is tested against what that lockfile installs: npm ci in the worktree on each side,
+    # in every package dir whose lockfile changed (not with --suite-cmd, which brings its own suite).
+    dirs = [] if runner.suite_cmd else npm_lock_dirs(unit.changes)
     for label, sha in (("parent", unit.parent), ("commit", unit.sha)):
         try:
-            with runner.installing(npm_lock_dirs(unit.changes)):
+            with runner.installing(dirs):
                 runner.checkout(sha)
+                runner.install_all()
                 status, detail, log = runner.run_suite()
                 if status == "passed":
                     lists[label] = runner.list_tests()
