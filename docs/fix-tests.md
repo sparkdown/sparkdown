@@ -131,7 +131,7 @@ is set, or when `SPARKDOWN_RELEASE_GATE` is set (the release gate sets it). `ci.
 
 ### Commits from before the path rule
 
-Commits at or before `52e51c23b87577c04e26bbcdb2ec0de51d495b0b` (main's head before this rule came in,
+Commits at or before `efc480d21cf6580895d0054fd65780fa9a0600d9` (main's head before this rule came in,
 `PATH_RULE_SINCE` in the script, hardcoded like `RUN_FAILURE_SINCE` and with no override) are judged by the rule
 that was in force then: a commit is checked only when its subject starts with `fix:` or it has a
 `Fixes-Test` trailer (or it is named with `--commit`), and it gets none of the exemptions. So `54b73c4` (#269,

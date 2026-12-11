@@ -1508,7 +1508,7 @@ class PathRuleCutoffTest(unittest.TestCase):
         return p.returncode, p.stdout + p.stderr
 
     def test_the_cutoff_is_mains_head_before_the_path_rule_and_has_no_override(self):
-        self.assertEqual(cft.PATH_RULE_SINCE, "52e51c23b87577c04e26bbcdb2ec0de51d495b0b")
+        self.assertEqual(cft.PATH_RULE_SINCE, "efc480d21cf6580895d0054fd65780fa9a0600d9")
         p = subprocess.run([sys.executable, SCRIPT, "--help"], capture_output=True, text=True)
         self.assertNotIn("path-rule-since", p.stdout)
         self.assertTrue(cft.before_path_rule(self.repo, self.SITE))

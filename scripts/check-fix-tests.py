@@ -283,7 +283,7 @@ def test_only_blockers(changes):
 # main's head before the path rule of this change (#284) came in. A commit at or before it is judged by the rule that
 # was in force then: a commit was checked only when its subject starts with fix: or it has a Fixes-Test trailer, and it
 # got none of the exemptions. Hardcoded like RUN_FAILURE_SINCE, with no override.
-PATH_RULE_SINCE = "52e51c23b87577c04e26bbcdb2ec0de51d495b0b"
+PATH_RULE_SINCE = "efc480d21cf6580895d0054fd65780fa9a0600d9"
 
 
 def before_path_rule(repo, sha, since=PATH_RULE_SINCE):
