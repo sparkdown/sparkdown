@@ -127,7 +127,7 @@ fn remove_context_dirs_in(base: &Path, keep: &HashSet<String>) {
             .map(|m| m.file_type().is_dir())
             .unwrap_or(false);
         if is_dir {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = remove_context_dir(&entry.path());
         }
     }
 }
@@ -159,7 +159,7 @@ pub fn release_window(label: &str) {
     crate::remote::forget_published(label);
     let Some(base) = context_root() else { return };
     for key in release_keys(&mut written_dirs(), label) {
-        let _ = std::fs::remove_dir_all(base.join(key));
+        let _ = remove_context_dir(&base.join(key));
     }
 }
 
@@ -171,6 +171,70 @@ fn release_keys(map: &mut HashMap<String, HashSet<String>>, label: &str) -> Vec<
     mine.into_iter()
         .filter(|k| !map.values().any(|other| other.contains(k)))
         .collect()
+}
+
+/// Remove one context dir and everything in it. A missing dir is success.
+///
+/// On Windows, a dir that another thread is in the middle of deleting cannot
+/// be opened, and the open fails with "Access is denied" (os error 5). The
+/// clear of one workspace (`agent_context_clear`) and the wholesale removers
+/// (`remove_all_context_dirs`, `release_window`) can overlap on the same dir,
+/// so any of them can see that error. Retry it for about a second in total.
+/// Access denied can also be a real permission problem, so it counts as
+/// success only once the dir is actually gone (or a retry reports NotFound);
+/// otherwise the first error is returned. Other errors are returned at once.
+fn remove_context_dir(dir: &Path) -> std::io::Result<()> {
+    remove_context_dir_with(dir, &mut |p| std::fs::remove_dir_all(p), &mut |d| {
+        std::thread::sleep(d)
+    })
+}
+
+/// How long the retries of [`remove_context_dir`] wait in total.
+const REMOVE_RETRY_BUDGET: Duration = Duration::from_millis(1000);
+/// Pause between two retries.
+const REMOVE_RETRY_PAUSE: Duration = Duration::from_millis(50);
+
+/// [`remove_context_dir`] with the removal and the wait passed in, so a test
+/// can produce the Windows "access denied while another thread deletes it"
+/// result on any platform.
+fn remove_context_dir_with(
+    dir: &Path,
+    remove: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+    wait: &mut dyn FnMut(Duration),
+) -> std::io::Result<()> {
+    let mut waited = Duration::ZERO;
+    let mut first_denied: Option<std::io::Error> = None;
+    loop {
+        match remove(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if dir_is_gone(dir) {
+                    return Ok(());
+                }
+                if first_denied.is_none() {
+                    first_denied = Some(e);
+                }
+                if waited >= REMOVE_RETRY_BUDGET {
+                    break;
+                }
+                wait(REMOVE_RETRY_PAUSE);
+                waited += REMOVE_RETRY_PAUSE;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if dir_is_gone(dir) {
+        return Ok(());
+    }
+    Err(first_denied.expect("set on the first access denied"))
+}
+
+/// `true` only when `dir` is confirmed missing. On Windows a dir that is
+/// pending deletion can fail this check with access denied; that is not
+/// taken as gone.
+fn dir_is_gone(dir: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// File-name-safe version of a tab title ("Untitled" → "Untitled.md").
@@ -315,9 +379,8 @@ fn agent_context_clear_impl(root: String) -> Result<(), String> {
     let Some(dir) = context_dir_for(&root) else {
         return Ok(()); // Nothing to clear if no context dir is available.
     };
-    match std::fs::remove_dir_all(&dir) {
+    match remove_context_dir(&dir) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("context clear: {e}")),
     }
 }
@@ -1391,5 +1454,153 @@ mod tests {
         let shell = crate::mcp::cwd_probe::FakeShell::new("canrun");
         assert!(shell_can_run_with(shell.path(), "claude"));
         shell.assert_ran_in_private_cwd();
+    }
+
+    /// A context dir under the real context root, removed again on drop (also
+    /// when an assertion fails). `buffers/` is made read-only on Unix, so
+    /// removing the tree fails with permission denied, which stands in for the
+    /// Windows "Access is denied" while another thread deletes the same dir.
+    #[cfg(unix)]
+    struct DeniedDir {
+        root: String,
+        dir: PathBuf,
+        /// Only the original removes the dir on drop; a clone handed to the
+        /// helper thread must not, or it would delete the dir by itself.
+        owner: bool,
+    }
+
+    #[cfg(unix)]
+    impl DeniedDir {
+        fn new(tag: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let root = format!("/tmp/sd-denied-{tag}-{}", std::process::id());
+            let dir = context_dir_for(&root).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("buffers")).unwrap();
+            std::fs::write(dir.join("buffers").join("x.md"), "text").unwrap();
+            std::fs::set_permissions(dir.join("buffers"), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            Self {
+                root,
+                dir,
+                owner: true,
+            }
+        }
+
+        fn buffers_mode(&self, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                self.dir.join("buffers"),
+                std::fs::Permissions::from_mode(mode),
+            );
+        }
+
+        /// Run `action` on another thread after `delay`, like the other side of
+        /// the race finishing.
+        fn later(
+            &self,
+            delay: Duration,
+            action: impl FnOnce(&Self) + Send + 'static,
+        ) -> std::thread::JoinHandle<()>
+        where
+            Self: Clone,
+        {
+            let me = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                action(&me);
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    impl Clone for DeniedDir {
+        fn clone(&self) -> Self {
+            Self {
+                root: self.root.clone(),
+                dir: self.dir.clone(),
+                owner: false,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for DeniedDir {
+        fn drop(&mut self) {
+            if !self.owner {
+                return;
+            }
+            self.buffers_mode(0o755);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(session)]
+    fn clear_retries_access_denied_until_the_other_remover_is_done() {
+        let d = DeniedDir::new("clear-retry");
+        assert!(
+            std::fs::remove_dir_all(&d.dir).is_err(),
+            "setup: removing the read-only tree must fail"
+        );
+        // The other remover finishes 300 ms later: the tree becomes removable
+        // again and is still there, so this clear has to remove it.
+        let other = d.later(Duration::from_millis(300), |d| d.buffers_mode(0o755));
+        let result = agent_context_clear_impl(d.root.clone());
+        other.join().unwrap();
+        assert_eq!(
+            result,
+            Ok(()),
+            "clear must wait out a passing access denied"
+        );
+        assert!(!d.dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(session)]
+    fn clear_returns_access_denied_when_the_dir_stays() {
+        let d = DeniedDir::new("clear-stays");
+        let result = agent_context_clear_impl(d.root.clone());
+        assert!(result.is_err());
+        let msg = result.unwrap_err();
+        assert!(msg.starts_with("context clear: "), "{msg}");
+        assert!(d.dir.join("buffers").join("x.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(session)]
+    fn release_window_retries_access_denied_until_the_dir_can_be_removed() {
+        let d = DeniedDir::new("release-retry");
+        let label = format!("w-denied-{}", std::process::id());
+        written_dirs()
+            .entry(label.clone())
+            .or_default()
+            .insert(workspace_key(&d.root));
+        let other = d.later(Duration::from_millis(300), |d| d.buffers_mode(0o755));
+        release_window(&label);
+        other.join().unwrap();
+        assert_eq!(
+            usize::from(d.dir.exists()),
+            0,
+            "release_window must wait out a passing access denied"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(session)]
+    fn remove_all_context_dirs_retries_access_denied_until_the_dir_can_be_removed() {
+        let d = DeniedDir::new("purge-retry");
+        let other = d.later(Duration::from_millis(300), |d| d.buffers_mode(0o755));
+        remove_all_context_dirs();
+        other.join().unwrap();
+        assert_eq!(
+            usize::from(d.dir.exists()),
+            0,
+            "remove_all_context_dirs must wait out a passing access denied"
+        );
     }
 }
