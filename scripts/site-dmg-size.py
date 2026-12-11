@@ -21,7 +21,7 @@ import re
 import sys
 import urllib.request
 
-REPO = os.environ.get("SPARKDOWN_REPO", "sparkdown/sparkdown")
+REPO = "sparkdown/sparkdown"
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 VERSION_RE = re.compile(r"releases/download/v(\d+\.\d+\.\d+)/")
 SPAN_RE = re.compile(r'(<span\b[^>]*\bdata-dmg-size\b[^>]*>)([^<]*)(</span>)')

@@ -28,7 +28,7 @@
 set -euo pipefail
 
 PREFIX="${PREFIX:-$HOME/.local}"
-REPO="${SPARKDOWN_REPO:-sparkdown/sparkdown}"
+REPO="sparkdown/sparkdown"
 TAG="${SPARKDOWN_TAG:-}"
 BIN_DIR="${PREFIX}/bin"
 APP_DIR="${PREFIX}/share/applications"

@@ -127,16 +127,16 @@ class Fixture:
         return {"version": V, "notes": "Highlights", "pub_date": "2026-01-02T03:04:05Z", "platforms": plats}
 
     def default_index(self):
-        links = "".join(f'<a href="https://github.com/acme/app/releases/download/v{V}/{n}">x</a>' for n in
+        links = "".join(f'<a href="https://github.com/sparkdown/sparkdown/releases/download/v{V}/{n}">x</a>' for n in
                         (f"SparkDown_{V}_aarch64.dmg", f"SparkDown_{V}_x64-setup.exe", f"SparkDown_{V}_amd64.deb", f"SparkDown_{V}_amd64.AppImage"))
         return f'<meta name="description" content="about a 4.4 MB macOS DMG"/><p>About a <span>4.4 MB</span> DMG.</p>{links}<p>What\'s new in {V} and earlier</p>'
 
     def default_whats_new(self):
-        return f'<h2 id="v1-2-3">SparkDown {V}</h2><a href="https://github.com/acme/app/releases/tag/v{V}">notes</a>'
+        return f'<h2 id="v1-2-3">SparkDown {V}</h2><a href="https://github.com/sparkdown/sparkdown/releases/tag/v{V}">notes</a>'
 
     def default_cask(self):
         return (f'cask "sparkdown" do\n  version "{V}"\n  sha256 "{self.sha(f"SparkDown_{V}_aarch64.dmg")}"\n\n'
-                '  url "https://github.com/acme/app/releases/download/v#{version}/SparkDown_#{version}_aarch64.dmg"\nend\n')
+                '  url "https://github.com/sparkdown/sparkdown/releases/download/v#{version}/SparkDown_#{version}_aarch64.dmg"\nend\n')
 
     def routes(self):
         r = {}
@@ -145,13 +145,13 @@ class Fixture:
         man = self.default_manifest() if self.manifest is None else self.manifest
         listing += [{"name": "SHA256SUMS", "size": len(sums), "updated_at": "t", "browser_download_url": self.dl("SHA256SUMS")},
                     {"name": "latest.json", "size": 10, "updated_at": "t", "browser_download_url": self.dl("latest.json")}]
-        r["/api/repos/acme/app/releases/latest"] = json.dumps({"tag_name": self.latest_tag})
-        r[f"/api/repos/acme/app/releases/tags/{self.tag}"] = json.dumps(
+        r["/api/repos/sparkdown/sparkdown/releases/latest"] = json.dumps({"tag_name": self.latest_tag})
+        r[f"/api/repos/sparkdown/sparkdown/releases/tags/{self.tag}"] = json.dumps(
             {"tag_name": self.tag, "draft": self.draft, "prerelease": False, "published_at": "2026-01-02T03:04:05Z", "assets": listing})
         for n, d in self.files.items():
             r[f"/dl/{self.tag}/{n}"] = d
         r[f"/dl/{self.tag}/SHA256SUMS"] = sums
-        r["/web/acme/app/releases/latest/download/latest.json"] = json.dumps(man)
+        r["/web/sparkdown/sparkdown/releases/latest/download/latest.json"] = json.dumps(man)
         r["/site/"] = self.default_index() if self.index is None else self.index
         r["/site/whats-new/"] = self.default_whats_new() if self.whats_new is None else self.whats_new
         if not self.tap_missing:
@@ -203,7 +203,7 @@ class VerifyReleaseTest(unittest.TestCase):
     def run_cli(self, *args, version=V):
         env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN", "GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY")}
         b = self.fx.base
-        env.update(SPARKDOWN_REPO="acme/app", SPARKDOWN_TAP="acme/tap", GITHUB_API_URL=b + "/api", SPARKDOWN_WEB_URL=b + "/web",
+        env.update(SPARKDOWN_TAP="acme/tap", GITHUB_API_URL=b + "/api", SPARKDOWN_WEB_URL=b + "/web",
                    SPARKDOWN_SITE=b + "/site", SPARKDOWN_PUBKEY=self.pubfile)
         p = subprocess.run([sys.executable, SCRIPT, version, *args], env=env, capture_output=True, text=True, timeout=120)
         return p.returncode, p.stdout + p.stderr

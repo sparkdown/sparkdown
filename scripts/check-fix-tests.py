@@ -239,11 +239,12 @@ TEST_LINE_RE = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", re.M)
 RUN_FAILURE_SINCE = "12a690156b1739b78bf522df6642f3c2ff97dd91"
 
 # What needs no test: documentation only. No-Test-Reason is allowed when every
-# changed path is docs/**, a Markdown file anywhere (CHANGELOG.md included) or
-# website/whats-new/**. Every other path (packaging/, frontend/ outside src/,
-# website/ outside whats-new/, e2e/, .cursor/, .github/ ...) counts as code and
-# needs a test.
-NO_CODE_PREFIXES = ("docs/", "website/whats-new/")
+# changed path is a Markdown file anywhere (*.md, CHANGELOG.md and docs/**/*.md
+# included) or website/whats-new/**. Every other path (packaging/, frontend/
+# outside src/, website/ outside whats-new/, e2e/, .cursor/, .github/, and
+# non-Markdown files under docs/ such as docs/release-ledger.tsv or images)
+# counts as code and needs a test.
+NO_CODE_PREFIXES = ("website/whats-new/",)
 NO_CODE_SUFFIXES = (".md",)
 
 
@@ -514,11 +515,11 @@ def check_unit(runner, unit, say):
             say("   FAIL  No-Test-Reason trailer has no text")
             return "fail"
         if needs_run_failure(runner.repo, unit.sha, runner.run_failure_since):
-            changed = git(runner.repo, "diff", "--name-only", "--no-renames", unit.parent, unit.sha).split()
+            changed = git(runner.repo, "diff", "--name-only", "--no-renames", unit.parent, unit.sha).splitlines()
             code = code_paths(changed)
             if code:
-                say("   FAIL  No-Test-Reason is allowed only when every changed path is documentation (docs/, *.md,"
-                    " website/whats-new/); everything else needs a test. Needs a test: "
+                say("   FAIL  No-Test-Reason is allowed only when every changed path is a Markdown file (*.md, CHANGELOG.md,"
+                    " docs/**/*.md) or under website/whats-new/; everything else needs a test. Needs a test: "
                     + ", ".join(code[:10]) + (" ..." if len(code) > 10 else ""))
                 return "fail"
         say(f"   NO-TEST OPT-OUT: no test required for {short(unit.sha)}. Reason: {reason}")

@@ -86,11 +86,13 @@ the parent. Rust tests are chosen by name, so keep names unique.
 
 `No-Test-Reason: <text>` in the commit message (or, for a pull request checked
 as one change, in the pull request description) skips the check for that
-commit, but only when every changed path is documentation: `docs/**`, a
-Markdown file anywhere (`*.md`, `CHANGELOG.md`) or `website/whats-new/**`. Any other
+commit, but only when every changed path is a Markdown file anywhere (`*.md`,
+`CHANGELOG.md`, `docs/**/*.md`) or under `website/whats-new/**`. Any other
 path needs a test, including `packaging/`, `frontend/package.json` and the
 lockfile, `frontend/vite.config.ts`, `frontend/index.html`, `website/` outside
-`whats-new/`, `e2e/`, `.cursor/` and `.github/` (`NO_CODE_PREFIXES` in the script).
+`whats-new/`, `e2e/`, `.cursor/`, `.github/` and files under `docs/` that are not
+Markdown, such as `docs/release-ledger.tsv` or images (`NO_CODE_PREFIXES` in the
+script).
 A No-Test-Reason commit that changes any of them
 fails and names those files. The text is required, and the run prints
 `NO-TEST OPT-OUT` with the reason and a warning annotation in CI. At the end,

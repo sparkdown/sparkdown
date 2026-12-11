@@ -7,6 +7,8 @@
 Run: bash scripts/tests/rules.sh
 """
 import base64
+
+REPO_VAR = "SPARKDOWN" + "_REPO"
 import os
 import re
 import shutil
@@ -182,6 +184,83 @@ class WordingRange(unittest.TestCase):
         git(self.d, "merge", "-q", "--no-ff", "-m", "Merge " + T_WORD + " branch", "side")
         p = self.check()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
+class WordingFileAllowlist(unittest.TestCase):
+    """--file accepts one exact line in scripts/release.sh and nothing else."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="wording-allow-")
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        with open(os.path.join(ROOT, "scripts", "release.sh"), encoding="utf-8") as f:
+            self.lines = f.read().splitlines()
+        self.line = self.lines[276]
+
+    def check(self, path):
+        return run([sys.executable, os.path.join(S, "check-wording.py"), "--file", path])
+
+    def write(self, rel, text):
+        path = os.path.join(self.d, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def test_release_sh_passes(self):
+        p = self.check(os.path.join(ROOT, "scripts", "release.sh"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.lines[276], self.line)
+        self.assertTrue(self.line.startswith("elif SIGN_PASSWORD=$("), self.line[:20])
+
+    def test_the_same_line_in_another_file_is_flagged(self):
+        for rel in ("release.sh", "scripts/release-tag.sh", "other/scripts/release.sh", "copy.sh"):
+            with self.subTest(rel):
+                p = self.check(self.write(rel, "echo before\n" + self.line + "\n"))
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn(":2: " + NEUTRAL_LINE, p.stdout)
+
+    def test_a_copy_of_release_sh_outside_the_repo_is_flagged(self):
+        p = self.check(self.write("scripts/release.sh", "\n".join(self.lines) + "\n"))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn(":277: " + NEUTRAL_LINE, p.stdout)
+
+    def test_a_changed_version_of_the_line_is_flagged(self):
+        # A copy of the checker's own layout (scripts/check-wording.py and scripts/release.sh) in a temp
+        # directory, so the real scripts/release.sh is never written.
+        shutil.copy(os.path.join(S, "check-wording.py"), self.write("scripts/check-wording.py", ""))
+        shutil.copy(os.path.join(S, "wording-hashes.txt"), os.path.join(self.d, "scripts", "wording-hashes.txt"))
+        copied = os.path.join(self.d, "scripts", "release.sh")
+        script = os.path.join(self.d, "scripts", "check-wording.py")
+        def check_copy():
+            return run([sys.executable, script, "--file", copied])
+        shutil.copy(os.path.join(ROOT, "scripts", "release.sh"), copied)
+        self.assertEqual(check_copy().returncode, 0, "the unchanged copy passes, like the real file")
+        changed = {
+            "trailing space": self.line + " ",
+            "leading space": " " + self.line,
+            "extra argument": self.line.replace(" -w 2>", " -g -w 2>"),
+            "other service": self.line.replace("sparkdown-updater-key", "sparkdown-other-key"),
+            "moved, with the original kept": None,
+        }
+        for label, text in changed.items():
+            with self.subTest(label):
+                lines = list(self.lines)
+                if text is None:
+                    lines.insert(10, self.line)   # the same text at another line of the same file
+                else:
+                    lines[276] = text
+                with open(copied, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("\n".join(lines) + "\n")
+                p = check_copy()
+                self.assertEqual(p.returncode, 1, label + ": " + p.stdout + p.stderr)
+                self.assertIn(NEUTRAL_LINE, p.stdout)
+
+    def test_the_allowlist_has_one_exact_entry(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("check_wording", os.path.join(S, "check-wording.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.ALLOWED_FILE_LINES, (("scripts/release.sh", 277, self.line),))
 
 
 class CommitPrefix(unittest.TestCase):
@@ -404,7 +483,7 @@ class PendingRelease(unittest.TestCase):
 
     def test_repo_is_fixed_whatever_the_environment_says(self):
         log = os.path.join(self.bin, "gh.log")
-        p = self.check(SPARKDOWN_REPO="evil/fork", FAKE_LOG=log)
+        p = self.check(**{REPO_VAR: "evil/fork"}, FAKE_LOG=log)
         self.assertEqual(p.returncode, 0, p.stderr)
         with open(log) as f:
             calls = f.read().splitlines()
@@ -603,9 +682,9 @@ class GatePass(unittest.TestCase):
                 self.assert_refused(key + " is")
 
     def test_other_repo_is_never_asked_or_trusted(self):
-        # A gh that serves a full PASS for evil/fork, with SPARKDOWN_REPO and --repo pointing there.
+        # A gh that serves a full PASS for evil/fork, with the repository variable and --repo pointing there.
         self.gh.put_pass()
-        evil = dict(self.gh.env, FAKE_REPO="evil/fork", SPARKDOWN_REPO="evil/fork")
+        evil = dict(self.gh.env, FAKE_REPO="evil/fork", **{REPO_VAR: "evil/fork"})
         p = run([sys.executable, os.path.join(S, "check-gate-pass.py"), SHA], env=dict(os.environ, **evil))
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertTrue(self.gh.calls() and all(c.startswith("repos/sparkdown/sparkdown/") for c in self.gh.calls()), self.gh.calls())
@@ -924,13 +1003,23 @@ class ReleaseScriptGate(unittest.TestCase):
         self.assertIn('git merge-base --is-ancestor "$RELEASE_SHA" origin/main', self.code)
         self.assertLess(self.src.index("git fetch -q origin main"), self.src.index("Checking for a strict release-gate PASS on $RELEASE_SHA"))
 
-    def test_release_path_never_reads_sparkdown_repo(self):
-        for rel in ("scripts/release.sh", "scripts/release-tag.sh", "scripts/check-gate-pass.py", "scripts/check-pending-release.sh",
-                    "scripts/release-gate.sh", ".github/workflows/rules.yml", ".github/workflows/release-gate.yml"):
+    def test_no_file_in_the_repo_mentions_the_repository_variable(self):
+        # The name is built here so this test file does not contain it.
+        files = subprocess.run(["git", "-C", ROOT, "ls-files", "-z"], capture_output=True, check=True).stdout.decode().split("\0")
+        files = [f for f in files if f]
+        self.assertGreater(len(files), 100)
+        found = []
+        for rel in files:
+            path = os.path.join(ROOT, rel)
+            if not os.path.isfile(path):
+                continue
+            with open(path, "rb") as f:
+                if REPO_VAR.encode() in f.read():
+                    found.append(rel)
+        self.assertEqual(found, [], "the repository is sparkdown/sparkdown everywhere; no file reads or names " + REPO_VAR)
+        for rel in ("scripts/release.sh", "scripts/install-linux.sh", "scripts/update-pkgbuild.sh", "scripts/bump-cask.sh"):
             with open(os.path.join(ROOT, rel)) as f:
-                code = "\n".join(l for l in f.read().splitlines() if not l.lstrip().startswith("#"))
-            self.assertNotIn("SPARKDOWN_REPO", code, rel)
-        self.assertIn('REPO="sparkdown/sparkdown"', self.code)
+                self.assertIn('REPO="sparkdown/sparkdown"', f.read(), rel)
 
     def test_gate_check_ignores_sparkdown_repo(self):
         with open(os.path.join(S, "check-gate-pass.py")) as f:

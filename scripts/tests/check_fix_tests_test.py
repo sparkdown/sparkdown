@@ -327,19 +327,21 @@ class ShellRepoTest(unittest.TestCase):
         for path in ("scripts/lib.sh", "src-tauri/src/main.rs", "frontend/src/a.ts", "worker/src/index.ts",
                      ".github/workflows/x.yml", "packaging/linux/build.sh", "frontend/package.json",
                      "frontend/package-lock.json", "frontend/vite.config.ts", "frontend/index.html", "website/index.html",
-                     "e2e/lib/flow.py", ".cursor/skills/verify-sparkdown/scripts/verify.py", ".github/dependabot.yml"):
+                     "e2e/lib/flow.py", ".cursor/skills/verify-sparkdown/scripts/verify.py", ".github/dependabot.yml",
+                     "docs/release-ledger.tsv", "docs/x.png"):
             with self.subTest(path=path):
                 self.r.write(path, "changed %s\n" % path)
                 self.r.write("docs/notes.md", "and docs %s\n" % path)
                 self.r.commit("fix: change %s\n\nNo-Test-Reason: says it is not code" % path)
                 code, out = self.run_range()
                 self.assertEqual(code, 1, out)
-                self.assertIn("No-Test-Reason is allowed only when every changed path is documentation", out)
+                self.assertIn("No-Test-Reason is allowed only when every changed path is a Markdown file", out)
                 self.assertIn(path, out)
                 self.r.sh("git", "reset", "-q", "--hard", self.base)
 
     def test_opt_out_is_allowed_for_every_documentation_path(self):
-        for path in ("docs/a/b.txt", "README.md", "CHANGELOG.md", "frontend/NOTES.md", "website/whats-new/index.html"):
+        for path in ("docs/a/b.md", "docs/notes.md", "README.md", "CHANGELOG.md", "frontend/NOTES.md",
+                     "website/whats-new/index.html"):
             with self.subTest(path=path):
                 self.r.write(path, "changed %s\n" % path)
                 self.r.commit("fix: wording in %s\n\nNo-Test-Reason: documentation only" % path)
@@ -347,6 +349,13 @@ class ShellRepoTest(unittest.TestCase):
                 self.assertEqual(code, 0, out)
                 self.assertIn("NO-TEST OPT-OUT", out)
                 self.r.sh("git", "reset", "-q", "--hard", self.base)
+
+    def test_opt_out_for_a_markdown_path_with_a_space(self):
+        self.r.write("docs/my notes.md", "changed wording\n")
+        self.r.commit("fix: wording in docs\n\nNo-Test-Reason: documentation only")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("NO-TEST OPT-OUT", out)
 
     def test_opt_out_on_an_older_commit_keeps_the_earlier_rule(self):
         sha = self.fix(message="fix: wording in a comment\n\nNo-Test-Reason: comment-only change", test=False)
@@ -358,8 +367,9 @@ class ShellRepoTest(unittest.TestCase):
                     "packaging/linux/build.sh", "packaging/aur/PKGBUILD", "frontend/package.json", "frontend/package-lock.json",
                     "frontend/vite.config.ts", "frontend/index.html", "website/index.html", "website/download.js",
                     "e2e/lib/flow.py", ".cursor/skills/verify-sparkdown/scripts/verify.py", ".cursor/rules/x.mdc",
-                    ".github/CODEOWNERS", ".github/dependabot.yml", "Cargo.toml", "package.json", "LICENSE"]
-    NO_CODE = ["docs/a.md", "docs/x.tsv", "docs/sub/dir/y.png", "README.md", "scripts/README.md", "CHANGELOG.md",
+                    ".github/CODEOWNERS", ".github/dependabot.yml", "Cargo.toml", "package.json", "LICENSE",
+                    "docs/x.tsv", "docs/sub/dir/y.png", "docs/release-ledger.tsv", "docs/x.png", "docs/a/b.txt", "docs/md", "docs/a.md.bak"]
+    NO_CODE = ["docs/a.md", "docs/a/b.md", "docs/sub/dir/c.md", "README.md", "scripts/README.md", "CHANGELOG.md",
                "frontend/README.md", "website/whats-new/index.html", "website/whats-new/a/b.json"]
 
     def test_code_paths(self):
@@ -367,6 +377,9 @@ class ShellRepoTest(unittest.TestCase):
         self.assertEqual(cft.code_paths(self.NO_CODE), [])
         self.assertEqual(cft.code_paths(["website/whats-newer/x.html", "website/whats-new", "docs", "mydocs/a.txt", "a.md.txt"]),
                          ["website/whats-newer/x.html", "website/whats-new", "docs", "mydocs/a.txt", "a.md.txt"])
+        # Markdown outside docs/ still opts out; non-Markdown under docs/ does not.
+        self.assertEqual(cft.code_paths(["e2e/README.md", "docs/release-ledger.tsv", "docs/x.png"]),
+                         ["docs/release-ledger.tsv", "docs/x.png"])
 
     def test_script_test_that_crashes_on_the_parent_does_not_count(self):
         cases = {
