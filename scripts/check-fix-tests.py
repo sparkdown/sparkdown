@@ -839,14 +839,16 @@ class Runner:
             os.symlink(src, dst)
 
     def install_node_modules(self, pkg):
-        """npm ci in the worktree, from the lockfile of the commit that is checked out (once per commit)."""
+        """npm ci in the worktree, from the lockfile of the commit that is checked out (once per commit). The install
+        scripts of the packages do not run (--ignore-scripts); the suite does not need one, and a root script that it
+        needs would be run by name, here, after the install."""
         dst = os.path.join(self.wt, pkg, "node_modules")
         if self.head is not None and self.installed.get(pkg) == self.head and os.path.isdir(dst) and not os.path.islink(dst):
             return
         self.touched.add(pkg)
         self.installed.pop(pkg, None)
         self.remove_modules(dst)
-        code, _, log = self.run(["npm", "ci", "--no-audit", "--no-fund"], os.path.join(self.wt, pkg))
+        code, _, log = self.run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], os.path.join(self.wt, pkg))
         if code != 0:
             self.remove_modules(dst)
             raise RuntimeError(f"npm ci failed in {pkg or '.'} for {short(self.head) if self.head else 'the checkout'} (exit {code}) [{log}]")

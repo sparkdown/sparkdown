@@ -1172,6 +1172,16 @@ echo "npx $* in $PWD" >> "$FAKE_LOG"
         for line in installs:
             self.assertTrue(line.endswith(os.path.join("wt", "frontend")), line)
             self.assertNotIn(self.r.dir, line)
+            self.assertIn("--ignore-scripts", line.split(), line)
+
+    def test_the_install_does_not_run_the_install_scripts_of_the_packages(self):
+        self.bump()
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 2, installs)
+        for line in installs:
+            self.assertEqual(line.split(" in ")[0].split(), ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], line)
 
     def test_the_checkouts_own_node_modules_are_left_as_they_were(self):
         self.bump()
