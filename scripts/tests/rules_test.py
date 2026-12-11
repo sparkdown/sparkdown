@@ -1009,6 +1009,10 @@ class CiFixTestsWorkflow(unittest.TestCase):
         self.assertIn('SPARKDOWN_RELEASE_GATE=1 python3 "$tool" --since-last-tag', gate)
         self.assertNotIn("FIXTEST_ALLOW_SUITE_CMD", self.ci + gate)
 
+    def test_the_job_that_tests_the_script_has_the_full_history(self):
+        # The cutoff tests read commits from before the path rule, which a one-commit checkout does not have.
+        self.assertIn("fetch-depth: 0", self.job(self.ci, "fix-test-script"))
+
     def test_the_job_that_tests_the_suite_end_to_end_has_node_and_cargo(self):
         job = self.job(self.ci, "fix-test-script")
         self.assertIn("actions/setup-node@", job)
