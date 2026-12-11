@@ -18,6 +18,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -714,8 +715,12 @@ class TestOnlyPathsTest(unittest.TestCase):
 
     def test_test_files_are_test_only(self):
         for path in ("scripts/tests/t_add.sh", "scripts/tests/other_test.py", "frontend/src/a.test.ts", "frontend/src/ui/a.spec.ts",
-                     "src-tauri/tests/cli_flags.rs", "src-tauri/tests/sub/x.rs", "tools/x_test.py"):
+                     "src-tauri/tests/cli_flags.rs", "src-tauri/tests/sub/x.rs"):
             self.assertEqual(self.blockers(path), {}, path)
+
+    def test_test_files_the_default_suite_does_not_run_are_not_test_only(self):
+        for path in ("worker/src/index.test.ts", "e2e/open-file.spec.ts", "website/a.test.ts", "tools/x_test.py", "scripts/x_test.py"):
+            self.assertEqual(self.blockers(path), {path: "not a test file"}, path)
 
     def test_fixtures_and_helpers_the_gate_uses_are_excluded(self):
         got = self.blockers("scripts/tests/fixtures/gate-pass/run.json", "scripts/tests/fixtures/ci-rerun/a/jobs.json",
@@ -1089,6 +1094,866 @@ class DependencyBumpTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         with open(out_file) as f:
             self.assertIn("node_dirs=frontend", f.read())
+
+
+class BumpInstallTest(unittest.TestCase):
+    """A change to an npm lockfile is tested against what the lockfile installs: npm ci in the worktree on the parent
+    and on the commit, not the node_modules of the checkout. npm and npx are small scripts here: npm ci writes
+    node_modules/.installed-from (the checksum of the lockfile it read), and vitest run fails when that does not
+    match the lockfile next to it."""
+
+    FAKE_NPM = """#!/bin/sh
+echo "npm $* in $PWD" >> "$FAKE_LOG"
+[ "$1" = ci ] || exit 2
+[ -f package-lock.json ] || { echo "npm ci: no package-lock.json" >&2; exit 1; }
+if [ -n "$FAKE_NPM_FAILS_ON" ] && grep -q "$FAKE_NPM_FAILS_ON" package-lock.json; then echo "npm ci: cannot install" >&2; exit 1; fi
+rm -rf node_modules
+mkdir node_modules
+[ -z "$FAKE_NPM_PARTIAL" ] || { echo partial > node_modules/leftover; exit 1; }
+cksum < package-lock.json > node_modules/.installed-from
+"""
+    FAKE_NPX = """#!/bin/sh
+echo "npx $* in $PWD" >> "$FAKE_LOG"
+[ "$3" = run ] || exit 0
+[ "$(cat node_modules/.installed-from)" = "$(cksum < package-lock.json)" ] || { echo "node_modules do not match package-lock.json"; exit 1; }
+"""
+    PKG = '{"name": "tiny-frontend", "private": true, "version": "0.0.1", "dependencies": {"left-pad": "^1.0.0"}}\n'
+
+    def setUp(self):
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.bin = tempfile.mkdtemp(prefix="fixtest-unit-bin-")
+        self.addCleanup(shutil.rmtree, self.bin, True)
+        for name, text in (("npm", self.FAKE_NPM), ("npx", self.FAKE_NPX)):
+            path = os.path.join(self.bin, name)
+            with open(path, "w") as f:
+                f.write(text)
+            os.chmod(path, 0o755)
+        self.log = os.path.join(self.r.work, "fake-tools.log")
+        self.r.write(".gitignore", "node_modules\n")
+        self.r.write("scripts/tests/ok.sh", "exit 0\n")
+        self.r.write("frontend/package.json", self.PKG)
+        self.r.write("frontend/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        # The checkout's own node_modules, as an earlier npm ci in it left them: they match the lockfile of the base.
+        self.host = os.path.join(self.r.dir, "frontend", "node_modules")
+        os.makedirs(self.host)
+        with open(os.path.join(self.host, ".installed-from"), "w") as f:
+            f.write(subprocess.run("cksum < frontend/package-lock.json", shell=True, cwd=self.r.dir, capture_output=True, text=True).stdout)
+        self.base = self.r.commit("base")
+
+    def tool_env(self, **extra):
+        return dict({"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_LOG": self.log}, **extra)
+
+    def calls(self, prefix):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as f:
+            return [line.strip() for line in f if line.startswith(prefix)]
+
+    def bump(self, message="chore(deps): bump left-pad", manifest=None):
+        if manifest:
+            self.r.write("frontend/package.json", manifest)
+        else:
+            self.r.write("frontend/package-lock.json", json.dumps(DependencyBumpTest.NPM_B) + "\n")
+        return self.r.commit(message)
+
+    def run_range(self, **env):
+        return self.r.check("--range", f"{self.base}..HEAD", env=self.tool_env(**env))
+
+    def test_a_lockfile_bump_installs_from_its_own_lockfile_on_both_sides(self):
+        sha = self.bump()
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"suite on the parent {self.base[:9]}: PASSED (2 step(s))", out)
+        self.assertIn(f"suite on the commit {sha[:9]}: PASSED (2 step(s))", out)
+        self.assertIn("1 refactor-exempt", out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 2, installs)
+        for line in installs:
+            self.assertTrue(line.endswith(os.path.join("wt", "frontend")), line)
+            self.assertNotIn(self.r.dir, line)
+            self.assertIn("--ignore-scripts", line.split(), line)
+
+    def test_the_install_does_not_run_the_install_scripts_of_the_packages(self):
+        self.bump()
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 2, installs)
+        for line in installs:
+            self.assertEqual(line.split(" in ")[0].split(), ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], line)
+
+    def test_the_checkouts_own_node_modules_are_left_as_they_were(self):
+        self.bump()
+        before = sorted(os.listdir(self.host))
+        with open(os.path.join(self.host, ".installed-from")) as f:
+            marker = f.read()
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(os.listdir(self.host)), before)
+        with open(os.path.join(self.host, ".installed-from")) as f:
+            self.assertEqual(f.read(), marker)
+
+    def test_a_bump_is_refused_when_the_install_fails_on_the_commit(self):
+        self.bump()
+        code, out = self.run_range(FAKE_NPM_FAILS_ON="sha512-bbb")
+        self.assertEqual(code, 1, out)
+        self.assertIn("npm ci failed in frontend for", out)
+        self.assertIn("refactor exemption refused: the suite could not run on the commit", out)
+        self.assertIn("adds or changes no test", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_a_bump_is_refused_when_the_install_fails_on_the_parent(self):
+        self.bump()
+        code, out = self.run_range(FAKE_NPM_FAILS_ON="sha512-aaa")
+        self.assertEqual(code, 1, out)
+        self.assertIn("refactor exemption refused: the suite could not run on the parent", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_every_changed_lockfile_is_installed_not_only_the_one_the_suite_uses(self):
+        self.r.write("worker/package.json", self.PKG)
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        self.base = self.r.commit("worker packages")
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_B) + "\n")
+        self.r.commit("chore(deps): bump left-pad in worker")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 2, installs)
+        for line in installs:
+            self.assertTrue(line.endswith(os.path.join("wt", "worker")), line)
+        code, out = self.run_range(FAKE_NPM_FAILS_ON="sha512-bbb")
+        self.assertEqual(code, 1, out)
+        self.assertIn("npm ci failed in worker for", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_a_lockfile_the_commit_adds_is_installed_on_the_commit_only(self):
+        self.r.write("worker/package.json", self.PKG)
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        self.r.commit("refactor: add the worker packages")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 1, installs)
+        self.assertTrue(installs[0].endswith(os.path.join("wt", "worker")), installs)
+
+    def test_a_lockfile_the_commit_deletes_is_installed_on_the_parent_only(self):
+        self.r.write("worker/package.json", self.PKG)
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        self.base = self.r.commit("worker packages")
+        self.r.sh("git", "rm", "-q", "worker/package-lock.json")
+        self.r.commit("refactor: drop the worker lockfile")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 1, installs)
+        self.assertTrue(installs[0].endswith(os.path.join("wt", "worker")), installs)
+
+    def test_a_side_without_a_lockfile_links_the_checkouts_node_modules_again(self):
+        parent = self.r.sh("git", "rev-parse", "HEAD")
+        self.r.sh("git", "rm", "-q", "frontend/package-lock.json")
+        child = self.r.commit("refactor: drop the frontend lockfile")
+        with mock.patch.dict(os.environ, self.tool_env()):
+            runner = cft.Runner(self.r.dir, self.r.work, 60)
+            self.addCleanup(runner.close)
+            modules = os.path.join(runner.wt, "frontend", "node_modules")
+            with runner.installing(["frontend"]):
+                runner.checkout(parent)
+                runner.install_all()
+                self.assertTrue(os.path.isdir(modules) and not os.path.islink(modules))
+                runner.checkout(child)
+                runner.install_all()
+                self.assertFalse(os.path.lexists(modules))
+                runner.link_node_modules("frontend")
+            self.assertTrue(os.path.islink(modules))
+            self.assertEqual(os.path.realpath(modules), os.path.realpath(self.host))
+
+    def test_a_custom_suite_installs_nothing(self):
+        self.bump()
+        code, out = self.r.check("--range", f"{self.base}..HEAD", "--suite-cmd", "true", env=self.tool_env(FAKE_NPM_FAILS_ON="sha512"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        self.assertEqual(self.calls("npm"), [])
+
+    def test_a_failed_install_leaves_nothing_for_the_next_commit(self):
+        self.bump()
+        with mock.patch.dict(os.environ, self.tool_env(FAKE_NPM_PARTIAL="1")):
+            runner = cft.Runner(self.r.dir, self.r.work, 60)
+            self.addCleanup(runner.close)
+            runner.checkout(self.r.sh("git", "rev-parse", "HEAD"))
+            with runner.installing(["frontend"]):
+                with self.assertRaises(RuntimeError):
+                    runner.link_node_modules("frontend")
+            modules = os.path.join(runner.wt, "frontend", "node_modules")
+            self.assertFalse(os.path.exists(os.path.join(modules, "leftover")))
+            runner.link_node_modules("frontend")
+            self.assertTrue(os.path.islink(modules))
+            self.assertEqual(os.path.realpath(modules), os.path.realpath(self.host))
+
+    def test_a_manifest_only_bump_keeps_the_checkouts_node_modules(self):
+        self.bump(message="chore(deps): newer range", manifest=self.PKG.replace("^1.0.0", "^1.1.0"))
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        self.assertEqual(self.calls("npm"), [])
+
+    def test_a_refactor_after_a_bump_goes_back_to_the_checkouts_node_modules(self):
+        self.bump()
+        with mock.patch.dict(os.environ, self.tool_env()):
+            runner = cft.Runner(self.r.dir, self.r.work, 60)
+            self.addCleanup(runner.close)
+            runner.checkout(self.r.sh("git", "rev-parse", "HEAD"))
+            with runner.installing(["frontend"]):
+                runner.link_node_modules("frontend")
+            modules = os.path.join(runner.wt, "frontend", "node_modules")
+            self.assertFalse(os.path.islink(modules))
+            self.assertEqual(cft.npm_lock_dirs([cft.Change("frontend/package-lock.json"), cft.Change("a/package-lock.json", "D"),
+                                                cft.Change("frontend/package.json")]), ["a", "frontend"])
+            runner.link_node_modules("frontend")
+            self.assertTrue(os.path.islink(modules))
+            self.assertEqual(os.path.realpath(modules), os.path.realpath(self.host))
+
+
+# Lockfiles that npm install --package-lock-only wrote, kept verbatim so that the tests need no network. They sit in
+# this file, not beside it, because the check runs a changed test file on the parent without the other files of the commit.
+NPM_LOCKS = {
+    "minor-old": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "left-pad": "1.3.0",
+        "ms": "2.0.0"
+      }
+    },
+    "node_modules/left-pad": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==",
+      "deprecated": "use String.prototype.padStart()",
+      "license": "WTFPL"
+    },
+    "node_modules/ms": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.0.0.tgz",
+      "integrity": "sha512-Tpp60P6IUJDTuOq/5Z8cdskzJujfwqfOTkrwIwj7IRISpnkJnT6SyJ4PCPnGMoFjC9ddhal5KVIYtAt97ix05A==",
+      "license": "MIT"
+    }
+  }
+}
+""",
+    "minor-new": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "left-pad": "1.3.0",
+        "ms": "^2.1.0"
+      }
+    },
+    "node_modules/left-pad": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==",
+      "deprecated": "use String.prototype.padStart()",
+      "license": "WTFPL"
+    },
+    "node_modules/ms": {
+      "version": "2.1.3",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+      "license": "MIT"
+    }
+  }
+}
+""",
+    "major-old": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "is-odd": "^2.0.0",
+        "left-pad": "1.3.0"
+      }
+    },
+    "node_modules/is-number": {
+      "version": "4.0.0",
+      "resolved": "https://registry.npmjs.org/is-number/-/is-number-4.0.0.tgz",
+      "integrity": "sha512-rSklcAIlf1OmFdyAqbnWTLVelsQ58uvZ66S/ZyawjWqIviTWCjg2PzVGw8WUA+nNuPTqb4wgA+NszrJ+08LlgQ==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/is-odd": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/is-odd/-/is-odd-2.0.0.tgz",
+      "integrity": "sha512-OTiixgpZAT1M4NHgS5IguFp/Vz2VI3U7Goh4/HA1adtwyLtSBrxYlcSYkhpAE07s4fKEcjrFxyvtQBND4vFQyQ==",
+      "license": "MIT",
+      "dependencies": {
+        "is-number": "^4.0.0"
+      },
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/left-pad": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==",
+      "deprecated": "use String.prototype.padStart()",
+      "license": "WTFPL"
+    }
+  }
+}
+""",
+    "major-new": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "is-odd": "^3.0.1",
+        "left-pad": "1.3.0"
+      }
+    },
+    "node_modules/is-number": {
+      "version": "6.0.0",
+      "resolved": "https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz",
+      "integrity": "sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/is-odd": {
+      "version": "3.0.1",
+      "resolved": "https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz",
+      "integrity": "sha512-CQpnWPrDwmP1+SMHXZhtLtJv90yiyVfluGsX5iNCVkrhQtU3TQHsUWPG9wkdk9Lgd5yNpAg9jQEo90CBaXgWMA==",
+      "license": "MIT",
+      "dependencies": {
+        "is-number": "^6.0.0"
+      },
+      "engines": {
+        "node": ">=4"
+      }
+    },
+    "node_modules/left-pad": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==",
+      "deprecated": "use String.prototype.padStart()",
+      "license": "WTFPL"
+    }
+  }
+}
+""",
+    "transitive-old": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "debug": "^4.1.1"
+      }
+    },
+    "node_modules/debug": {
+      "version": "4.4.3",
+      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
+      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+      "license": "MIT",
+      "dependencies": {
+        "ms": "^2.1.3"
+      },
+      "engines": {
+        "node": ">=6.0"
+      },
+      "peerDependenciesMeta": {
+        "supports-color": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/ms": {
+      "version": "2.1.1",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.1.tgz",
+      "integrity": "sha512-tgp+dl5cGk28utYktBsrFqA7HKgrhgPsg6Z/EfhWI4gl1Hwq8B/GmY/0oXZ6nF8hDVesS/FpnYaD/kOWhYQvyg==",
+      "license": "MIT"
+    }
+  }
+}
+""",
+    "nested-old": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "debug": "^4.1.1",
+        "ms": "2.0.0"
+      }
+    },
+    "node_modules/debug": {
+      "version": "4.4.3",
+      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
+      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+      "license": "MIT",
+      "dependencies": {
+        "ms": "^2.1.3"
+      },
+      "engines": {
+        "node": ">=6.0"
+      },
+      "peerDependenciesMeta": {
+        "supports-color": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/debug/node_modules/ms": {
+      "version": "2.1.1",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.1.tgz",
+      "integrity": "sha512-tgp+dl5cGk28utYktBsrFqA7HKgrhgPsg6Z/EfhWI4gl1Hwq8B/GmY/0oXZ6nF8hDVesS/FpnYaD/kOWhYQvyg==",
+      "license": "MIT"
+    },
+    "node_modules/ms": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.0.0.tgz",
+      "integrity": "sha512-Tpp60P6IUJDTuOq/5Z8cdskzJujfwqfOTkrwIwj7IRISpnkJnT6SyJ4PCPnGMoFjC9ddhal5KVIYtAt97ix05A==",
+      "license": "MIT"
+    }
+  }
+}
+""",
+    "nested-new": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "debug": "^4.1.1",
+        "ms": "2.0.0"
+      }
+    },
+    "node_modules/debug": {
+      "version": "4.4.3",
+      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
+      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+      "license": "MIT",
+      "dependencies": {
+        "ms": "^2.1.3"
+      },
+      "engines": {
+        "node": ">=6.0"
+      },
+      "peerDependenciesMeta": {
+        "supports-color": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/debug/node_modules/ms": {
+      "version": "2.1.3",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+      "license": "MIT"
+    },
+    "node_modules/ms": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.0.0.tgz",
+      "integrity": "sha512-Tpp60P6IUJDTuOq/5Z8cdskzJujfwqfOTkrwIwj7IRISpnkJnT6SyJ4PCPnGMoFjC9ddhal5KVIYtAt97ix05A==",
+      "license": "MIT"
+    }
+  }
+}
+""",
+    "peer-old": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "react": "^18.0.0",
+        "use-sync-external-store": "1.2.0"
+      }
+    },
+    "node_modules/js-tokens": {
+      "version": "4.0.0",
+      "resolved": "https://registry.npmjs.org/js-tokens/-/js-tokens-4.0.0.tgz",
+      "integrity": "sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==",
+      "license": "MIT"
+    },
+    "node_modules/loose-envify": {
+      "version": "1.4.0",
+      "resolved": "https://registry.npmjs.org/loose-envify/-/loose-envify-1.4.0.tgz",
+      "integrity": "sha512-lyuxPGr/Wfhrlem2CL/UcnUc1zcqKAImBDzukY7Y5F/yQiNdko6+fRLevlw1HgMySw7f611UIY408EtxRSoK3Q==",
+      "license": "MIT",
+      "dependencies": {
+        "js-tokens": "^3.0.0 || ^4.0.0"
+      },
+      "bin": {
+        "loose-envify": "cli.js"
+      }
+    },
+    "node_modules/react": {
+      "version": "18.3.1",
+      "resolved": "https://registry.npmjs.org/react/-/react-18.3.1.tgz",
+      "integrity": "sha512-wS+hAgJShR0KhEvPJArfuPVN1+Hz1t0Y6n5jLrGQbkb4urgPE/0Rve+1kMB1v/oWgHgm4WIcV+i7F2pTVj+2iQ==",
+      "license": "MIT",
+      "dependencies": {
+        "loose-envify": "^1.1.0"
+      },
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/use-sync-external-store": {
+      "version": "1.2.0",
+      "resolved": "https://registry.npmjs.org/use-sync-external-store/-/use-sync-external-store-1.2.0.tgz",
+      "integrity": "sha512-eEgnFxGQ1Ife9bzYs6VLi8/4X6CObHMw9Qr9tPY43iKwsPw8xE8+EFsf/2cFZ5S3esXgpWgtSCtLNS41F+sKPA==",
+      "license": "MIT",
+      "peerDependencies": {
+        "react": "^16.8.0 || ^17.0.0 || ^18.0.0"
+      }
+    }
+  }
+}
+""",
+    "peer-new": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "react": "^18.0.0",
+        "use-sync-external-store": "^1.4.0"
+      }
+    },
+    "node_modules/js-tokens": {
+      "version": "4.0.0",
+      "resolved": "https://registry.npmjs.org/js-tokens/-/js-tokens-4.0.0.tgz",
+      "integrity": "sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==",
+      "license": "MIT"
+    },
+    "node_modules/loose-envify": {
+      "version": "1.4.0",
+      "resolved": "https://registry.npmjs.org/loose-envify/-/loose-envify-1.4.0.tgz",
+      "integrity": "sha512-lyuxPGr/Wfhrlem2CL/UcnUc1zcqKAImBDzukY7Y5F/yQiNdko6+fRLevlw1HgMySw7f611UIY408EtxRSoK3Q==",
+      "license": "MIT",
+      "dependencies": {
+        "js-tokens": "^3.0.0 || ^4.0.0"
+      },
+      "bin": {
+        "loose-envify": "cli.js"
+      }
+    },
+    "node_modules/react": {
+      "version": "18.3.1",
+      "resolved": "https://registry.npmjs.org/react/-/react-18.3.1.tgz",
+      "integrity": "sha512-wS+hAgJShR0KhEvPJArfuPVN1+Hz1t0Y6n5jLrGQbkb4urgPE/0Rve+1kMB1v/oWgHgm4WIcV+i7F2pTVj+2iQ==",
+      "license": "MIT",
+      "dependencies": {
+        "loose-envify": "^1.1.0"
+      },
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/use-sync-external-store": {
+      "version": "1.7.0",
+      "resolved": "https://registry.npmjs.org/use-sync-external-store/-/use-sync-external-store-1.7.0.tgz",
+      "integrity": "sha512-6L+EeigHMQhdaIPNIFUKwfWJSwWFQ8gJbJ2DLOs5sDIegTwR9fRxvnM3uciHKjIZhFz+KAv2emhWMRvDmMcY8A==",
+      "license": "MIT",
+      "peerDependencies": {
+        "react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"
+      }
+    }
+  }
+}
+""",
+    "transitive-new": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "debug": "^4.1.1"
+      }
+    },
+    "node_modules/debug": {
+      "version": "4.4.3",
+      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
+      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+      "license": "MIT",
+      "dependencies": {
+        "ms": "^2.1.3"
+      },
+      "engines": {
+        "node": ">=6.0"
+      },
+      "peerDependenciesMeta": {
+        "supports-color": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/ms": {
+      "version": "2.1.3",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+      "license": "MIT"
+    }
+  }
+}
+""",
+}
+
+
+class RealNpmLockfileTest(unittest.TestCase):
+    """npm_lock_bump_ok on lockfiles that npm install --package-lock-only wrote (NPM_LOCKS): minor (ms 2.0.0 to 2.1.3, root range changes), major (is-odd 2 to 3: its
+    dependency range and engines change, and so does the package it needs) and transitive (ms 2.1.1 to 2.1.3 under
+    debug, nothing else changes)."""
+
+    NOT_RANGES = ("git+https://example.com/x.git", "github:user/x", "file:../x", "link:../x", "https://example.com/x.tgz",
+                  "npm:other@^1.0.0", "workspace:*", "latest", "next")
+
+    @staticmethod
+    def text(fixture):
+        return NPM_LOCKS[fixture]
+
+    def pair(self, name):
+        return [json.loads(self.text(f"{name}-{side}")) for side in ("old", "new")]
+
+    def ok(self, old, new):
+        return cft.npm_lock_bump_ok(json.dumps(old), json.dumps(new))
+
+    def refused(self, name, mutate):
+        old, new = self.pair(name)
+        self.assertTrue(self.ok(old, new), name)
+        mutate(new["packages"])
+        self.assertFalse(self.ok(old, new))
+
+    def test_a_minor_bump_is_a_bump(self):
+        self.assertTrue(self.ok(*self.pair("minor")))
+
+    def test_a_major_bump_is_a_bump(self):
+        self.assertTrue(self.ok(*self.pair("major")))
+
+    def test_a_transitive_bump_is_a_bump(self):
+        self.assertTrue(self.ok(*self.pair("transitive")))
+
+    def test_the_fixtures_change_what_the_tests_say_they_change(self):
+        for name, moved in (("minor", {"", "node_modules/ms"}), ("major", {"", "node_modules/is-odd", "node_modules/is-number"}),
+                            ("transitive", {"node_modules/ms"})):
+            old, new = self.pair(name)
+            self.assertEqual({k for k in old["packages"] if old["packages"][k] != new["packages"][k]}, moved, name)
+        old, new = self.pair("major")
+        self.assertNotEqual(old["packages"]["node_modules/is-odd"]["engines"], new["packages"]["node_modules/is-odd"]["engines"])
+
+    def test_a_range_that_is_not_a_semver_range_must_stay_as_it_is(self):
+        for value in self.NOT_RANGES:
+            with self.subTest(value):
+                self.refused("minor", lambda p: p[""]["dependencies"].update(ms=value))
+                self.refused("major", lambda p: p["node_modules/is-odd"]["dependencies"].update({"is-number": value}))
+                old, new = self.pair("minor")
+                old["packages"][""]["dependencies"]["ms"] = value
+                self.assertFalse(self.ok(old, new))
+
+    def test_a_dependency_name_that_is_added_or_removed_is_refused(self):
+        self.refused("minor", lambda p: p[""]["dependencies"].update(extra="^1.0.0"))
+        self.refused("minor", lambda p: p[""]["dependencies"].pop("left-pad"))
+        self.refused("minor", lambda p: p[""].update(devDependencies={"extra": "^1.0.0"}))
+        self.refused("major", lambda p: p["node_modules/is-odd"]["dependencies"].update(extra="^1.0.0"))
+        self.refused("major", lambda p: p["node_modules/is-odd"]["dependencies"].update({"left-pad": "^1.0.0"}))
+        self.refused("major", lambda p: p["node_modules/is-odd"].update(peerDependencies={"extra": "^1.0.0"}))
+        self.refused("major", lambda p: p["node_modules/left-pad"].update(dependencies={"is-number": "^6.0.0"}))
+
+    def test_a_root_change_for_a_package_that_does_not_move_is_refused(self):
+        self.refused("minor", lambda p: p[""]["dependencies"].update({"left-pad": "^1.3.1"}))
+        self.refused("major", lambda p: p[""]["dependencies"].update({"left-pad": "~1.3.0"}))
+        self.refused("minor", lambda p: p[""].update(name="other"))
+
+    def test_a_package_that_does_not_move_keeps_its_ranges_and_engines(self):
+        self.refused("major", lambda p: p["node_modules/left-pad"].update(engines={"node": ">=4"}))
+        self.refused("transitive", lambda p: p["node_modules/debug"]["dependencies"].update(ms="^2.1.2"))
+
+    def test_engines_of_a_package_that_moves_stay_semver_ranges(self):
+        self.refused("major", lambda p: p["node_modules/is-odd"]["engines"].update(node="latest"))
+        self.refused("major", lambda p: p["node_modules/is-odd"]["engines"].update(npm=">=1"))
+        old, new = self.pair("major")
+        new["packages"]["node_modules/is-odd"]["engines"]["node"] = "^12.20.0 || ^14.13.1 || >=16.0.0"
+        self.assertTrue(self.ok(old, new))
+
+    def test_the_other_checks_still_hold(self):
+        self.refused("major", lambda p: p["node_modules/is-odd"].update(hasInstallScript=True))
+        self.refused("major", lambda p: p["node_modules/is-odd"].update(license="GPL-3.0"))
+        self.refused("major", lambda p: p["node_modules/is-odd"].update(resolved="https://example.com/is-odd-3.0.1.tgz"))
+        self.refused("minor", lambda p: p.update({"node_modules/extra": {"version": "1.0.0"}}))
+
+    def test_a_nested_copy_that_moves_is_a_bump_and_changes_nothing_at_the_top(self):
+        old, new = self.pair("nested")
+        self.assertEqual({k for k in old["packages"] if old["packages"][k] != new["packages"][k]}, {"node_modules/debug/node_modules/ms"})
+        self.assertTrue(self.ok(old, new))
+
+    def test_a_root_range_cannot_change_when_only_a_nested_copy_moves(self):
+        self.refused("nested", lambda p: p[""]["dependencies"].update(ms="^2.0.0"))
+        self.refused("nested", lambda p: p[""]["dependencies"].update(ms=">=0"))
+        self.refused("nested", lambda p: p["node_modules/debug"]["dependencies"].update(ms="^2.0.0"))
+        self.refused("nested", lambda p: p["node_modules/debug"].update(peerDependencies={"ms": "^2.0.0"}))
+        self.refused("nested", lambda p: p["node_modules/ms"]["engines"].update(node=">=1") if "engines" in p["node_modules/ms"] else p["node_modules/ms"].update(engines={"node": ">=1"}))
+
+    def test_a_name_that_is_added_must_resolve_to_a_package_that_moves(self):
+        old, new = self.pair("major")
+        old["packages"]["node_modules/is-odd"]["dependencies"].pop("is-number")
+        self.assertTrue(self.ok(old, new))
+        old, new = self.pair("major")
+        old["packages"]["node_modules/is-odd"]["dependencies"]["left-pad"] = "^1.0.0"
+        self.assertFalse(self.ok(old, new))
+
+    PEER = "node_modules/use-sync-external-store"
+
+    def test_a_peer_range_with_alternatives_that_changes_in_a_real_bump_is_a_bump(self):
+        old, new = self.pair("peer")
+        self.assertEqual(old["packages"][self.PEER]["peerDependencies"], {"react": "^16.8.0 || ^17.0.0 || ^18.0.0"})
+        self.assertEqual(new["packages"][self.PEER]["peerDependencies"], {"react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"})
+        self.assertTrue(self.ok(old, new))
+
+    def test_every_alternative_of_a_range_must_be_a_semver_range(self):
+        for tail in ("git+https://example.com/x.git", "file:../x", "github:user/x", "latest", "npm:other@^1.0.0", "workspace:*", ""):
+            with self.subTest(tail):
+                value = "^16.8.0 || " + tail
+                self.refused("peer", lambda p: p[self.PEER].update(peerDependencies={"react": value}))
+                self.refused("peer", lambda p: p[""]["dependencies"].update({"use-sync-external-store": "^1.4.0 || " + tail}))
+        self.refused("peer", lambda p: p[self.PEER].update(peerDependencies={"react": "|| ^16.8.0"}))
+
+    def test_alternatives_of_a_range_stay_ranges_for_a_package_that_does_not_move(self):
+        self.refused("peer", lambda p: p["node_modules/react"].update(peerDependencies={"x": "^1 || ^2"}))
+
+    def test_names_resolve_to_the_nearest_copy(self):
+        packages = {"": {}, "node_modules/ms": {}, "node_modules/debug": {}, "node_modules/debug/node_modules/ms": {},
+                    "node_modules/a": {}, "node_modules/a/node_modules/b": {}, "node_modules/@s/c": {}}
+        r = cft.npm_resolve
+        self.assertEqual(r(packages, "", "ms"), "node_modules/ms")
+        self.assertEqual(r(packages, "node_modules/debug", "ms"), "node_modules/debug/node_modules/ms")
+        self.assertEqual(r(packages, "node_modules/debug/node_modules/ms", "ms"), "node_modules/debug/node_modules/ms")
+        self.assertEqual(r(packages, "node_modules/a/node_modules/b", "ms"), "node_modules/ms")
+        self.assertEqual(r(packages, "node_modules/a/node_modules/b", "debug"), "node_modules/debug")
+        self.assertEqual(r(packages, "node_modules/a", "@s/c"), "node_modules/@s/c")
+        self.assertIsNone(r(packages, "node_modules/a", "nothing"))
+
+    def test_a_commit_with_a_real_bump_goes_through_the_dependency_bump_path(self):
+        r = Repo()
+        self.addCleanup(r.close)
+        pkg = '{"name": "probe", "version": "1.0.0", "private": true, "dependencies": {"is-odd": "%s", "left-pad": "1.3.0"}}\n'
+        r.write("pkg/package.json", pkg % "^2.0.0")
+        r.write("pkg/package-lock.json", self.text("major-old"))
+        base = r.commit("base")
+        r.write("pkg/package.json", pkg % "^3.0.1")
+        r.write("pkg/package-lock.json", self.text("major-new"))
+        r.commit("chore(deps): bump is-odd")
+        code, out = r.check("--range", f"{base}..HEAD", "--suite-cmd", "exit 0")
+        self.assertEqual(code, 0, out)
+        self.assertIn("dependency bump: running the full suite", out)
+        self.assertIn("1 refactor-exempt", out)
+
+
+class RangePatternTest(unittest.TestCase):
+    """The patterns that decide whether a value is a semver range (SEMVER_RE for manifests and lockfile ranges,
+    ALT_RANGE_RE for ranges with "||") match in linear time and refuse a value longer than SEMVER_MAX_LEN."""
+
+    LONG = ["1" + "-a" * 28 + "!", "1.2.3" + "-a" * 28 + "!", "1.2.3" + "-a." * 60 + "!", "1" + " " * 200 + "!", "1" + ".1" * 100 + "!",
+            "1 - " * 60 + "!", "1," * 120 + "!", "^" * 200 + "!", "1.2.3+a" * 30 + "!", "1 || " * 45 + "!"]
+    TIMER = (
+        "import importlib.util, json, sys, time\n"
+        "spec = importlib.util.spec_from_file_location('c', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "rx = getattr(m, sys.argv[2]); worst = 0.0\n"
+        "for v in json.load(sys.stdin):\n"
+        "    t = time.perf_counter(); got = rx.fullmatch(v); worst = max(worst, time.perf_counter() - t)\n"
+        "    assert got is None, v\n"
+        "print(worst)\n")
+
+    def worst_time(self, name, values):
+        try:
+            p = subprocess.run([sys.executable, "-c", self.TIMER, SCRIPT, name], input=json.dumps(values), capture_output=True,
+                               text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail(f"{name} was still matching after 10 s: slow matching on long values")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return float(p.stdout)
+
+    def test_long_values_are_matched_in_linear_time(self):
+        for name in ("SEMVER_RE", "ALT_RANGE_RE"):
+            with self.subTest(name):
+                worst = self.worst_time(name, self.LONG)
+                self.assertLess(worst, 1.0, f"{name}: slowest value took {worst:.2f} s")
+
+    def test_a_value_longer_than_the_limit_is_not_a_range(self):
+        at_limit = "1" + " 1" * 127 + "0"
+        self.assertEqual(len(at_limit), cft.SEMVER_MAX_LEN)
+        for rx in (cft.SEMVER_RE, cft.ALT_RANGE_RE):
+            self.assertTrue(rx.fullmatch(at_limit))
+            self.assertIsNone(rx.fullmatch(at_limit + " 1"))
+            self.assertIsNone(rx.fullmatch("^1.2.3 " * 60))
+            self.assertIsNone(rx.fullmatch(None))
+        self.assertIsNone(cft.ALT_RANGE_RE.fullmatch("1 || " + at_limit))
+
+    def test_ranges_that_were_ranges_still_are(self):
+        for v in ("1.2.3", "^1.2.0", "~1.2", ">=2 <3", "1.x", "*", "x", "v1.2.3", "1.2.3 - 2.0.0", "1.2.3-beta.1+build.5", ">= 1.2.3",
+                  ">=1.2.3,<2", "^1.2.3 ~2", "=1", "1.2.x", "1.*.*", "1.2.3-rc.1"):
+            self.assertTrue(cft.SEMVER_RE.fullmatch(v), v)
+        for v in ("^16 || ^17", "^16.8.0 || ^17.0.0 || >=18", "1 || 2"):
+            self.assertTrue(cft.ALT_RANGE_RE.fullmatch(v), v)
+            self.assertIsNone(cft.SEMVER_RE.fullmatch(v), v)
+
+    def test_a_pre_release_name_after_a_partial_version_is_not_a_range(self):
+        for v in ("1-evil", "1-git+ssh", "1.2-beta", "1.2.3-", "1.2.3-a b", "1..2", "1.2.3.4", "1.2.3 -", "- 1", ""):
+            self.assertIsNone(cft.SEMVER_RE.fullmatch(v), v)
+            self.assertIsNone(cft.ALT_RANGE_RE.fullmatch(v), v)
 
 
 class SuiteCmdTest(unittest.TestCase):

@@ -36,6 +36,7 @@ vitest runs with --maxWorkers=2, and every test run is started with nice -n 19.
 import argparse
 import atexit
 import collections
+import contextlib
 import json
 import os
 import re
@@ -69,15 +70,35 @@ CARGO_DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 NPM_DEP_TABLES = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
 # One version or a range: comparators (^ ~ >= <= > < =), a version, and more of them separated by spaces, commas or
 # " - " (1.2.3 - 2.0.0). "||" is not allowed: "1.3.0 || >=0" would widen a range to everything.
-_SEMVER_ONE = r"(?:\^|~|>=|<=|>|<|=)?\s*v?\d+(?:\.\d+|[.\-xX*+])*(?:[-+][0-9A-Za-z.\-]+)*|[xX*]"
-SEMVER_RE = re.compile(rf"(?:{_SEMVER_ONE})(?:\s*(?:,|\s-|\s)\s*(?:{_SEMVER_ONE}))*")
+# The pattern is written so that no two neighbouring parts can match the same text (one way to match each value), which
+# keeps matching linear in the length of the value; a pre-release or build part comes only after a full x.y.z, and a
+# value longer than SEMVER_MAX_LEN is not a range (LimitedRe).
+SEMVER_MAX_LEN = 256
+_PART = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+_NUM = r"(?:\d+|[xX*])"
+_SEMVER_ONE = (rf"(?:(?:\^|~|>=|<=|>|<|=)\s*)?v?(?:\d+(?:\.{_NUM}(?:\.(?:\d+(?:-{_PART})?(?:\+{_PART})?|[xX*]))?)?|[xX*])")
+_SEMVER_RANGE = rf"{_SEMVER_ONE}(?:(?:\s*,\s*|\s+-\s+|\s+){_SEMVER_ONE})*"
+
+
+class LimitedRe:
+    """A compiled pattern whose fullmatch refuses a value that is not a string or is longer than limit characters."""
+
+    def __init__(self, pattern, limit=SEMVER_MAX_LEN):
+        self.rx, self.limit = re.compile(pattern), limit
+
+    def fullmatch(self, value):
+        return self.rx.fullmatch(value) if isinstance(value, str) and len(value) <= self.limit else None
+
+
+SEMVER_RE = LimitedRe(_SEMVER_RANGE)
 NPM_REGISTRY = "https://registry.npmjs.org/"
 CARGO_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 # The test-only exemption: a commit whose every changed path is one of these test files, and none of them is a
-# fixture or helper the gate itself uses (see test_only_blockers). Anything else under scripts/tests/ (a data file,
-# a helper module, a fixtures/ tree) is not a test file.
-TEST_ONLY_FILE_RE = re.compile(r"scripts/tests/[^/]+\.sh|(?:.*/)?[^/]+_test\.py|(?:.*/)?[^/]+\.(?:test|spec)\.ts"
+# fixture or helper the gate itself uses (see test_only_blockers). A test file counts only where the default suite
+# runs it (scripts/tests/, vitest in frontend/, cargo test in src-tauri/); a *.test.ts under worker/ or e2e/ is not
+# run by it. Anything else under scripts/tests/ (a data file, a helper module, a fixtures/ tree) is not a test file.
+TEST_ONLY_FILE_RE = re.compile(r"scripts/tests/[^/]+(?:\.sh|_test\.py)|frontend/(?:.*/)?[^/]+\.(?:test|spec)\.ts"
                                r"|src-tauri/tests/(?:[^/]+/)*[^/]+\.rs")
 # A directory or file name that marks a fixture or a helper, anywhere in the path.
 HELPER_DIRS = {"fixtures", "fixture", "__fixtures__", "__mocks__", "helpers", "helper", "support", "common", "testdata"}
@@ -155,11 +176,69 @@ def mask_versions(name, text):
     return doc
 
 
+NPM_MOVING_FIELDS = ("version", "resolved", "integrity")
+# A range in a lockfile table or in engines may join alternatives with "||" (SEMVER_RE, for a manifest, does not allow
+# it); every alternative must be a semver range, so "^1 || git+https://..." is not one.
+ALT_RANGE_RE = LimitedRe(rf"{_SEMVER_RANGE}(?:\s*\|\|\s*{_SEMVER_RANGE})*")
+
+
+def npm_resolve(packages, key, name):
+    """The lockfile path that name resolves to from the package at key: the nearest node_modules/<name> going up
+    through the node_modules directories, ending at the top level. None when there is none."""
+    base = key
+    while True:
+        path = (base + "/" if base else "") + "node_modules/" + name
+        if path in packages:
+            return path
+        if not base:
+            return None
+        i = base.rfind("node_modules/")
+        base = base[:i].rstrip("/") if i > 0 else ""
+
+
+def npm_tables_ok(x, y, key, packages, moved):
+    """The dependency tables of the lockfile entry at key before (x) and after (y); moved is the set of lockfile paths
+    whose version changes. A value may change only when both sides are semver ranges (a git URL, a path, an alias, a
+    dist-tag and the like must stay as they are), and only on the entry of a package that moves, or, on the root
+    entry, for a name that resolves to a top-level package that moves. A name may be added or removed only on the
+    entry of a package that moves, only when the name resolves to a package that moves, and never on the root entry."""
+    root, own = not key, key in moved
+    for table in NPM_DEP_TABLES:
+        a, b = x.get(table, {}), y.get(table, {})
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            return False
+        for name in set(a) | set(b):
+            if name in a and name in b:
+                if a[name] == b[name]:
+                    continue
+                if not all(isinstance(v, str) and ALT_RANGE_RE.fullmatch(v) for v in (a[name], b[name])):
+                    return False
+                if not (npm_resolve(packages, "", name) in moved if root else own):
+                    return False
+            else:
+                value = a[name] if name in a else b[name]
+                if root or not own or npm_resolve(packages, key, name) not in moved \
+                        or not (isinstance(value, str) and ALT_RANGE_RE.fullmatch(value)):
+                    return False
+    return True
+
+
+def npm_engines_ok(x, y, own_bumped):
+    """engines of a package that moves may change their semver ranges; anything else stays as it is."""
+    a, b = x.get("engines"), y.get("engines")
+    if a == b:
+        return True
+    if not own_bumped or not isinstance(a, dict) or not isinstance(b, dict) or set(a) != set(b):
+        return False
+    return all(a[k] == b[k] or all(isinstance(v, str) and ALT_RANGE_RE.fullmatch(v) for v in (a[k], b[k])) for k in a)
+
+
 def npm_lock_bump_ok(old, new):
     """True when a package-lock.json change only moves existing packages to other versions: no package is added or
-    removed, only version, resolved and integrity differ, no package that changes has an install script (one that
-    stays as it is may have one), and every resolved URL is on the registry host and names the package and its
-    version."""
+    removed, only version, resolved and integrity differ (and, on a package that moves, the semver ranges of its
+    dependency tables and engines; on the root entry, the range of a top-level package that moves: npm_tables_ok), no package
+    that changes has an install script (one that stays as it is may have one), and every resolved URL is on the
+    registry host and names the package and its version."""
     try:
         a, b = json.loads(old), json.loads(new)
         pa, pb = a["packages"], b["packages"]
@@ -169,12 +248,16 @@ def npm_lock_bump_ok(old, new):
         return False
     if {k: v for k, v in a.items() if k != "packages"} != {k: v for k, v in b.items() if k != "packages"}:
         return False
+    if not all(isinstance(pa[k], dict) and isinstance(pb[k], dict) for k in pa):
+        return False
+    moved = {key for key in pa if key and pa[key].get("version") != pb[key].get("version")}
+    skip = NPM_MOVING_FIELDS + NPM_DEP_TABLES + ("engines",)
     for key in pa:
         x, y = pa[key], pb[key]
-        if not isinstance(x, dict) or not isinstance(y, dict):
-            return False
-        strip = lambda d: {k: v for k, v in d.items() if k not in ("version", "resolved", "integrity")}
+        strip = lambda d: {k: v for k, v in d.items() if k not in skip}
         if strip(x) != strip(y):
+            return False
+        if not npm_tables_ok(x, y, key, pa, moved) or not npm_engines_ok(x, y, key in moved):
             return False
         if x != y and (y.get("hasInstallScript") or x.get("hasInstallScript")):
             return False
@@ -689,6 +772,10 @@ class Runner:
         os.makedirs(self.logs)
         git(repo, "worktree", "add", "--detach", "--quiet", self.wt, "HEAD")
         self.n = 0
+        self.head = None          # the commit checked out in the worktree
+        self.install_dirs = set()  # package dirs that get their own npm ci (see installing)
+        self.installed = {}       # package dir -> commit its node_modules was installed for
+        self.touched = set()      # package dirs where an npm ci was started (whatever came of it)
         atexit.register(self.close)
 
     def close(self):
@@ -700,14 +787,72 @@ class Runner:
     def checkout(self, sha):
         git(self.wt, "checkout", "--quiet", "--force", "--detach", sha)
         git(self.wt, "clean", "-fdq")
+        self.head = sha
+
+    @contextlib.contextmanager
+    def installing(self, dirs):
+        """Within the block, install_all (and link_node_modules for these package dirs) runs npm ci for the commit that
+        is checked out, instead of linking the checkout's node_modules."""
+        self.install_dirs = set(dirs)
+        try:
+            yield
+        finally:
+            self.install_dirs = set()
+
+    def install_all(self):
+        """npm ci in every package dir of installing() that has a lockfile in the commit that is checked out. A dir
+        with no lockfile on this side (one the commit adds is not there on the parent, one it deletes is not there on
+        the commit) loses the node_modules of the other side, so that side links the checkout's node_modules again."""
+        for pkg in sorted(self.install_dirs):
+            if self.has_lockfile(pkg):
+                self.install_node_modules(pkg)
+            else:
+                self.remove_modules(os.path.join(self.wt, pkg, "node_modules"))
+                self.touched.discard(pkg)
+                self.installed.pop(pkg, None)
+
+    def has_lockfile(self, pkg):
+        return os.path.isfile(os.path.join(self.wt, pkg, "package-lock.json"))
+
+    @staticmethod
+    def remove_modules(dst):
+        if os.path.islink(dst):
+            os.unlink(dst)
+        else:
+            shutil.rmtree(dst, ignore_errors=True)
 
     def link_node_modules(self, pkg):
-        src = os.path.join(self.repo, pkg, "node_modules")
         dst = os.path.join(self.wt, pkg, "node_modules")
+        if pkg in self.install_dirs and self.has_lockfile(pkg):
+            self.install_node_modules(pkg)
+            return
+        if pkg in self.touched:
+            # What npm ci left (a finished install or a failed one) must not reach the next commit: back to the
+            # checkout's node_modules.
+            self.remove_modules(dst)
+            self.touched.discard(pkg)
+            self.installed.pop(pkg, None)
+        src = os.path.join(self.repo, pkg, "node_modules")
         if not os.path.isdir(src):
             raise RuntimeError(f"{os.path.join(pkg, 'node_modules')} is missing; run npm ci there first")
         if not os.path.lexists(dst):
             os.symlink(src, dst)
+
+    def install_node_modules(self, pkg):
+        """npm ci in the worktree, from the lockfile of the commit that is checked out (once per commit). The install
+        scripts of the packages do not run (--ignore-scripts); the suite does not need one, and a root script that it
+        needs would be run by name, here, after the install."""
+        dst = os.path.join(self.wt, pkg, "node_modules")
+        if self.head is not None and self.installed.get(pkg) == self.head and os.path.isdir(dst) and not os.path.islink(dst):
+            return
+        self.touched.add(pkg)
+        self.installed.pop(pkg, None)
+        self.remove_modules(dst)
+        code, _, log = self.run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], os.path.join(self.wt, pkg))
+        if code != 0:
+            self.remove_modules(dst)
+            raise RuntimeError(f"npm ci failed in {pkg or '.'} for {short(self.head) if self.head else 'the checkout'} (exit {code}) [{log}]")
+        self.installed[pkg] = self.head
 
     def run(self, argv, cwd, env=None):
         self.n += 1
@@ -878,6 +1023,13 @@ def parse_cargo_list(output):
     return names
 
 
+def npm_lock_dirs(changes):
+    """The package dirs whose package-lock.json the commit changes, adds or deletes (each side installs only when it
+    has the file: Runner.install_all)."""
+    return sorted({os.path.dirname(c.path) for c in changes
+                   if c.path.rsplit("/", 1)[-1] == "package-lock.json" and not c.special})
+
+
 def refactor_exempt(runner, unit, say, kind="refactor"):
     """A refactor: commit (or a dependency bump) that changes no test file is exempt when the full suite passes on
     the parent and on the commit and no test was removed. Return True when exempt; otherwise say why and return
@@ -891,12 +1043,17 @@ def refactor_exempt(runner, unit, say, kind="refactor"):
         return False
     say(f"   {kind}: running the full suite on the parent and on the commit")
     lists = {}
+    # A change to an npm lockfile is tested against what that lockfile installs: npm ci in the worktree on each side,
+    # in every package dir whose lockfile changed (not with --suite-cmd, which brings its own suite).
+    dirs = [] if runner.suite_cmd else npm_lock_dirs(unit.changes)
     for label, sha in (("parent", unit.parent), ("commit", unit.sha)):
         try:
-            runner.checkout(sha)
-            status, detail, log = runner.run_suite()
-            if status == "passed":
-                lists[label] = runner.list_tests()
+            with runner.installing(dirs):
+                runner.checkout(sha)
+                runner.install_all()
+                status, detail, log = runner.run_suite()
+                if status == "passed":
+                    lists[label] = runner.list_tests()
         except (RuntimeError, GitError) as e:
             say(f"   refactor exemption refused: the suite could not run on the {label} ({e}); the normal rule applies")
             return False
