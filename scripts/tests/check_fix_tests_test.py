@@ -1498,6 +1498,98 @@ NPM_LOCKS = {
   }
 }
 """,
+    "nested-old": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "debug": "^4.1.1",
+        "ms": "2.0.0"
+      }
+    },
+    "node_modules/debug": {
+      "version": "4.4.3",
+      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
+      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+      "license": "MIT",
+      "dependencies": {
+        "ms": "^2.1.3"
+      },
+      "engines": {
+        "node": ">=6.0"
+      },
+      "peerDependenciesMeta": {
+        "supports-color": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/debug/node_modules/ms": {
+      "version": "2.1.1",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.1.tgz",
+      "integrity": "sha512-tgp+dl5cGk28utYktBsrFqA7HKgrhgPsg6Z/EfhWI4gl1Hwq8B/GmY/0oXZ6nF8hDVesS/FpnYaD/kOWhYQvyg==",
+      "license": "MIT"
+    },
+    "node_modules/ms": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.0.0.tgz",
+      "integrity": "sha512-Tpp60P6IUJDTuOq/5Z8cdskzJujfwqfOTkrwIwj7IRISpnkJnT6SyJ4PCPnGMoFjC9ddhal5KVIYtAt97ix05A==",
+      "license": "MIT"
+    }
+  }
+}
+""",
+    "nested-new": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "debug": "^4.1.1",
+        "ms": "2.0.0"
+      }
+    },
+    "node_modules/debug": {
+      "version": "4.4.3",
+      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
+      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+      "license": "MIT",
+      "dependencies": {
+        "ms": "^2.1.3"
+      },
+      "engines": {
+        "node": ">=6.0"
+      },
+      "peerDependenciesMeta": {
+        "supports-color": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/debug/node_modules/ms": {
+      "version": "2.1.3",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+      "license": "MIT"
+    },
+    "node_modules/ms": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.0.0.tgz",
+      "integrity": "sha512-Tpp60P6IUJDTuOq/5Z8cdskzJujfwqfOTkrwIwj7IRISpnkJnT6SyJ4PCPnGMoFjC9ddhal5KVIYtAt97ix05A==",
+      "license": "MIT"
+    }
+  }
+}
+""",
     "transitive-new": """{
   "name": "probe",
   "version": "1.0.0",
@@ -1620,6 +1712,38 @@ class RealNpmLockfileTest(unittest.TestCase):
         self.refused("major", lambda p: p["node_modules/is-odd"].update(license="GPL-3.0"))
         self.refused("major", lambda p: p["node_modules/is-odd"].update(resolved="https://example.com/is-odd-3.0.1.tgz"))
         self.refused("minor", lambda p: p.update({"node_modules/extra": {"version": "1.0.0"}}))
+
+    def test_a_nested_copy_that_moves_is_a_bump_and_changes_nothing_at_the_top(self):
+        old, new = self.pair("nested")
+        self.assertEqual({k for k in old["packages"] if old["packages"][k] != new["packages"][k]}, {"node_modules/debug/node_modules/ms"})
+        self.assertTrue(self.ok(old, new))
+
+    def test_a_root_range_cannot_change_when_only_a_nested_copy_moves(self):
+        self.refused("nested", lambda p: p[""]["dependencies"].update(ms="^2.0.0"))
+        self.refused("nested", lambda p: p[""]["dependencies"].update(ms=">=0"))
+        self.refused("nested", lambda p: p["node_modules/debug"]["dependencies"].update(ms="^2.0.0"))
+        self.refused("nested", lambda p: p["node_modules/debug"].update(peerDependencies={"ms": "^2.0.0"}))
+        self.refused("nested", lambda p: p["node_modules/ms"]["engines"].update(node=">=1") if "engines" in p["node_modules/ms"] else p["node_modules/ms"].update(engines={"node": ">=1"}))
+
+    def test_a_name_that_is_added_must_resolve_to_a_package_that_moves(self):
+        old, new = self.pair("major")
+        old["packages"]["node_modules/is-odd"]["dependencies"].pop("is-number")
+        self.assertTrue(self.ok(old, new))
+        old, new = self.pair("major")
+        old["packages"]["node_modules/is-odd"]["dependencies"]["left-pad"] = "^1.0.0"
+        self.assertFalse(self.ok(old, new))
+
+    def test_names_resolve_to_the_nearest_copy(self):
+        packages = {"": {}, "node_modules/ms": {}, "node_modules/debug": {}, "node_modules/debug/node_modules/ms": {},
+                    "node_modules/a": {}, "node_modules/a/node_modules/b": {}, "node_modules/@s/c": {}}
+        r = cft.npm_resolve
+        self.assertEqual(r(packages, "", "ms"), "node_modules/ms")
+        self.assertEqual(r(packages, "node_modules/debug", "ms"), "node_modules/debug/node_modules/ms")
+        self.assertEqual(r(packages, "node_modules/debug/node_modules/ms", "ms"), "node_modules/debug/node_modules/ms")
+        self.assertEqual(r(packages, "node_modules/a/node_modules/b", "ms"), "node_modules/ms")
+        self.assertEqual(r(packages, "node_modules/a/node_modules/b", "debug"), "node_modules/debug")
+        self.assertEqual(r(packages, "node_modules/a", "@s/c"), "node_modules/@s/c")
+        self.assertIsNone(r(packages, "node_modules/a", "nothing"))
 
     def test_a_commit_with_a_real_bump_goes_through_the_dependency_bump_path(self):
         r = Repo()

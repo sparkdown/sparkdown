@@ -163,11 +163,27 @@ _SEMVER_RANGE = rf"(?:{_SEMVER_ONE})(?:\s*(?:,|\s-|\s)\s*(?:{_SEMVER_ONE}))*"
 ENGINES_RE = re.compile(rf"{_SEMVER_RANGE}(?:\s*\|\|\s*{_SEMVER_RANGE})*")
 
 
-def npm_tables_ok(x, y, bumped, own_bumped, root):
-    """The dependency tables of one lockfile entry before (x) and after (y). A value may change only when both
-    sides are semver ranges (a git URL, a path, an alias, a dist-tag and the like must stay as they are), and only on
-    the entry of a package that moves, or, on the root entry, for a package that moves. A name may be added or removed
-    only on the entry of a package that moves and only when the name is itself a package that moves."""
+def npm_resolve(packages, key, name):
+    """The lockfile path that name resolves to from the package at key: the nearest node_modules/<name> going up
+    through the node_modules directories, ending at the top level. None when there is none."""
+    base = key
+    while True:
+        path = (base + "/" if base else "") + "node_modules/" + name
+        if path in packages:
+            return path
+        if not base:
+            return None
+        i = base.rfind("node_modules/")
+        base = base[:i].rstrip("/") if i > 0 else ""
+
+
+def npm_tables_ok(x, y, key, packages, moved):
+    """The dependency tables of the lockfile entry at key before (x) and after (y); moved is the set of lockfile paths
+    whose version changes. A value may change only when both sides are semver ranges (a git URL, a path, an alias, a
+    dist-tag and the like must stay as they are), and only on the entry of a package that moves, or, on the root
+    entry, for a name that resolves to a top-level package that moves. A name may be added or removed only on the
+    entry of a package that moves, only when the name resolves to a package that moves, and never on the root entry."""
+    root, own = not key, key in moved
     for table in NPM_DEP_TABLES:
         a, b = x.get(table, {}), y.get(table, {})
         if not isinstance(a, dict) or not isinstance(b, dict):
@@ -178,11 +194,12 @@ def npm_tables_ok(x, y, bumped, own_bumped, root):
                     continue
                 if not all(isinstance(v, str) and SEMVER_RE.fullmatch(v) for v in (a[name], b[name])):
                     return False
-                if not (name in bumped if root else own_bumped):
+                if not (npm_resolve(packages, "", name) in moved if root else own):
                     return False
             else:
                 value = a[name] if name in a else b[name]
-                if root or not own_bumped or name not in bumped or not (isinstance(value, str) and SEMVER_RE.fullmatch(value)):
+                if root or not own or npm_resolve(packages, key, name) not in moved \
+                        or not (isinstance(value, str) and SEMVER_RE.fullmatch(value)):
                     return False
     return True
 
@@ -200,7 +217,7 @@ def npm_engines_ok(x, y, own_bumped):
 def npm_lock_bump_ok(old, new):
     """True when a package-lock.json change only moves existing packages to other versions: no package is added or
     removed, only version, resolved and integrity differ (and, on a package that moves, the semver ranges of its
-    dependency tables and engines; on the root entry, the range of a package that moves: npm_tables_ok), no package
+    dependency tables and engines; on the root entry, the range of a top-level package that moves: npm_tables_ok), no package
     that changes has an install script (one that stays as it is may have one), and every resolved URL is on the
     registry host and names the package and its version."""
     try:
@@ -214,15 +231,14 @@ def npm_lock_bump_ok(old, new):
         return False
     if not all(isinstance(pa[k], dict) and isinstance(pb[k], dict) for k in pa):
         return False
-    bumped = {key.split("node_modules/")[-1] for key in pa if key and pa[key].get("version") != pb[key].get("version")}
+    moved = {key for key in pa if key and pa[key].get("version") != pb[key].get("version")}
     skip = NPM_MOVING_FIELDS + NPM_DEP_TABLES + ("engines",)
     for key in pa:
         x, y = pa[key], pb[key]
         strip = lambda d: {k: v for k, v in d.items() if k not in skip}
         if strip(x) != strip(y):
             return False
-        own_bumped = bool(key) and x.get("version") != y.get("version")
-        if not npm_tables_ok(x, y, bumped, own_bumped, not key) or not npm_engines_ok(x, y, own_bumped):
+        if not npm_tables_ok(x, y, key, pa, moved) or not npm_engines_ok(x, y, key in moved):
             return False
         if x != y and (y.get("hasInstallScript") or x.get("hasInstallScript")):
             return False
