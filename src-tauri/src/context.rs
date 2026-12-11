@@ -117,6 +117,7 @@ fn remove_context_dirs_in(base: &Path, keep: &HashSet<String>) {
     let Ok(entries) = std::fs::read_dir(base) else {
         return;
     };
+    let mut dirs = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -127,9 +128,10 @@ fn remove_context_dirs_in(base: &Path, keep: &HashSet<String>) {
             .map(|m| m.file_type().is_dir())
             .unwrap_or(false);
         if is_dir {
-            let _ = remove_context_dir(&entry.path());
+            dirs.push(entry.path());
         }
     }
+    let _ = remove_context_dirs(&dirs);
 }
 
 /// Remove every local context dir on this machine: at startup (left over
@@ -158,9 +160,11 @@ pub fn release_window(label: &str) {
     // that is on its way out.
     crate::remote::forget_published(label);
     let Some(base) = context_root() else { return };
-    for key in release_keys(&mut written_dirs(), label) {
-        let _ = remove_context_dir(&base.join(key));
-    }
+    let dirs: Vec<PathBuf> = release_keys(&mut written_dirs(), label)
+        .into_iter()
+        .map(|key| base.join(key))
+        .collect();
+    let _ = remove_context_dirs(&dirs);
 }
 
 /// Drop `label`'s entry and return the ones no other window still uses.
@@ -187,6 +191,29 @@ fn remove_context_dir(dir: &Path) -> std::io::Result<()> {
     remove_context_dir_with(dir, &mut |p| std::fs::remove_dir_all(p), &mut |d| {
         std::thread::sleep(d)
     })
+}
+
+/// Remove several context dirs. Returns the first error after trying all of
+/// them.
+fn remove_context_dirs(dirs: &[PathBuf]) -> std::io::Result<()> {
+    remove_context_dirs_with(dirs, &mut |p| std::fs::remove_dir_all(p), &mut |d| {
+        std::thread::sleep(d)
+    })
+}
+
+/// [`remove_context_dirs`] with the removal and the wait passed in.
+fn remove_context_dirs_with(
+    dirs: &[PathBuf],
+    remove: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+    wait: &mut dyn FnMut(Duration),
+) -> std::io::Result<()> {
+    let mut first_error: Option<std::io::Error> = None;
+    for dir in dirs {
+        if let Err(e) = remove_context_dir_with(dir, remove, wait) {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// How long the retries of [`remove_context_dir`] wait in total.
