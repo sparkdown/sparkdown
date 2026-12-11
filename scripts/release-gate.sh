@@ -248,7 +248,8 @@ fix_tests() {
   [ -f "$tool" ] || { echo "check-fix-tests.py not found"; return 1; }
   echo "using $tool"
   mkdir -p "$WORK/fix-tests-tmp"
-  (cd "$REPO" && python3 "$tool" --since-last-tag --head HEAD --workdir "$WORK/fix-tests-tmp")
+  # SPARKDOWN_RELEASE_GATE makes the script refuse a replacement suite command: the gate always runs the real suite.
+  (cd "$REPO" && SPARKDOWN_RELEASE_GATE=1 python3 "$tool" --since-last-tag --head HEAD --workdir "$WORK/fix-tests-tmp")
 }
 step fix-tests fix_tests
 

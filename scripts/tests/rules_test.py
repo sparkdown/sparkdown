@@ -953,6 +953,14 @@ class GateSummaryExemptions(unittest.TestCase):
         self.assertEqual(out.count("TEST-ONLY EXEMPT "), 2, out)  # the progress line is not repeated
         self.assertLess(out.index("fix-tests refactor exemptions:"), out.index("fix-tests test-only exemptions:"))
 
+    def test_exemptions_of_a_failed_run_are_listed_too(self):
+        a = "a" * 40
+        out = self.summary("RESULT: FAIL (0 passed, 1 failed, 0 without a verdict, 0 opted out, 1 refactor-exempt)\n"
+                           "REFACTOR EXEMPT %s refactor: tidy add -- the suite passes\n"
+                           "TEST-ONLY EXEMPT %s test: more -- only test files changed\n" % (a, a))
+        self.assertIn("fix-tests refactor exemptions:\n  REFACTOR EXEMPT %s refactor: tidy add" % a, out)
+        self.assertIn("fix-tests test-only exemptions:\n  TEST-ONLY EXEMPT %s test: more" % a, out)
+
     def test_none_when_there_are_none(self):
         for log in ("RESULT: PASS\n", None):
             out = self.summary(log)
@@ -991,6 +999,15 @@ class CiFixTestsWorkflow(unittest.TestCase):
         with open(os.path.join(S, "release-gate.sh")) as f:
             gate = f.read()
         self.assertIn('python3 "$tool" --since-last-tag --head HEAD', gate)
+
+    def test_neither_ci_nor_the_gate_replaces_the_suite(self):
+        # check-fix-tests.py refuses --suite-cmd in CI and in the gate; the gate also says so with an environment variable.
+        with open(os.path.join(S, "release-gate.sh")) as f:
+            gate = f.read()
+        self.assertNotIn("--suite-cmd", self.ci)
+        self.assertNotIn("--suite-cmd", gate)
+        self.assertIn('SPARKDOWN_RELEASE_GATE=1 python3 "$tool" --since-last-tag', gate)
+        self.assertNotIn("FIXTEST_ALLOW_SUITE_CMD", self.ci + gate)
 
     def test_the_job_that_tests_the_suite_end_to_end_has_node_and_cargo(self):
         job = self.job(self.ci, "fix-test-script")

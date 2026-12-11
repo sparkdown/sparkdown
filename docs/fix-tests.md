@@ -10,13 +10,17 @@ shown to fix anything. `scripts/check-fix-tests.py` checks this.
 The check goes by what a commit **changes**, not by what its subject says. A
 non-merge commit is checked when any of these is true:
 
-- it changes a code path: anything under `src-tauri/src/`, `frontend/src/`,
-  `scripts/` or `.github/workflows/`, whatever its type (`chore:`, `feat:`,
-  `docs:`, `refactor:`, a plain sentence). Plain Markdown files (`*.md`) are not
-  code, so `scripts/README.md` is not a code path. A symlink or a submodule
-  anywhere counts as code even when it is named `.md`, and so does a path with
-  a control character in its name (the diff is read with `-z` and split on NUL, so
-  a path with a space, a quote or a newline stays one path);
+- it changes a code path, whatever its type (`chore:`, `feat:`, `docs:`, `refactor:`, a
+  plain sentence). **Every path is code except Markdown files (`*.md`, anywhere) and
+  anything under `website/whats-new/`.** That includes manifests and lockfiles
+  (`Cargo.toml`, `Cargo.lock`, `package.json`, `package-lock.json`), `tauri.conf.json`,
+  `capabilities/`, `build.rs`, `vite.config.ts`, `tsconfig.json`, `index.html`, `e2e/`,
+  `worker/`, `packaging/`, `src-tauri/resources/`, `.github/CODEOWNERS`, `.github/dependabot.yml`
+  and the rest of `.github/`, `website/` outside `whats-new/`, and files under `docs/` that
+  are not Markdown. A symlink or a submodule anywhere counts as code even when it is
+  named `.md`, and so does a path with a control character in its name (the diff is
+  read with `-z` and split on NUL, so a path with a space, a quote or a newline stays
+  one path). This is the same list that `No-Test-Reason` accepts (below);
 - its subject starts with `fix:` or `fix(scope):` (also `fix!:`), any case;
 - its message has a `Fixes-Test: <name>` trailer. This marks the commit as a
   fix and names the test; the name (a test title, a Rust test name, or a test
@@ -31,7 +35,7 @@ release gate checks every commit since the last tag the same way, so a squash
 commit titled `feat: ...` that changes `scripts/` needs its test too.
 
 A commit that changes no code path and is not a fix by its subject or trailer
-(docs, website text, `e2e/`, packaging, `frontend/package.json`) is not checked.
+(Markdown, `website/whats-new/`) is not checked.
 
 Every new commit's subject must start with a type (`fix:`, `feat:`, ...; see
 docs/rules.md and `scripts/check-commit-prefix.py`), so a fix says `fix:`. The
@@ -42,18 +46,32 @@ a fix, with no range needed.
 ### The refactor exemption
 
 A `refactor:` commit (also `refactor(scope):` and `refactor!:`) is exempt from the
-test requirement when **both** hold:
+test requirement when **all** hold:
 
 1. it changes no test file: nothing under `scripts/tests/`, any `tests/` or
    `__tests__/` directory, no `*.test.ts` / `*.spec.ts` file, and no Rust `#[test]`
    fn;
 2. the full suite passes on its parent **and** on the commit. The suite is every
    `scripts/tests/*.sh`, `vitest run` in `frontend/` and `cargo test --locked` in
-   `src-tauri/` (`--suite-cmd COMMAND` replaces it with one shell command).
+   `src-tauri/` (see "Replacing the suite" below for the one switch that changes it);
+3. **no test was removed.** The tests the parent lists and the tests the commit lists are
+   compared: `cargo test -- --list` in `src-tauri/` (inline `#[test]` fns in
+   `src/*.rs` and the files in `tests/`) and `vitest list` in `frontend/` (in-source
+   tests included). A test that is in the parent's list and not in the commit's (deleted,
+   or renamed, which looks the same) refuses the exemption, even though the suite is green.
 
-If a test file changed, or the suite does not pass on either side (or cannot
-run), the exemption is refused, the output says why, and the normal rule
-applies, so the commit then needs a test that fails on the parent. A refactor
+If a test file changed, a test was removed, or the suite does not pass on either side
+(or cannot run, or a list cannot be made), the exemption is refused, the output says why,
+and the normal rule applies, so the commit then needs a test that fails on the parent.
+
+**Dependency bumps** use the same path, whatever their subject says (`chore(deps):`, `build(deps):`, `fix(deps):`,
+a plain sentence). A commit is a dependency bump when every changed path is a modified lockfile
+(`Cargo.lock`, `package-lock.json`) or a modified manifest (`Cargo.toml`, `package.json`) that
+differs from its parent only in versions: the version of a dependency (a version requirement,
+not a git URL or a path), or the version of the package. A new or removed dependency, a feature,
+a script, an edition, a name, a source change, a manifest that cannot be read, or any other changed
+path, makes it an ordinary change that needs a test. A bump must pass all three conditions above;
+the output calls it `dependency bump` and lists it as `REFACTOR EXEMPT`. A refactor
 with a `No-Test-Reason` trailer is not exempt either (that trailer only covers
 documentation). Every exemption is listed at the end of the run as
 `REFACTOR EXEMPT <sha> <subject> -- ...`, and the release gate's summary repeats
@@ -68,7 +86,9 @@ parent: there is nothing it could fail on. It is exempt when **both** hold:
    `scripts/tests/` (`*.sh`, `*_test.py`), a `*_test.py` file, a
    `*.test.ts` or `*.spec.ts` file, or a `.rs` file under `src-tauri/tests/`;
    and none of them is something the gate itself uses (next list);
-2. the full suite (the one the refactor exemption runs) passes on the commit.
+2. the full suite (the one the refactor exemption runs) passes on the commit;
+3. no test was removed (the same list comparison as the refactor exemption, parent against
+   commit) and no test file was deleted.
 
 These paths are never covered, so a commit that changes any of them goes by the
 normal rule:
@@ -90,7 +110,17 @@ path or which suite run was the reason, and the normal rule applies. The suite
 runs on the commit only (nothing on the parent needs to pass). Every exemption
 is listed at the end of the run as `TEST-ONLY EXEMPT <sha> <subject> -- ...`, and the
 release gate's summary repeats the lines under "fix-tests test-only
-exemptions" (or says `none`), next to the refactor exemptions.
+exemptions" (or says `none`), next to the refactor exemptions. Both kinds of line are
+printed at the end of every run, also when the run fails, so the gate summary lists them
+whatever the result.
+
+### Replacing the suite
+
+`--suite-cmd COMMAND` replaces the suite of the two exemptions with one shell command. It is for the
+script's own tests only: it does nothing unless `FIXTEST_ALLOW_SUITE_CMD=1` is set in the environment
+(the tests set it), and it is refused, with exit status 2, when `CI` is `true`, when `GITHUB_ACTIONS`
+is set, or when `SPARKDOWN_RELEASE_GATE` is set (the release gate sets it). `ci.yml` and
+`release-gate.sh` never pass the flag.
 
 ## What the check does
 
@@ -156,8 +186,8 @@ commit, but only when every changed path is a Markdown file anywhere (`*.md`,
 path needs a test, including `packaging/`, `frontend/package.json` and the
 lockfile, `frontend/vite.config.ts`, `frontend/index.html`, `website/` outside
 `whats-new/`, `e2e/`, `.cursor/`, `.github/` and files under `docs/` that are not
-Markdown, such as `docs/release-ledger.tsv` or images (`NO_CODE_PREFIXES` in the
-script).
+Markdown, such as `docs/release-ledger.tsv` or images (`NO_CODE_PREFIXES` and
+`NO_CODE_SUFFIXES` in the script). This is the list of code paths in "What is checked".
 A No-Test-Reason commit that changes any of them
 fails and names those files. The text is required, and the run prints
 `NO-TEST OPT-OUT` with the reason and a warning annotation in CI. At the end,
