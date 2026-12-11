@@ -701,6 +701,58 @@ pub(crate) fn spawn_retrying_busy(cmd: &mut Command) -> std::io::Result<Child> {
     }
 }
 
+/// Set in the environment of the one start [`write_exec_script`] makes to see
+/// that the script can run; the line it adds to the script ends that start.
+#[cfg(test)]
+const SCRIPT_READY_VAR: &str = "SPARKDOWN_SCRIPT_READY_CHECK";
+
+/// Test helper: write `body` (it starts with a `#!` line) to `path` as an
+/// executable script, and return only once the script can be started.
+///
+/// A script that was just written can still be open for writing in a child
+/// that another test thread is starting, until that child's exec, and an
+/// exec of the script fails with "Text file busy" until then. A program the
+/// test starts itself can use [`spawn_retrying_busy`]; git, tmux and a shell
+/// start the script on their own and cannot. So the script is started once
+/// here, with [`SCRIPT_READY_VAR`] set so that it ends before its own
+/// commands, and once that start works nothing holds it open for writing.
+#[cfg(test)]
+pub(crate) fn write_exec_script(path: &Path, body: &str) {
+    let (shebang, rest) = body.split_once('\n').expect("a script body has lines");
+    assert!(
+        shebang.starts_with("#!"),
+        "a script starts with #!: {body:?}"
+    );
+    std::fs::write(
+        path,
+        format!("{shebang}\n[ -z \"${{{SCRIPT_READY_VAR}}}\" ] || exit 0\n{rest}"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut cmd = crate::proc::command(path);
+            cmd.env(SCRIPT_READY_VAR, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            match spawn_retrying_busy(&mut cmd) {
+                Ok(mut child) => {
+                    child.wait().unwrap();
+                    return;
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < deadline => {}
+                Err(e) => panic!("cannot start {}: {e}", path.display()),
+            }
+        }
+    }
+}
+
 /// Run `argv` in `cwd` for up to `timeout`. Stdin is discarded. The first
 /// element is the program; the rest are arguments. No shell is started.
 pub fn run_argv(
@@ -1668,5 +1720,61 @@ mod tests {
         assert!(!out.timed_out);
         assert!(out.output.contains("oops"));
         assert_eq!(out.error, None);
+    }
+
+    /// A script that another writer still has open for writing cannot be
+    /// started ("Text file busy"); `write_exec_script` returns only after the
+    /// writer let go, and the script then runs its own commands. Linux only:
+    /// macOS starts such a script without complaint.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn write_exec_script_waits_for_a_writer_that_still_holds_the_file() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.sh");
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let err = crate::proc::command(&path)
+            .spawn()
+            .expect_err("busy while open for writing");
+        assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        let released = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&released);
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::SeqCst);
+            drop(writer);
+        });
+        write_exec_script(&path, "#!/bin/sh\necho ran\n");
+        assert!(
+            released.load(Ordering::SeqCst),
+            "returned while the file was still open for writing"
+        );
+        holder.join().unwrap();
+        let out = crate::proc::command(&path).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n");
+    }
+
+    /// The tests that write a script for git, tmux or a shell to start use
+    /// `write_exec_script`: `scripts/tests/exec-scripts.sh` fails when one of
+    /// them sets the execute bit itself.
+    #[test]
+    #[cfg(unix)]
+    fn scripts_for_git_tmux_and_shell_tests_are_written_by_the_helper() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let out = crate::proc::command("bash")
+            .arg("scripts/tests/exec-scripts.sh")
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

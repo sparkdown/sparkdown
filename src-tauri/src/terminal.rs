@@ -3401,11 +3401,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sd-busy-agent-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let agent = dir.join("agent.sh");
-        std::fs::write(&agent, "#!/bin/bash\nwhile :; do sleep 1; done\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::user_run::write_exec_script(&agent, "#!/bin/bash\nwhile :; do sleep 1; done\n");
         let run = |args: &[&str]| {
             crate::proc::command(&tmux)
                 .args(args)
@@ -3478,11 +3474,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sd-busy-pty-agent-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let agent = dir.join("agent.sh");
-        std::fs::write(&agent, "#!/bin/bash\nwhile :; do sleep 1; done\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::user_run::write_exec_script(&agent, "#!/bin/bash\nwhile :; do sleep 1; done\n");
         let pair = NativePtySystem::default()
             .openpty(PtySize {
                 rows: 24,
@@ -3671,9 +3663,7 @@ mod tests {
     fn run_posix_body(launch: &str) -> (Option<i32>, String) {
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("sh-login");
-        std::fs::write(&stub, "#!/bin/sh\necho LOGIN\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::user_run::write_exec_script(&stub, "#!/bin/sh\necho LOGIN\n");
         let out = crate::proc::command("sh")
             .arg("-c")
             .arg(super::AGENT_RUN_POSIX)
