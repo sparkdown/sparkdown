@@ -1759,22 +1759,25 @@ mod tests {
 
     /// The tests that write a script for git, tmux or a shell to start use
     /// `write_exec_script`: `scripts/tests/exec-scripts.sh` fails when one of
-    /// them sets the execute bit itself.
+    /// them sets the execute bit itself, and `scripts/tests/skip-notes.sh` fails
+    /// when a test that needs enforced permissions can skip without a note.
     #[test]
     #[cfg(unix)]
     fn scripts_for_git_tmux_and_shell_tests_are_written_by_the_helper() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let out = crate::proc::command("bash")
-            .arg("scripts/tests/exec-scripts.sh")
-            .current_dir(&root)
-            .output()
-            .unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        for script in ["exec-scripts.sh", "skip-notes.sh"] {
+            let out = crate::proc::command("bash")
+                .arg(format!("scripts/tests/{script}"))
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{script}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
