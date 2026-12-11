@@ -950,12 +950,14 @@ def refactor_exempt(runner, unit, say, kind="refactor"):
     say(f"   {kind}: running the full suite on the parent and on the commit")
     lists = {}
     # A change to an npm lockfile is tested against what that lockfile installs: npm ci in the worktree on each side,
-    # in every package dir whose lockfile changed (not with --suite-cmd, which brings its own suite).
+    # in every package dir whose lockfile exists in that commit (not with --suite-cmd, which brings its own suite).
+    # An added lockfile is absent on the parent, so that side skips it.
     dirs = [] if runner.suite_cmd else npm_lock_dirs(unit.changes)
     for label, sha in (("parent", unit.parent), ("commit", unit.sha)):
         try:
-            with runner.installing(dirs):
-                runner.checkout(sha)
+            runner.checkout(sha)
+            present = [d for d in dirs if os.path.isfile(os.path.join(runner.wt, d, "package-lock.json"))]
+            with runner.installing(present):
                 runner.install_all()
                 status, detail, log = runner.run_suite()
                 if status == "passed":

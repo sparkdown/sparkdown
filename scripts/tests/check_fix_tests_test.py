@@ -1216,6 +1216,19 @@ echo "npx $* in $PWD" >> "$FAKE_LOG"
         self.assertIn("npm ci failed in worker for", out)
         self.assertNotIn("REFACTOR EXEMPT", out)
 
+    def test_an_added_lockfile_is_not_installed_on_the_parent(self):
+        self.r.write("worker/package.json", self.PKG)
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        sha = self.r.commit("refactor: add worker package")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        self.assertIn(f"suite on the parent {self.base[:9]}: PASSED", out)
+        self.assertIn(f"suite on the commit {sha[:9]}: PASSED", out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 1, installs)
+        self.assertTrue(installs[0].endswith(os.path.join("wt", "worker")), installs[0])
+
     def test_a_custom_suite_installs_nothing(self):
         self.bump()
         code, out = self.r.check("--range", f"{self.base}..HEAD", "--suite-cmd", "true", env=self.tool_env(FAKE_NPM_FAILS_ON="sha512"))
