@@ -715,8 +715,12 @@ class TestOnlyPathsTest(unittest.TestCase):
 
     def test_test_files_are_test_only(self):
         for path in ("scripts/tests/t_add.sh", "scripts/tests/other_test.py", "frontend/src/a.test.ts", "frontend/src/ui/a.spec.ts",
-                     "src-tauri/tests/cli_flags.rs", "src-tauri/tests/sub/x.rs", "tools/x_test.py"):
+                     "src-tauri/tests/cli_flags.rs", "src-tauri/tests/sub/x.rs"):
             self.assertEqual(self.blockers(path), {}, path)
+
+    def test_test_files_the_default_suite_does_not_run_are_not_test_only(self):
+        for path in ("worker/src/index.test.ts", "e2e/open-file.spec.ts", "website/a.test.ts", "tools/x_test.py", "scripts/x_test.py"):
+            self.assertEqual(self.blockers(path), {path: "not a test file"}, path)
 
     def test_fixtures_and_helpers_the_gate_uses_are_excluded(self):
         got = self.blockers("scripts/tests/fixtures/gate-pass/run.json", "scripts/tests/fixtures/ci-rerun/a/jobs.json",

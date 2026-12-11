@@ -76,9 +76,10 @@ NPM_REGISTRY = "https://registry.npmjs.org/"
 CARGO_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 # The test-only exemption: a commit whose every changed path is one of these test files, and none of them is a
-# fixture or helper the gate itself uses (see test_only_blockers). Anything else under scripts/tests/ (a data file,
-# a helper module, a fixtures/ tree) is not a test file.
-TEST_ONLY_FILE_RE = re.compile(r"scripts/tests/[^/]+\.sh|(?:.*/)?[^/]+_test\.py|(?:.*/)?[^/]+\.(?:test|spec)\.ts"
+# fixture or helper the gate itself uses (see test_only_blockers). A test file counts only where the default suite
+# runs it (scripts/tests/, vitest in frontend/, cargo test in src-tauri/); a *.test.ts under worker/ or e2e/ is not
+# run by it. Anything else under scripts/tests/ (a data file, a helper module, a fixtures/ tree) is not a test file.
+TEST_ONLY_FILE_RE = re.compile(r"scripts/tests/[^/]+(?:\.sh|_test\.py)|frontend/(?:.*/)?[^/]+\.(?:test|spec)\.ts"
                                r"|src-tauri/tests/(?:[^/]+/)*[^/]+\.rs")
 # A directory or file name that marks a fixture or a helper, anywhere in the path.
 HELPER_DIRS = {"fixtures", "fixture", "__fixtures__", "__mocks__", "helpers", "helper", "support", "common", "testdata"}

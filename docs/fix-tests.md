@@ -97,9 +97,11 @@ the lines under "fix-tests refactor exemptions".
 A commit that changes **only test files** needs no test that fails on its
 parent: there is nothing it could fail on. It is exempt when **both** hold:
 
-1. every changed path is a test file: a script test directly under
-   `scripts/tests/` (`*.sh`, `*_test.py`), a `*_test.py` file, a
-   `*.test.ts` or `*.spec.ts` file, or a `.rs` file under `src-tauri/tests/`;
+1. every changed path is a test file that the default suite runs: a script test directly under
+   `scripts/tests/` (`*.sh`, `*_test.py`), a `*.test.ts` or `*.spec.ts` file under
+   `frontend/` (vitest), or a `.rs` file under `src-tauri/tests/` (cargo test). A test file the
+   suite does not run (for example `worker/src/*.test.ts`, `e2e/`, or a `*_test.py` outside
+   `scripts/tests/`) is an ordinary change and needs a test that fails on its parent;
    and none of them is something the gate itself uses (next list);
 2. the full suite (the one the refactor exemption runs) passes on the commit;
 3. no test was removed (the same list comparison as the refactor exemption, parent against
