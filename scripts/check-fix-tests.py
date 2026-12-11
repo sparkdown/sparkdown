@@ -56,9 +56,17 @@ def trailer(message, name):
     return m.group(1) if m else None
 
 
-# Paths whose change needs a test whatever the commit says. Plain Markdown files are not code.
-GUARDED_PREFIXES = ("src-tauri/src/", "frontend/src/", "scripts/", ".github/workflows/")
+# Every path is code (and its change needs a test, whatever the commit says) except Markdown files and
+# website/whats-new/ (NO_CODE_PREFIXES and NO_CODE_SUFFIXES below, the same list that No-Test-Reason accepts).
 REFACTOR_SUBJECT_RE = re.compile(r"^refactor(\([^)]*\))?!?:\s*\S", re.I)
+
+# A dependency bump: every changed path is a lockfile, or a manifest whose only change is a version (of a dependency
+# or of the package itself). It goes through the refactor exemption whatever its subject says.
+DEP_LOCKFILES = ("Cargo.lock", "package-lock.json")
+DEP_MANIFESTS = ("Cargo.toml", "package.json")
+CARGO_DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
+NPM_DEP_TABLES = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+SEMVER_RE = re.compile(r"[\^~=<>v]*\d[\w.+\-*\s,<>=^~|]*")
 
 # The test-only exemption: a commit whose every changed path is one of these test files, and none of them is a
 # fixture or helper the gate itself uses (see test_only_blockers). Anything else under scripts/tests/ (a data file,
@@ -91,14 +99,71 @@ def has_control_chars(path):
     return any(ord(c) < 32 or ord(c) == 127 for c in path)
 
 
-def guarded_paths(changes):
-    """The changed paths that need a test: a code path (GUARDED_PREFIXES, not plain Markdown), a symlink or
-    submodule anywhere, or a path with a control character."""
-    out = []
-    for c in changes:
-        if c.special or has_control_chars(c.path) or (c.path.startswith(GUARDED_PREFIXES) and not c.path.endswith(".md")):
-            out.append(c.path)
-    return out
+def mask_versions(name, text):
+    """A manifest as data with every dependency version and the package version blanked ('*'), or None when it
+    cannot be read. Two manifests that are equal after this differ only in versions. A source that is not a
+    version (a git URL, a path) is kept as it is, so changing it is not a version change."""
+    def blank(value):
+        return "*" if isinstance(value, str) and SEMVER_RE.fullmatch(value) else value
+
+    try:
+        if name == "package.json":
+            doc = json.loads(text)
+            if not isinstance(doc, dict):
+                return None
+            for k in NPM_DEP_TABLES:
+                if isinstance(doc.get(k), dict):
+                    doc[k] = {n: blank(v) for n, v in doc[k].items()}
+            doc["version"] = blank(doc["version"]) if "version" in doc else None
+            return doc
+        import tomllib
+        doc = tomllib.loads(text)
+    except (ValueError, ImportError):
+        return None
+
+    def tables(d):
+        for k in CARGO_DEP_TABLES:
+            if isinstance(d.get(k), dict):
+                for n, v in list(d[k].items()):
+                    if isinstance(v, dict) and "version" in v:
+                        v["version"] = blank(v["version"])
+                    else:
+                        d[k][n] = blank(v)
+
+    tables(doc)
+    for t in (doc.get("target") or {}).values():
+        if isinstance(t, dict):
+            tables(t)
+    ws = doc.get("workspace")
+    for d in (ws, ws.get("package") if isinstance(ws, dict) else None, doc.get("package")):
+        if isinstance(d, dict):
+            if d is ws:
+                tables(d)
+            elif "version" in d:
+                d["version"] = blank(d["version"])
+    return doc
+
+
+def is_dependency_bump(repo, unit):
+    """True when every changed path is a modified lockfile (Cargo.lock, package-lock.json) or a modified manifest
+    (Cargo.toml, package.json) that differs from its parent only in versions."""
+    if not unit.changes:
+        return False
+    for c in unit.changes:
+        name = c.path.rsplit("/", 1)[-1]
+        if c.special or has_control_chars(c.path) or c.status != "M":
+            return False
+        if name in DEP_LOCKFILES:
+            continue
+        if name not in DEP_MANIFESTS:
+            return False
+        old, new = show(repo, unit.parent, c.path), show(repo, unit.sha, c.path)
+        if old is None or new is None:
+            return False
+        a, b = mask_versions(name, old), mask_versions(name, new)
+        if a is None or b is None or a != b:
+            return False
+    return True
 
 
 def gate_support_reason(path):
@@ -133,11 +198,11 @@ def test_only_blockers(changes):
 
 def classify(message, changes=(), forced=False):
     """Return (is_checked, why, fixes_test, no_test_reason). A commit is checked because of what it changes
-    (guarded_paths), not because of its subject; the subject fix: and a Fixes-Test trailer still check it."""
+    (code_paths), not because of its subject; the subject fix: and a Fixes-Test trailer still check it."""
     subject = message.splitlines()[0] if message.strip() else ""
     fixes_test = trailer(message, "Fixes-Test")
     reason = trailer(message, "No-Test-Reason")
-    guarded = guarded_paths(changes)
+    guarded = code_paths(changes)
     if forced:
         why = "named with --commit"
     elif FIX_SUBJECT_RE.match(subject):
@@ -571,6 +636,37 @@ class Runner:
                           {"CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_TERM_COLOR": "never"}))
         return steps
 
+    def list_tests(self):
+        """The tests the checked out commit lists, as a set of (kind, name): cargo test -- --list in src-tauri/ (inline
+        #[test] fns and tests/ files) and vitest list in frontend/ (vitest tests, in-source ones included). Raises
+        RuntimeError when a list cannot be made."""
+        names = set()
+        crate = os.path.join(self.wt, "src-tauri")
+        if os.path.isfile(os.path.join(crate, "Cargo.toml")):
+            code, out, log = self.run(["cargo", "test", "--locked", "--", "--list"], crate,
+                                      {"CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_TERM_COLOR": "never"})
+            if code != 0:
+                raise RuntimeError(f"cargo test -- --list failed (exit {code}) [{log}]")
+            target = ""
+            for line in out.splitlines():
+                m = re.match(r"\s*(?:Running|Doc-tests) (.+?)(?: \(|$)", line)
+                if m:
+                    target = m.group(1)
+                    continue
+                m = re.match(r"(\S.*): test$", line)
+                if m:
+                    names.add(("rust", f"{target}: {m.group(1)}"))
+        pkg = os.path.join(self.wt, "frontend")
+        if os.path.isfile(os.path.join(pkg, "package.json")):
+            self.link_node_modules("frontend")
+            code, out, log = self.run(["npx", "--no-install", "vitest", "list"], pkg)
+            if code != 0:
+                raise RuntimeError(f"vitest list failed (exit {code}) [{log}]")
+            for line in out.splitlines():
+                if re.match(r"\S+\.[cm]?[jt]sx? > ", line):
+                    names.add(("vitest", line.strip()))
+        return names
+
     def run_suite(self):
         """Run the full suite on the checked out commit. Return (status, detail, log): passed, failed or error."""
         steps = self.suite_steps()
@@ -650,9 +746,15 @@ def is_test_path(path):
                 or "/__tests__/" in "/" + path)
 
 
-def refactor_exempt(runner, unit, say):
-    """A refactor: commit that changes no test file is exempt when the full suite passes on the parent and on
-    the commit. Return True when exempt; otherwise say why and return False (the normal rule then applies)."""
+def removed_tests(before, after):
+    """The tests in before that are not in after, sorted: (kind, name) pairs from Runner.list_tests."""
+    return sorted(before - after)
+
+
+def refactor_exempt(runner, unit, say, kind="refactor"):
+    """A refactor: commit (or a dependency bump) that changes no test file is exempt when the full suite passes on
+    the parent and on the commit and no test was removed. Return True when exempt; otherwise say why and return
+    False (the normal rule then applies)."""
     tests = [c.path for c in unit.changes if is_test_path(c.path)]
     if not tests and not find_tests(runner.repo, unit).empty():
         tests = ["a test inside a source file"]
@@ -660,11 +762,14 @@ def refactor_exempt(runner, unit, say):
         say("   refactor exemption refused: the commit changes test files (" + ", ".join(tests[:5])
             + (" ..." if len(tests) > 5 else "") + "); the normal rule applies")
         return False
-    say("   refactor: running the full suite on the parent and on the commit")
+    say(f"   {kind}: running the full suite on the parent and on the commit")
+    lists = {}
     for label, sha in (("parent", unit.parent), ("commit", unit.sha)):
         try:
             runner.checkout(sha)
             status, detail, log = runner.run_suite()
+            if status == "passed":
+                lists[label] = runner.list_tests()
         except (RuntimeError, GitError) as e:
             say(f"   refactor exemption refused: the suite could not run on the {label} ({e}); the normal rule applies")
             return False
@@ -673,7 +778,12 @@ def refactor_exempt(runner, unit, say):
             tail_log(say, log)
             say(f"   refactor exemption refused: the suite did not pass on the {label}; the normal rule applies")
             return False
-    say(f"   REFACTOR EXEMPT: no test required for {short(unit.sha)} (no test file changed; the suite passes on both sides)")
+    gone = removed_tests(lists["parent"], lists["commit"])
+    if gone:
+        say("   refactor exemption refused: the commit removes tests (" + ", ".join(f"{k} {n}" for k, n in gone[:5])
+            + (" ..." if len(gone) > 5 else "") + "); the normal rule applies")
+        return False
+    say(f"   REFACTOR EXEMPT: no test required for {short(unit.sha)} ({kind}: no test file changed, no test removed; the suite passes on both sides)")
     gha("warning", f"REFACTOR EXEMPT {short(unit.sha)}")
     return True
 
@@ -688,10 +798,16 @@ def test_only_exempt(runner, unit, say):
         say("   test-only exemption refused: " + "; ".join(f"{p} is {w}" for p, w in blockers[:5])
             + (" ..." if len(blockers) > 5 else "") + "; the normal rule applies")
         return False
+    deleted = [c.path for c in unit.changes if c.status == "D"]
+    if deleted:
+        say("   test-only exemption refused: the commit deletes test files (" + ", ".join(deleted[:5])
+            + (" ..." if len(deleted) > 5 else "") + "); the normal rule applies")
+        return False
     say("   test-only: running the full suite on the commit")
     try:
         runner.checkout(unit.sha)
         status, detail, log = runner.run_suite()
+        after = runner.list_tests() if status == "passed" else None
     except (RuntimeError, GitError) as e:
         say(f"   test-only exemption refused: the suite could not run on the commit ({e}); the normal rule applies")
         return False
@@ -700,17 +816,29 @@ def test_only_exempt(runner, unit, say):
         tail_log(say, log)
         say("   test-only exemption refused: the suite did not pass on the commit; the normal rule applies")
         return False
-    say(f"   TEST-ONLY EXEMPT: no failing test required for {short(unit.sha)} (only test files changed; the suite passes on the commit)")
+    try:
+        runner.checkout(unit.parent)
+        gone = removed_tests(runner.list_tests(), after)
+    except (RuntimeError, GitError) as e:
+        say(f"   test-only exemption refused: the tests of the parent could not be listed ({e}); the normal rule applies")
+        return False
+    if gone:
+        say("   test-only exemption refused: the commit removes tests (" + ", ".join(f"{k} {n}" for k, n in gone[:5])
+            + (" ..." if len(gone) > 5 else "") + "); the normal rule applies")
+        return False
+    say(f"   TEST-ONLY EXEMPT: no failing test required for {short(unit.sha)} (only test files changed, no test removed; the suite passes on the commit)")
     gha("warning", f"TEST-ONLY EXEMPT {short(unit.sha)}")
     return True
 
 
-def exemption_candidate(unit):
+def exemption_candidate(repo, unit):
     """True when check_unit would try the full suite for this unit (the plan step installs the tools for it)."""
     subject = unit.message.splitlines()[0] if unit.message.strip() else ""
-    if unit.forced or trailer(unit.message, "Fixes-Test") is not None or FIX_SUBJECT_RE.match(subject):
+    if unit.forced or trailer(unit.message, "Fixes-Test") is not None:
         return False
-    return bool(REFACTOR_SUBJECT_RE.match(subject)) or (bool(unit.changes) and not test_only_blockers(unit.changes))
+    if REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit):
+        return True
+    return not FIX_SUBJECT_RE.match(subject) and bool(unit.changes) and not test_only_blockers(unit.changes)
 
 
 def check_unit(runner, unit, say):
@@ -732,8 +860,10 @@ def check_unit(runner, unit, say):
         say(f"   NO-TEST OPT-OUT: no test required for {short(unit.sha)}. Reason: {reason}")
         gha("warning", f"NO-TEST OPT-OUT {short(unit.sha)}: {reason}")
         return "optout"
-    if REFACTOR_SUBJECT_RE.match(subject) and not unit.forced and fixes_test is None:
-        if refactor_exempt(runner, unit, say):
+    if not unit.forced and fixes_test is None:
+        bump = is_dependency_bump(runner.repo, unit)
+        if (REFACTOR_SUBJECT_RE.match(subject) or bump) and refactor_exempt(
+                runner, unit, say, "dependency bump" if bump and not REFACTOR_SUBJECT_RE.match(subject) else "refactor"):
             return "refactor"
     if not unit.forced and fixes_test is None and not FIX_SUBJECT_RE.match(subject):
         if test_only_exempt(runner, unit, say):
@@ -889,7 +1019,7 @@ def collect_units(repo, args):
         whole = changed_files(repo, merge_base, head_sha) if merge_base != head_sha else []
         # The pull request is squash-merged, so what lands is one commit with the title as its subject. It is
         # checked as one change when the title says fix: or when the whole change touches a code path.
-        if args.pr_title and (FIX_SUBJECT_RE.match(args.pr_title) or guarded_paths(whole)):
+        if args.pr_title and (FIX_SUBJECT_RE.match(args.pr_title) or code_paths(whole)):
             body = ""
             if args.pr_body_file and os.path.isfile(args.pr_body_file):
                 with open(args.pr_body_file, encoding="utf-8") as f:
@@ -901,6 +1031,16 @@ def collect_units(repo, args):
     for sha in args.commit or []:
         add(sha, forced=True)
     return units, considered, base, head
+
+
+def suite_cmd_refused(env):
+    """Why --suite-cmd may not be used here, or None. The flag replaces the suite, so it is for the script's own
+    tests only: it needs FIXTEST_ALLOW_SUITE_CMD=1, and it is refused in CI and in the release gate."""
+    if str(env.get("CI", "")).lower() in ("true", "1") or env.get("GITHUB_ACTIONS") or env.get("SPARKDOWN_RELEASE_GATE"):
+        return "--suite-cmd is refused in CI and in the release gate (the real suite must run)"
+    if env.get("FIXTEST_ALLOW_SUITE_CMD") != "1":
+        return "--suite-cmd is only for the script's own tests; it needs FIXTEST_ALLOW_SUITE_CMD=1 in the environment"
+    return None
 
 
 def main(argv):
@@ -917,14 +1057,19 @@ def main(argv):
     ap.add_argument("--plan", action="store_true", help="list the fix commits and their tests; run nothing")
     ap.add_argument("--workdir", default=os.environ.get("TMPDIR", "/tmp"), help="where the temporary worktree goes")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds per test run")
-    ap.add_argument("--suite-cmd", help="shell command that runs the full suite, for the refactor: exemption "
-                    "(default: scripts/tests/*.sh, vitest in frontend/, cargo test in src-tauri/)")
+    ap.add_argument("--suite-cmd", help="shell command that runs the full suite instead of the default (scripts/tests/*.sh, "
+                    "vitest in frontend/, cargo test in src-tauri/); only for the script's own tests: needs "
+                    "FIXTEST_ALLOW_SUITE_CMD=1 and is refused in CI and in the release gate")
     ap.add_argument("--run-failure-since", default=RUN_FAILURE_SINCE, metavar="SHA",
                     help="fix commits that are not ancestors of SHA need a test that runs and fails on the parent "
                          "(default: the commit the rule came in with; tests use their own)")
     args = ap.parse_args(argv)
     if not (args.range or args.since_last_tag or args.base_ref or args.commit or args.push_before is not None):
         ap.error("give --range, --since-last-tag, --base-ref, --push-before or --commit")
+    if args.suite_cmd:
+        why = suite_cmd_refused(os.environ)
+        if why:
+            ap.error(why)
     repo = git(os.getcwd(), "rev-parse", "--show-toplevel").strip()
 
     def say(msg):
@@ -943,7 +1088,7 @@ def main(argv):
         for u in units:
             is_fix, why, _, reason = classify(u.message, u.changes, u.forced)
             t = find_tests(repo, u)
-            if exemption_candidate(u):
+            if exemption_candidate(repo, u):
                 needs_rust |= os.path.isfile(os.path.join(repo, "src-tauri", "Cargo.toml"))
                 if os.path.isfile(os.path.join(repo, "frontend", "package.json")):
                     node_dirs.add("frontend")
@@ -978,24 +1123,19 @@ def main(argv):
         tail += f", {counts['refactor']} refactor-exempt"
     if counts["testonly"]:
         tail += f", {counts['testonly']} test-only-exempt"
-    if counts["fail"]:
-        say(f"RESULT: FAIL ({tail})")
-        return 1
-    if counts["error"]:
-        say(f"RESULT: ERROR ({tail})")
-        return 2
-    say(f"RESULT: PASS ({tail})")
+    status = 1 if counts["fail"] else (2 if counts["error"] else 0)
+    label = ("PASS", "FAIL", "ERROR")[status]
+    say(f"RESULT: {label} ({tail})")
+    # The exemptions and opt-outs are listed whatever the result: the gate summary reads them from the log.
     for u, r in results:
+        subject = u.message.splitlines()[0] if u.message.strip() else ""
         if r == "optout":
-            subject = u.message.splitlines()[0] if u.message.strip() else ""
             say(f"NO-TEST OPT-OUT {u.sha} {subject} -- Reason: {classify(u.message, u.changes, u.forced)[3]}")
         elif r == "refactor":
-            subject = u.message.splitlines()[0] if u.message.strip() else ""
             say(f"REFACTOR EXEMPT {u.sha} {subject} -- the suite passes on the parent and on the commit")
         elif r == "testonly":
-            subject = u.message.splitlines()[0] if u.message.strip() else ""
             say(f"TEST-ONLY EXEMPT {u.sha} {subject} -- only test files changed and the suite passes on the commit")
-    return 0
+    return status
 
 
 if __name__ == "__main__":

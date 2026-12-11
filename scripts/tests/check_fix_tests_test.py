@@ -47,11 +47,33 @@ class ClassifyTest(unittest.TestCase):
         for subject in ("chore: x", "feat(release): x (#1)", "docs: x", "refactor: x", "Handle a thing", "test: x", "ci: x"):
             for path in ("scripts/a.py", "scripts/tests/t.sh", "src-tauri/src/a.rs", "frontend/src/a.ts", ".github/workflows/w.yml"):
                 self.assertTrue(cft.classify(subject, [C(path)])[0], (subject, path))
-            for path in ("docs/a.md", "scripts/README.md", "website/index.html", "frontend/package.json", "e2e/a.py",
-                         ".github/CODEOWNERS", "src-tauri/Cargo.toml", "src-tauri/tests/a.rs"):
+            for path in ("docs/a.md", "scripts/README.md", "CHANGELOG.md", "website/whats-new/0.5.0.html", "website/whats-new/index.md"):
                 self.assertFalse(cft.classify(subject, [C(path)])[0], (subject, path))
         why = cft.classify("feat: x", [C("docs/a.md"), C("scripts/a.py"), C("scripts/b.py")])[1]
         self.assertEqual(why, "changes scripts/a.py, scripts/b.py")
+
+    CODE_PATHS = (
+        "src-tauri/Cargo.toml", "src-tauri/Cargo.lock", "src-tauri/tauri.conf.json", "src-tauri/capabilities/default.json",
+        "src-tauri/build.rs", "frontend/package.json", "frontend/package-lock.json", "frontend/vite.config.ts",
+        "frontend/tsconfig.json", "frontend/index.html", "e2e/lib/x.py", "worker/src/index.ts", "packaging/aur/PKGBUILD",
+        ".github/CODEOWNERS", ".github/dependabot.yml", "src-tauri/resources/a.json", "website/index.html", "LICENSE",
+        "docs/release-ledger.tsv", "src-tauri/tests/a.rs", "assets/source-art/icon.svg", ".cursor/rules/a.mdc")
+
+    def test_every_path_is_code_except_markdown_and_whats_new(self):
+        C = cft.Change
+        for path in self.CODE_PATHS:
+            self.assertEqual(cft.code_paths([C(path)]), [path], path)
+            self.assertTrue(cft.classify("chore: x", [C(path)])[0], path)
+        for path in ("a.md", "docs/a.md", "docs/sub/b.md", "frontend/README.md", "website/whats-new/0.5.0.html"):
+            self.assertEqual(cft.code_paths([C(path)]), [], path)
+            self.assertFalse(cft.classify("chore: x", [C(path)])[0], path)
+        self.assertEqual(cft.classify("chore: x", [C("docs/a.md"), C("website/index.html")])[1], "changes website/index.html")
+
+    def test_the_no_test_reason_allowlist_is_the_same_list(self):
+        for path in self.CODE_PATHS + ("docs/link.md", "docs/a\tb.md"):
+            for special in (False, True):
+                c = cft.Change(path, "M", special)
+                self.assertEqual(cft.code_paths([c]) != [], bool(cft.classify("chore: x", [c])[0]), (path, special))
 
     def test_symlinks_and_control_characters_are_code(self):
         C = cft.Change
@@ -246,6 +268,11 @@ class VerdictTest(unittest.TestCase):
 
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
            GIT_COMMITTER_EMAIL="t@example.com", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+# The script under test runs outside CI and the gate, with the test-only switch for --suite-cmd on. The tests that
+# check the refusals set these back.
+for _name in ("CI", "GITHUB_ACTIONS", "SPARKDOWN_RELEASE_GATE"):
+    ENV.pop(_name, None)
+ENV["FIXTEST_ALLOW_SUITE_CMD"] = "1"
 
 
 class Repo:
@@ -601,13 +628,25 @@ class ShellRepoTest(unittest.TestCase):
         self.assertIn("no text", out)
 
     def test_commits_that_change_no_code_path_are_not_checked(self):
-        for path in ("notes.txt", "docs/a.md", "docs/my notes.md", "scripts/README.md", "website/index.html", "e2e/lib/x.py",
-                     "frontend/package.json", ".github/CODEOWNERS", "src-tauri/Cargo.toml", "packaging/a.sh"):
+        for path in ("docs/a.md", "docs/my notes.md", "scripts/README.md", "CHANGELOG.md", "website/whats-new/0.5.0.html",
+                     "website/whats-new/notes.md"):
             self.r.write(path, "x\n")
             self.r.commit("chore: change " + path)
         code, out = self.run_range()
         self.assertEqual(code, 0, out)
         self.assertIn("no commits to check", out)
+
+    def test_a_chore_commit_without_a_test_fails_for_every_path_that_was_not_guarded_before(self):
+        paths = [p for p in ClassifyTest.CODE_PATHS if not p.startswith('src-tauri/tests/')]  # a test-only path is exempt
+        for path in paths:
+            self.r.write(path, "x\n")
+            self.r.commit("chore: change " + path)
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"RESULT: FAIL (0 passed, {len(paths)} failed", out)
+        self.assertEqual(out.count("adds or changes no test"), len(paths), out)
+        for path in paths:
+            self.assertIn("chore: change " + path, out)
 
     def test_commit_flag_checks_an_unlabelled_commit(self):
         sha = self.fix(message="Leading zeros are accepted now", test=False)
@@ -872,9 +911,224 @@ class PushRangeTest(unittest.TestCase):
         self.assertIn("feat(release): tidy add (#9)", out)
 
 
+class DependencyBumpTest(unittest.TestCase):
+    """A dependency bump (lockfiles, and manifests that differ only in versions) goes through the refactor exemption
+    whatever its subject says; anything else in a manifest needs a test."""
+
+    PKG = ('{"name": "pkg", "version": "1.0.0", "scripts": {"test": "vitest"},\n'
+           ' "dependencies": {"left-pad": "^1.0.0"}, "devDependencies": {"vitest": "~1.2.3"}}\n')
+    TOML = ('[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nserde = "1.0.100"\n'
+            'tokio = { version = "1.2", features = ["rt"] }\n\n[dev-dependencies]\ntempfile = "3.1"\n')
+    SUITE = "exit 0"
+
+    def setUp(self):
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.r.write("pkg/package.json", self.PKG)
+        self.r.write("pkg/package-lock.json", '{"lockfileVersion": 3, "packages": {"": {}}}\n')
+        self.r.write("crate/Cargo.toml", self.TOML)
+        self.r.write("crate/Cargo.lock", "version = 3\n")
+        self.r.write("crate/src/lib.rs", "pub fn f() {}\n")
+        self.base = self.r.commit("base")
+
+    def run_range(self, *extra, suite=None):
+        return self.r.check("--range", f"{self.base}..HEAD", "--suite-cmd", suite or self.SUITE, *extra)
+
+    def bump(self, message="chore(deps): bump dependencies", pkg=None, toml=None, lock=True, extra=None):
+        if pkg:
+            self.r.write("pkg/package.json", pkg)
+        if toml:
+            self.r.write("crate/Cargo.toml", toml)
+        if lock:
+            self.r.write("pkg/package-lock.json", '{"lockfileVersion": 3, "packages": {"": {}, "node_modules/x": {"version": "2.0.0"}}}\n')
+            self.r.write("crate/Cargo.lock", 'version = 3\n\n[[package]]\nname = "serde"\nversion = "1.0.200"\n')
+        for path, text in (extra or {}).items():
+            self.r.write(path, text)
+        return self.r.commit(message)
+
+    def assert_exempt(self, out):
+        self.assertIn("REFACTOR EXEMPT: no test required", out)
+        self.assertIn("dependency bump: running the full suite", out)
+        self.assertIn("1 refactor-exempt", out)
+
+    def test_pure_version_bumps_and_lockfiles_pass_through_the_refactor_exemption(self):
+        sha = self.bump(pkg=self.PKG.replace("^1.0.0", "^1.4.0").replace("~1.2.3", "~1.3.0").replace('"1.0.0"', '"1.0.1"'),
+                        toml=self.TOML.replace("1.0.100", "1.0.200").replace('version = "1.2"', 'version = "1.3"').replace("3.1", "3.2"))
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out)
+        self.assertEqual(out.splitlines()[-1], f"REFACTOR EXEMPT {sha} chore(deps): bump dependencies -- the suite passes on the parent and on the commit")
+
+    def test_a_lockfile_only_commit_is_a_dependency_bump(self):
+        self.bump()
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out)
+
+    def test_any_subject_but_a_trailer_gets_the_dependency_bump_path(self):
+        for message in ("build(deps): bump serde", "fix(deps): bump left-pad", "Bump the lockfile", "feat: newer serde"):
+            with self.subTest(message):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.bump(message, toml=self.TOML.replace("1.0.100", "1.0.200"))
+                code, out = self.run_range()
+                self.assertEqual(code, 0, out)
+                self.assertIn("1 refactor-exempt", out)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.bump("fix(deps): bump left-pad\n\nFixes-Test: whatever")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("dependency bump", out)
+
+    def assert_needs_a_test(self, **kw):
+        self.bump(**kw)
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("adds or changes no test", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+        return out
+
+    def test_a_manifest_change_that_is_more_than_a_version_needs_a_test(self):
+        for label, kw in (
+            ("a new dependency", {"pkg": self.PKG.replace('"left-pad": "^1.0.0"', '"left-pad": "^1.0.0", "evil": "^1.0.0"')}),
+            ("a script", {"pkg": self.PKG.replace('"vitest"}', '"vitest run --coverage"}')}),
+            ("a version turned into a git source", {"pkg": self.PKG.replace('"^1.0.0"', '"git+https://example.com/x.git"')}),
+            ("a package name", {"pkg": self.PKG.replace('"name": "pkg"', '"name": "other"')}),
+            ("a Cargo feature", {"toml": self.TOML.replace('["rt"]', '["rt", "fs"]')}),
+            ("a Cargo dependency removed", {"toml": self.TOML.replace('tempfile = "3.1"\n', "")}),
+            ("a Cargo path source", {"toml": self.TOML.replace('serde = "1.0.100"', 'serde = { path = "../serde" }')}),
+            ("a Cargo edition", {"toml": self.TOML.replace("2021", "2024")}),
+            ("an unreadable manifest", {"pkg": "{not json"}),
+        ):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.assert_needs_a_test(**kw)
+
+    def test_a_bump_that_touches_anything_else_needs_a_test(self):
+        self.assert_needs_a_test(toml=self.TOML.replace("1.0.100", "1.0.200"), extra={"crate/src/lib.rs": "pub fn f() {} // x\n"})
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.assert_needs_a_test(extra={"pkg/new-package.json": "{}\n"})
+
+    def test_a_bump_is_refused_when_the_suite_fails(self):
+        self.bump()
+        code, out = self.run_range(suite="exit 1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("refactor exemption refused: the suite did not pass on the parent", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_a_bump_is_refused_when_a_test_file_changed(self):
+        self.bump(extra={"scripts/tests/t_new.sh": "exit 0\n"})
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_masked_manifests_differ_only_in_versions(self):
+        m = cft.mask_versions
+        self.assertEqual(m("package.json", self.PKG), m("package.json", self.PKG.replace("^1.0.0", ">=2 <3").replace('"1.0.0"', '"3.0.0-beta.1"')))
+        self.assertNotEqual(m("package.json", self.PKG), m("package.json", self.PKG.replace("^1.0.0", "file:../x")))
+        self.assertEqual(m("Cargo.toml", self.TOML), m("Cargo.toml", self.TOML.replace("1.0.100", "=1.0.101").replace("0.1.0", "0.2.0")))
+        self.assertNotEqual(m("Cargo.toml", self.TOML), m("Cargo.toml", self.TOML.replace("1.0.100", "git")))
+        self.assertIsNone(m("Cargo.toml", "[x"))
+        self.assertIsNone(m("package.json", "[1]"))
+
+    def test_the_plan_installs_the_tools_for_a_bump(self):
+        self.r.write("frontend/package.json", self.PKG)
+        self.r.write("frontend/package-lock.json", "{}\n")
+        self.base = self.r.commit("base 2")
+        self.r.write("frontend/package.json", self.PKG.replace("^1.0.0", "^1.1.0"))
+        self.r.write("frontend/package-lock.json", '{"a": 1}\n')
+        self.r.commit("chore(deps): bump left-pad")
+        out_file = os.path.join(self.r.work, "gha-output")
+        code, out = self.r.check("--range", f"{self.base}..HEAD", "--plan", env={"GITHUB_OUTPUT": out_file})
+        self.assertEqual(code, 0, out)
+        with open(out_file) as f:
+            self.assertIn("node_dirs=frontend", f.read())
+
+
+class SuiteCmdTest(unittest.TestCase):
+    """--suite-cmd replaces the suite, so it needs the test-only switch and is refused in CI and in the release gate."""
+
+    def setUp(self):
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.r.write("scripts/lib.sh", 'add() { echo $(( $1 + $2 )); }\n')
+        self.r.write("scripts/tests/t_add.sh", '. scripts/lib.sh\n[ "$(add 1 2)" = 3 ] || exit 1\n')
+        self.base = self.r.commit("base")
+        self.r.write("scripts/lib.sh", 'add() { echo $(( $1 + $2 )); } # tidy\n')
+        self.r.commit("refactor: tidy add")
+
+    def run_with(self, env):
+        return self.r.check("--range", f"{self.base}..HEAD", "--suite-cmd", "true", env=env)
+
+    def test_it_works_with_the_test_only_switch(self):
+        code, out = self.run_with({})
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+
+    def test_it_is_refused_without_the_switch(self):
+        for value in ("", "0", "yes"):
+            code, out = self.run_with({"FIXTEST_ALLOW_SUITE_CMD": value})
+            self.assertEqual(code, 2, out)
+            self.assertIn("--suite-cmd is only for the script's own tests; it needs FIXTEST_ALLOW_SUITE_CMD=1", out)
+            self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_it_is_refused_in_ci_and_in_the_release_gate_even_with_the_switch(self):
+        for env in ({"CI": "true"}, {"CI": "TRUE"}, {"CI": "1"}, {"GITHUB_ACTIONS": "true"}, {"SPARKDOWN_RELEASE_GATE": "1"}):
+            code, out = self.run_with(dict(env, FIXTEST_ALLOW_SUITE_CMD="1"))
+            self.assertEqual(code, 2, (env, out))
+            self.assertIn("--suite-cmd is refused in CI and in the release gate", out)
+            self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_the_default_suite_still_runs_in_ci(self):
+        code, out = self.r.check("--range", f"{self.base}..HEAD", env={"CI": "true", "GITHUB_ACTIONS": "true", "FIXTEST_ALLOW_SUITE_CMD": ""})
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+
+    def test_the_decision(self):
+        refused = cft.suite_cmd_refused
+        self.assertIsNone(refused({"FIXTEST_ALLOW_SUITE_CMD": "1"}))
+        self.assertIn("needs FIXTEST_ALLOW_SUITE_CMD=1", refused({}))
+        self.assertIn("refused in CI", refused({"FIXTEST_ALLOW_SUITE_CMD": "1", "CI": "true"}))
+        self.assertIsNone(refused({"FIXTEST_ALLOW_SUITE_CMD": "1", "CI": "false"}))
+
+
+class ExemptionLinesOnFailureTest(unittest.TestCase):
+    """The exemption lines are printed whatever the result, so the gate summary lists them from a failed run too."""
+
+    def setUp(self):
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.r.write("scripts/lib.sh", 'add() { echo $(( $1 + $2 )); }\n')
+        self.r.write("scripts/tests/t_add.sh", '. scripts/lib.sh\n[ "$(add 1 2)" = 3 ] || exit 1\n')
+        self.base = self.r.commit("base")
+
+    def test_refactor_and_test_only_lines_are_printed_when_another_commit_fails(self):
+        self.r.write("scripts/lib.sh", 'add() { echo $(( $1 + $2 )); } # tidy\n')
+        refactor = self.r.commit("refactor: tidy add")
+        self.r.write("scripts/tests/t_more.sh", '. scripts/lib.sh\n[ "$(add 2 2)" = 4 ] || exit 1\n')
+        testonly = self.r.commit("test: more cases for add")
+        self.r.write("scripts/lib.sh", 'add() { echo $(( $1 + $2 )); } # more\n')
+        self.r.commit("feat: change add without a test")
+        code, out = self.r.check("--range", f"{self.base}..HEAD")
+        self.assertEqual(code, 1, out)
+        lines = out.splitlines()
+        self.assertIn("RESULT: FAIL (0 passed, 1 failed, 0 without a verdict, 0 opted out, 1 refactor-exempt, 1 test-only-exempt)", lines)
+        self.assertEqual(lines[-2], f"REFACTOR EXEMPT {refactor} refactor: tidy add -- the suite passes on the parent and on the commit")
+        self.assertEqual(lines[-1], f"TEST-ONLY EXEMPT {testonly} test: more cases for add -- only test files changed and the suite passes on the commit")
+
+    def test_the_lines_are_printed_when_the_run_has_no_verdict(self):
+        self.r.write("scripts/lib.sh", 'add() { echo $(( $1 + $2 )); } # tidy\n')
+        refactor = self.r.commit("refactor: tidy add")
+        self.r.write("scripts/tests/t_bad.py", "import sys\nsys.exit(3)\n")
+        self.r.write("scripts/lib.sh", 'add() { echo $(( $1 + $2 )); } # more\n')
+        self.r.commit("fix: change add")
+        code, out = self.r.check("--range", f"{self.base}..HEAD")
+        self.assertNotEqual(code, 0, out)
+        self.assertIn(f"REFACTOR EXEMPT {refactor} ", out.splitlines()[-1])
+
+
 CRATE_FILES = {
     "src-tauri/Cargo.toml": '[package]\nname = "tiny"\nversion = "0.1.0"\nedition = "2021"\n',
-    "frontend/package.json": '{"name": "tiny-frontend", "private": true, "type": "module"}\n',
+    "frontend/package.json": '{"name": "tiny-frontend", "private": true, "type": "module", "version": "0.0.1"}\n',
     "scripts/tests/ok.sh": "exit 0\n",
     ".gitignore": "node_modules\ntarget\n",
 }
@@ -886,13 +1140,20 @@ class DefaultSuiteEndToEndTest(unittest.TestCase):
     npm ci) and cargo; FIXTEST_REQUIRE_TOOLS=1 makes a missing tool a failure."""
 
     @staticmethod
-    def rs(body):
+    def rs(body, more=True):
+        """The crate: add() with an inline test, and a second inline test unless more is False."""
         return ("pub fn add(a: i32, b: i32) -> i32 { %s }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n"
-                "    #[test]\n    fn adds() { assert_eq!(add(1, 2), 3); }\n}\n") % body
+                "    #[test]\n    fn adds() { assert_eq!(add(1, 2), 3); }\n%s}\n") % (
+                    body, "\n    #[test]\n    fn adds_more() { assert_eq!(add(2, 2), 4); }\n" if more else "")
 
     @staticmethod
-    def ts(body):
-        return "export const add = (a: number, b: number): number => %s;\n" % body
+    def ts(body, inline=True):
+        """add() with an in-source vitest test (includeSource in vitest.config.ts), unless inline is False."""
+        return ("export const add = (a: number, b: number): number => %s;\n" % body) + (
+            "\nif (import.meta.vitest) {\n  const { test, expect } = import.meta.vitest;\n"
+            "  test('inline adds', () => expect(add(1, 2)).toBe(3));\n}\n" if inline else "")
+
+    VITEST_CONFIG = "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { includeSource: ['src/**/*.ts'] } });\n"
 
     TS_TEST = "import { expect, test } from 'vitest';\nimport { add } from './add';\ntest('adds', () => expect(add(1, 2)).toBe(3));\n"
 
@@ -909,6 +1170,7 @@ class DefaultSuiteEndToEndTest(unittest.TestCase):
         self.r.write("src-tauri/src/lib.rs", self.rs("a + b"))
         self.r.write("frontend/src/add.ts", self.ts("a + b"))
         self.r.write("frontend/src/add.test.ts", self.TS_TEST)
+        self.r.write("frontend/vitest.config.ts", self.VITEST_CONFIG)
         subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=os.path.join(self.r.dir, "src-tauri"), check=True,
                        capture_output=True, env=dict(os.environ, CARGO_TARGET_DIR=self.target))
         os.symlink(nm, os.path.join(self.r.dir, "frontend", "node_modules"))
@@ -957,6 +1219,63 @@ class DefaultSuiteEndToEndTest(unittest.TestCase):
         self.assertIn("refactor exemption refused: the commit changes test files (frontend/src/add.test.ts)", out)
         self.assertNotIn("suite on the parent", out)
         self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_rejected_when_an_inline_rust_test_was_removed(self):
+        # The suite passes on both sides and no test file changed: only the test list shows the test is gone.
+        self.r.write("src-tauri/src/lib.rs", self.rs("a + b", more=False))
+        self.r.commit("refactor: drop a test")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("suite on the commit", out)
+        self.assertNotIn("FAILED (", out)
+        self.assertIn("refactor exemption refused: the commit removes tests (rust unittests src/lib.rs: tests::adds_more)", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_rejected_when_an_in_source_vitest_test_was_removed(self):
+        self.r.write("frontend/src/add.ts", self.ts("b + a", inline=False))
+        self.r.commit("refactor: drop a test")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("refactor exemption refused: the commit removes tests (vitest src/add.ts > inline adds)", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_rejected_when_a_vitest_test_file_was_deleted(self):
+        self.r.sh("git", "rm", "-q", "frontend/src/add.test.ts")
+        self.r.commit("refactor: drop a test file")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("refactor exemption refused: the commit changes test files (frontend/src/add.test.ts)", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_a_test_only_commit_is_rejected_when_it_removes_a_test(self):
+        two = self.TS_TEST + "test('adds twice', () => expect(add(2, 2)).toBe(4));\n"
+        self.r.write("frontend/src/more.test.ts", two)
+        added = self.r.commit("test: two more vitest cases")
+        self.r.write("frontend/src/more.test.ts", self.TS_TEST)
+        self.r.commit("test: drop a vitest case")
+        code, out = self.r.check("--range", f"{added}..HEAD", env={"CARGO_TARGET_DIR": self.target})
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: the commit removes tests (vitest src/more.test.ts > adds twice)", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+
+    def test_a_test_only_commit_is_rejected_when_it_deletes_a_test_file(self):
+        self.r.sh("git", "rm", "-q", "frontend/src/add.test.ts")
+        self.r.commit("test: drop a test file")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: the commit deletes test files (frontend/src/add.test.ts)", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+
+    def test_a_dependency_bump_passes_through_all_three_suite_steps(self):
+        with open(os.path.join(self.r.dir, "src-tauri", "Cargo.lock"), "a") as f:
+            f.write("# bumped\n")
+        self.r.write("frontend/package.json", '{"name": "tiny-frontend", "private": true, "type": "module", "version": "0.0.2"}\n')
+        sha = self.r.commit("chore(deps): bump the versions")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("dependency bump: running the full suite", out)
+        self.assertIn(f"suite on the commit {sha[:9]}: PASSED (3 step(s))", out)
+        self.assertIn("1 refactor-exempt", out)
 
     def test_a_test_only_commit_passes_through_all_three_suite_steps(self):
         self.r.write("frontend/src/more.test.ts", self.TS_TEST.replace("'adds'", "'adds again'"))
