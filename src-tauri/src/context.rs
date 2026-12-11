@@ -1696,6 +1696,7 @@ mod tests {
     fn purge_of_stuck_dirs_costs_about_one_budget() {
         let stuck = StuckDirs::new("purge-budget", 3);
         if !stuck.is_enforced() {
+            eprintln!("SKIP purge_of_stuck_dirs_costs_about_one_budget: the read-only dir can be removed, so permissions are not enforced (running as root)");
             return;
         }
         let started = std::time::Instant::now();
@@ -1715,6 +1716,7 @@ mod tests {
     fn purge_still_removes_free_dirs_after_the_budget_is_spent() {
         let stuck = StuckDirs::new("purge-free", 3);
         if !stuck.is_enforced() {
+            eprintln!("SKIP purge_still_removes_free_dirs_after_the_budget_is_spent: the read-only dir can be removed, so permissions are not enforced (running as root)");
             return;
         }
         let free: Vec<PathBuf> = (0..6)
@@ -1737,7 +1739,8 @@ mod tests {
             .map(|i| DeniedDir::new(&format!("release-budget-{i}")))
             .collect();
         if std::fs::remove_dir_all(&stuck[0].dir).is_ok() {
-            return; // permissions are not enforced (running as root)
+            eprintln!("SKIP release_window_of_stuck_dirs_costs_about_one_budget: the read-only dir can be removed, so permissions are not enforced (running as root)");
+            return;
         }
         let label = format!("w-stuck-{}", std::process::id());
         for d in &stuck {
