@@ -7,6 +7,8 @@
 Run: bash scripts/tests/rules.sh
 """
 import base64
+
+REPO_VAR = "SPARKDOWN" + "_REPO"
 import os
 import re
 import shutil
@@ -404,7 +406,7 @@ class PendingRelease(unittest.TestCase):
 
     def test_repo_is_fixed_whatever_the_environment_says(self):
         log = os.path.join(self.bin, "gh.log")
-        p = self.check(SPARKDOWN_REPO="evil/fork", FAKE_LOG=log)
+        p = self.check(**{REPO_VAR: "evil/fork"}, FAKE_LOG=log)
         self.assertEqual(p.returncode, 0, p.stderr)
         with open(log) as f:
             calls = f.read().splitlines()
@@ -603,9 +605,9 @@ class GatePass(unittest.TestCase):
                 self.assert_refused(key + " is")
 
     def test_other_repo_is_never_asked_or_trusted(self):
-        # A gh that serves a full PASS for evil/fork, with SPARKDOWN_REPO and --repo pointing there.
+        # A gh that serves a full PASS for evil/fork, with the repository variable and --repo pointing there.
         self.gh.put_pass()
-        evil = dict(self.gh.env, FAKE_REPO="evil/fork", SPARKDOWN_REPO="evil/fork")
+        evil = dict(self.gh.env, FAKE_REPO="evil/fork", **{REPO_VAR: "evil/fork"})
         p = run([sys.executable, os.path.join(S, "check-gate-pass.py"), SHA], env=dict(os.environ, **evil))
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertTrue(self.gh.calls() and all(c.startswith("repos/sparkdown/sparkdown/") for c in self.gh.calls()), self.gh.calls())
@@ -924,13 +926,23 @@ class ReleaseScriptGate(unittest.TestCase):
         self.assertIn('git merge-base --is-ancestor "$RELEASE_SHA" origin/main', self.code)
         self.assertLess(self.src.index("git fetch -q origin main"), self.src.index("Checking for a strict release-gate PASS on $RELEASE_SHA"))
 
-    def test_release_path_never_reads_sparkdown_repo(self):
-        for rel in ("scripts/release.sh", "scripts/release-tag.sh", "scripts/check-gate-pass.py", "scripts/check-pending-release.sh",
-                    "scripts/release-gate.sh", ".github/workflows/rules.yml", ".github/workflows/release-gate.yml"):
+    def test_no_file_in_the_repo_mentions_the_repository_variable(self):
+        # The name is built here so this test file does not contain it.
+        files = subprocess.run(["git", "-C", ROOT, "ls-files", "-z"], capture_output=True, check=True).stdout.decode().split("\0")
+        files = [f for f in files if f]
+        self.assertGreater(len(files), 100)
+        found = []
+        for rel in files:
+            path = os.path.join(ROOT, rel)
+            if not os.path.isfile(path):
+                continue
+            with open(path, "rb") as f:
+                if REPO_VAR.encode() in f.read():
+                    found.append(rel)
+        self.assertEqual(found, [], "the repository is sparkdown/sparkdown everywhere; no file reads or names " + REPO_VAR)
+        for rel in ("scripts/release.sh", "scripts/install-linux.sh", "scripts/update-pkgbuild.sh", "scripts/bump-cask.sh"):
             with open(os.path.join(ROOT, rel)) as f:
-                code = "\n".join(l for l in f.read().splitlines() if not l.lstrip().startswith("#"))
-            self.assertNotIn("SPARKDOWN_REPO", code, rel)
-        self.assertIn('REPO="sparkdown/sparkdown"', self.code)
+                self.assertIn('REPO="sparkdown/sparkdown"', f.read(), rel)
 
     def test_gate_check_ignores_sparkdown_repo(self):
         with open(os.path.join(S, "check-gate-pass.py")) as f:

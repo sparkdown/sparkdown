@@ -16,7 +16,7 @@ cd "$(dirname "$0")/.."
 
 VERSION="${1:?usage: update-pkgbuild.sh <version> [path-to-deb]}"
 DEB="${2:-}"
-REPO="${SPARKDOWN_REPO:-sparkdown/sparkdown}"
+REPO="sparkdown/sparkdown"
 PKGBUILD="packaging/aur/sparkdown-bin/PKGBUILD"
 
 if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

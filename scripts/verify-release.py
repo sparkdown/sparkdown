@@ -31,7 +31,7 @@ whole check (hashes are cached) until it passes or the time is up.
 Platforms for --optional: macos, linux, windows. An optional platform may be
 missing from the release and from latest.json; if present it is still checked.
 
-Environment (all optional): SPARKDOWN_REPO, SPARKDOWN_TAP, SPARKDOWN_SITE,
+Environment (all optional): SPARKDOWN_TAP, SPARKDOWN_SITE,
 GITHUB_API_URL, SPARKDOWN_WEB_URL, SPARKDOWN_PUBKEY, GITHUB_TOKEN or GH_TOKEN
 (only sent to the API host), SPARKDOWN_ALLOW_HTTP=1 (local test servers).
 Standard library only.
@@ -53,7 +53,7 @@ import urllib.request
 sys.dont_write_bytecode = True  # keep scripts/ free of cache files
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-REPO = os.environ.get("SPARKDOWN_REPO", "sparkdown/sparkdown")
+REPO = "sparkdown/sparkdown"
 TAP = os.environ.get("SPARKDOWN_TAP", "sparkdown/homebrew-tap")
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 WEB = os.environ.get("SPARKDOWN_WEB_URL", "https://github.com").rstrip("/")

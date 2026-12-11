@@ -14,7 +14,7 @@ set -euo pipefail
 
 VERSION="${1:?usage: bump-cask.sh <version> [--direct]}"
 MODE="${2:-pr}"
-REPO="${SPARKDOWN_REPO:-sparkdown/sparkdown}"
+REPO="sparkdown/sparkdown"
 TAP="${SPARKDOWN_TAP:-sparkdown/homebrew-tap}"
 CASK="Casks/sparkdown.rb"
 ASSET="SparkDown_${VERSION}_aarch64.dmg"
