@@ -716,16 +716,23 @@ class Runner:
             yield
         finally:
             self.install_dirs = set()
+            # Drop every install for this block (including lockfiles the suite never links, e.g. worker/).
+            for pkg in list(self.installed):
+                dst = os.path.join(self.wt, pkg, "node_modules")
+                shutil.rmtree(dst, ignore_errors=True)
+                del self.installed[pkg]
 
     def link_node_modules(self, pkg):
         dst = os.path.join(self.wt, pkg, "node_modules")
         if pkg in self.install_dirs:
             self.install_node_modules(pkg, dst)
             return
-        if pkg in self.installed:
-            # Packages installed for a bump must not reach the next commit: back to the checkout's node_modules.
+        # An install for a bump (or a failed npm ci that left a real directory) must not reach the next commit.
+        if pkg in self.installed or (os.path.isdir(dst) and not os.path.islink(dst)):
             shutil.rmtree(dst, ignore_errors=True)
-            del self.installed[pkg]
+            self.installed.pop(pkg, None)
+            if os.path.isdir(dst) and not os.path.islink(dst):
+                raise RuntimeError(f"could not remove {os.path.join(pkg, 'node_modules')} after an install")
         src = os.path.join(self.repo, pkg, "node_modules")
         if not os.path.isdir(src):
             raise RuntimeError(f"{os.path.join(pkg, 'node_modules')} is missing; run npm ci there first")
@@ -740,9 +747,13 @@ class Runner:
             os.unlink(dst)
         elif os.path.isdir(dst):
             shutil.rmtree(dst, ignore_errors=True)
+            if os.path.isdir(dst):
+                raise RuntimeError(f"could not remove {os.path.join(pkg, 'node_modules')} before npm ci")
         self.installed.pop(pkg, None)
         code, _, log = self.run(["npm", "ci", "--no-audit", "--no-fund"], os.path.join(self.wt, pkg))
         if code != 0:
+            if os.path.isdir(dst) and not os.path.islink(dst):
+                shutil.rmtree(dst, ignore_errors=True)
             raise RuntimeError(f"npm ci failed in {pkg or '.'} for {short(self.head) if self.head else 'the checkout'} (exit {code}) [{log}]")
         self.installed[pkg] = self.head
 
@@ -766,6 +777,9 @@ class Runner:
         """[(name, argv, cwd, env)] for the full suite on the checked out commit."""
         if self.suite_cmd:
             return [("suite", ["bash", "-c", self.suite_cmd], self.wt, {})]
+        # Every bumped lockfile gets npm ci here (not only frontend): an uninstallable lockfile refuses the exemption.
+        for pkg in sorted(self.install_dirs):
+            self.link_node_modules(pkg)
         steps = []
         scripts = os.path.join(self.wt, "scripts", "tests")
         if os.path.isdir(scripts):
@@ -935,9 +949,11 @@ def refactor_exempt(runner, unit, say, kind="refactor"):
     say(f"   {kind}: running the full suite on the parent and on the commit")
     lists = {}
     # A change to an npm lockfile is tested against what that lockfile installs: npm ci in the worktree on each side.
+    # With --suite-cmd the replacement suite installs nothing (list_tests must not npm ci either).
+    install_dirs = [] if runner.suite_cmd else npm_lock_dirs(unit.changes)
     for label, sha in (("parent", unit.parent), ("commit", unit.sha)):
         try:
-            with runner.installing(npm_lock_dirs(unit.changes)):
+            with runner.installing(install_dirs):
                 runner.checkout(sha)
                 status, detail, log = runner.run_suite()
                 if status == "passed":
