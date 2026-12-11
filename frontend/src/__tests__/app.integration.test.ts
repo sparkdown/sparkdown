@@ -4004,19 +4004,40 @@ describe('App integration', () => {
         const list = $('changes-list');
         expect(document.activeElement).toBe(list);
 
-        key(list, ' ');
-        await vi.waitFor(() => expect(activeTitle()).toBe('b.ts'));
-        expect($('changes-badge').textContent).toBe('1');
-        // Reviewed files sort after the pending ones and dim.
-        expect(rows()).toEqual([
-          { path: 'src/b.ts', reviewed: false, current: true },
-          { path: 'a.md', reviewed: true, current: false },
-        ]);
-        // j/k preview tabs: a.md's tab was replaced, not kept.
-        expect(tabTitles()).toEqual(['b.ts']);
-        expect(Object.values(reviewStore).length).toBe(0); // save is debounced
-        await new Promise((r) => setTimeout(r, 300));
-        expect(Object.values(reviewStore)[0]).toEqual({ 'a.md': 'modified:fp' });
+        // The review marks save is debounced by 250 ms (ReviewState). Drive that
+        // clock with fake timers so the checks below do not race it.
+        const reviewClock = reviewStore as typeof reviewStore & {
+          holdSaveClock?: () => void;
+          advanceSaveClock?: (ms: number) => Promise<void>;
+          releaseSaveClock?: () => void;
+        };
+        reviewClock.holdSaveClock?.();
+        try {
+          key(list, ' ');
+          await vi.waitFor(() => expect(activeTitle()).toBe('b.ts'));
+          expect($('changes-badge').textContent).toBe('1');
+          // Reviewed files sort after the pending ones and dim.
+          expect(rows()).toEqual([
+            { path: 'src/b.ts', reviewed: false, current: true },
+            { path: 'a.md', reviewed: true, current: false },
+          ]);
+          // j/k preview tabs: a.md's tab was replaced, not kept.
+          expect(tabTitles()).toEqual(['b.ts']);
+          // Real time that a slow or busy machine can spend between the key
+          // press and the check below. With the save clock held it does not
+          // move the 250 ms debounce.
+          const waitedFrom = Date.now();
+          await new Promise<void>((resolve) => {
+            const tick = () => (Date.now() - waitedFrom >= 300 ? resolve() : (globalThis as unknown as { setImmediate: (f: () => void) => void }).setImmediate(tick));
+            tick();
+          });
+          expect(Object.values(reviewStore).length).toBe(0); // save is debounced
+          if (reviewClock.advanceSaveClock) await reviewClock.advanceSaveClock(300);
+          else await new Promise((r) => setTimeout(r, 300));
+          expect(Object.values(reviewStore)[0]).toEqual({ 'a.md': 'modified:fp' });
+        } finally {
+          reviewClock.releaseSaveClock?.();
+        }
 
         // The header button toggles the active file.
         $('diff-review').click();
