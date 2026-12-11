@@ -1228,6 +1228,22 @@ echo "npx $* in $PWD" >> "$FAKE_LOG"
         self.assertEqual(len(installs), 1, installs)
         self.assertTrue(installs[0].endswith(os.path.join("wt", "worker")), installs)
 
+    def test_a_moved_lockfile_is_installed_on_each_side_where_it_exists(self):
+        # git diff --no-renames sees a move as a delete plus an add; both dirs must be installed, each on the side
+        # that still has the lockfile. Drop frontend/package.json so the suite does not run vitest after the move.
+        self.r.write("worker/package.json", self.PKG)
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        os.remove(os.path.join(self.r.dir, "frontend", "package-lock.json"))
+        os.remove(os.path.join(self.r.dir, "frontend", "package.json"))
+        self.r.commit("refactor: move the npm lockfile to worker")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 2, installs)
+        self.assertTrue(installs[0].endswith(os.path.join("wt", "frontend")), installs)
+        self.assertTrue(installs[1].endswith(os.path.join("wt", "worker")), installs)
+
     def test_a_custom_suite_installs_nothing(self):
         self.bump()
         code, out = self.r.check("--range", f"{self.base}..HEAD", "--suite-cmd", "true", env=self.tool_env(FAKE_NPM_FAILS_ON="sha512"))
@@ -1268,7 +1284,7 @@ echo "npx $* in $PWD" >> "$FAKE_LOG"
             modules = os.path.join(runner.wt, "frontend", "node_modules")
             self.assertFalse(os.path.islink(modules))
             self.assertEqual(cft.npm_lock_dirs([cft.Change("frontend/package-lock.json"), cft.Change("a/package-lock.json", "D"),
-                                                cft.Change("frontend/package.json")]), ["frontend"])
+                                                cft.Change("frontend/package.json")]), ["a", "frontend"])
             runner.link_node_modules("frontend")
             self.assertTrue(os.path.islink(modules))
             self.assertEqual(os.path.realpath(modules), os.path.realpath(self.host))
