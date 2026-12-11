@@ -4,12 +4,17 @@
     check-fix-tests.py [--range BASE..HEAD | --since-last-tag | --base-ref REF]
                        [--head REV] [--commit SHA ...] [--pr-title TEXT]
                        [--pr-body-file FILE] [--plan] [--workdir DIR]
-                       [--timeout SECONDS]
+                       [--timeout SECONDS] [--suite-cmd COMMAND]
 
-What counts as a bug fix, how the check works and the opt-out are in
-docs/fix-tests.md. In short, a non-merge commit is a fix when its subject
-starts with "fix:" / "fix(scope):", or it carries a "Fixes-Test: <test>"
-trailer, or it is named with --commit. For each fix commit the check:
+What is checked, how the check works and the opt-out are in docs/fix-tests.md.
+In short, a non-merge commit is checked when it changes a code path
+(src-tauri/src/, frontend/src/, scripts/, .github/workflows/; a symlink or a
+path with a control character anywhere counts too), whatever its subject says,
+or when its subject starts with "fix:" / "fix(scope):", or it carries a
+"Fixes-Test: <test>" trailer, or it is named with --commit. A "refactor:"
+commit that changes no test file is exempt when the full suite passes on its
+parent and on the commit (--suite-cmd names the suite; the default runs the
+script tests, the vitest tests and the Rust tests). For each checked commit the check:
 
   1. finds the tests the commit added or changed: vitest files (*.test.ts and
      friends), Rust #[test] fns, and shell or Python tests under scripts/tests;
@@ -30,6 +35,7 @@ vitest runs with --maxWorkers=2, and every test run is started with nice -n 19.
 """
 import argparse
 import atexit
+import collections
 import json
 import os
 import re
@@ -51,19 +57,269 @@ def trailer(message, name):
     return m.group(1) if m else None
 
 
-def classify(message, forced=False):
-    """Return (is_fix, why, fixes_test, no_test_reason)."""
+# Every path is code (and its change needs a test, whatever the commit says) except Markdown files and
+# website/whats-new/ (NO_CODE_PREFIXES and NO_CODE_SUFFIXES below, the same list that No-Test-Reason accepts).
+REFACTOR_SUBJECT_RE = re.compile(r"^refactor(\([^)]*\))?!?:\s*\S", re.I)
+
+# A dependency bump: every changed path is a lockfile, or a manifest whose only change is a version (of a dependency
+# or of the package itself). It goes through the refactor exemption whatever its subject says.
+DEP_LOCKFILES = ("Cargo.lock", "package-lock.json")
+DEP_MANIFESTS = ("Cargo.toml", "package.json")
+CARGO_DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
+NPM_DEP_TABLES = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+# One version or a range: comparators (^ ~ >= <= > < =), a version, and more of them separated by spaces, commas or
+# " - " (1.2.3 - 2.0.0). "||" is not allowed: "1.3.0 || >=0" would widen a range to everything.
+_SEMVER_ONE = r"(?:\^|~|>=|<=|>|<|=)?\s*v?\d+(?:\.\d+|[.\-xX*+])*(?:[-+][0-9A-Za-z.\-]+)*|[xX*]"
+SEMVER_RE = re.compile(rf"(?:{_SEMVER_ONE})(?:\s*(?:,|\s-|\s)\s*(?:{_SEMVER_ONE}))*")
+NPM_REGISTRY = "https://registry.npmjs.org/"
+CARGO_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+
+# The test-only exemption: a commit whose every changed path is one of these test files, and none of them is a
+# fixture or helper the gate itself uses (see test_only_blockers). Anything else under scripts/tests/ (a data file,
+# a helper module, a fixtures/ tree) is not a test file.
+TEST_ONLY_FILE_RE = re.compile(r"scripts/tests/[^/]+\.sh|(?:.*/)?[^/]+_test\.py|(?:.*/)?[^/]+\.(?:test|spec)\.ts"
+                               r"|src-tauri/tests/(?:[^/]+/)*[^/]+\.rs")
+# A directory or file name that marks a fixture or a helper, anywhere in the path.
+HELPER_DIRS = {"fixtures", "fixture", "__fixtures__", "__mocks__", "helpers", "helper", "support", "common", "testdata"}
+HELPER_FILES = {"conftest.py", "setup.ts", "setuptests.ts", "vitest.setup.ts", "vitest.config.ts", "mod.rs"}
+# Tests of the release gate's own scripts. The gate runs the checks these cover (check-fix-tests.py, the ledger
+# checks, check-gate-pass.py, release-gate.sh), so a test-only commit must not weaken them without a failing test.
+GATE_TESTS = frozenset({
+    "scripts/tests/check-fix-tests.sh", "scripts/tests/check_fix_tests_test.py",
+    "scripts/tests/rules.sh", "scripts/tests/rules_test.py",
+    "scripts/tests/ledger.sh", "scripts/tests/ledger_test.py",
+    # Tests of the release pipeline: verify-release, the release checksums, the Linux installer's bundle check,
+    # the CI rerun check, the release notes and the site's DMG size.
+    "scripts/tests/verify-release.sh", "scripts/tests/verify_release_test.py",
+    "scripts/tests/release-checksums.sh", "scripts/tests/install-linux-verify.sh",
+    "scripts/tests/ci-rerun-capacity.sh", "scripts/tests/release-notes.sh", "scripts/tests/site-dmg-size.sh",
+})
+
+
+class Change:
+    """One changed path. special: a symlink or a submodule, on either side (code even when named .md)."""
+
+    def __init__(self, path, status="M", special=False):
+        self.path, self.status, self.special = path, status, special
+
+    def __repr__(self):
+        return f"Change({self.path!r}, {self.status!r}, special={self.special})"
+
+
+def has_control_chars(path):
+    return any(ord(c) < 32 or ord(c) == 127 for c in path)
+
+
+def mask_versions(name, text):
+    """A manifest as data with every dependency version and the package version blanked ('*'), or None when it
+    cannot be read. Two manifests that are equal after this differ only in versions. A source that is not a
+    version (a git URL, a path) is kept as it is, so changing it is not a version change."""
+    def blank(value):
+        return "*" if isinstance(value, str) and SEMVER_RE.fullmatch(value) else value
+
+    try:
+        if name == "package.json":
+            doc = json.loads(text)
+            if not isinstance(doc, dict):
+                return None
+            for k in NPM_DEP_TABLES:
+                if isinstance(doc.get(k), dict):
+                    doc[k] = {n: blank(v) for n, v in doc[k].items()}
+            doc["version"] = blank(doc["version"]) if "version" in doc else None
+            return doc
+        import tomllib
+        doc = tomllib.loads(text)
+    except (ValueError, ImportError):
+        return None
+
+    def tables(d):
+        for k in CARGO_DEP_TABLES:
+            if isinstance(d.get(k), dict):
+                for n, v in list(d[k].items()):
+                    if isinstance(v, dict) and "version" in v:
+                        v["version"] = blank(v["version"])
+                    else:
+                        d[k][n] = blank(v)
+
+    tables(doc)
+    for t in (doc.get("target") or {}).values():
+        if isinstance(t, dict):
+            tables(t)
+    ws = doc.get("workspace")
+    for d in (ws, ws.get("package") if isinstance(ws, dict) else None, doc.get("package")):
+        if isinstance(d, dict):
+            if d is ws:
+                tables(d)
+            elif "version" in d:
+                d["version"] = blank(d["version"])
+    return doc
+
+
+def npm_lock_bump_ok(old, new):
+    """True when a package-lock.json change only moves existing packages to other versions: no package is added or
+    removed, only version, resolved and integrity differ, no package that changes has an install script (one that
+    stays as it is may have one), and every resolved URL is on the registry host and names the package and its
+    version."""
+    try:
+        a, b = json.loads(old), json.loads(new)
+        pa, pb = a["packages"], b["packages"]
+    except (ValueError, KeyError, TypeError):
+        return False
+    if not isinstance(pa, dict) or not isinstance(pb, dict) or set(pa) != set(pb):
+        return False
+    if {k: v for k, v in a.items() if k != "packages"} != {k: v for k, v in b.items() if k != "packages"}:
+        return False
+    for key in pa:
+        x, y = pa[key], pb[key]
+        if not isinstance(x, dict) or not isinstance(y, dict):
+            return False
+        strip = lambda d: {k: v for k, v in d.items() if k not in ("version", "resolved", "integrity")}
+        if strip(x) != strip(y):
+            return False
+        if x != y and (y.get("hasInstallScript") or x.get("hasInstallScript")):
+            return False
+        if not key:
+            continue
+        name = key.split("node_modules/")[-1]
+        version = y.get("version")
+        if not isinstance(version, str):
+            return False
+        if "resolved" in y or "resolved" in x:
+            if y.get("resolved") != f"{NPM_REGISTRY}{name}/-/{name.split('/')[-1]}-{version}.tgz":
+                return False
+        if ("integrity" in y) != ("resolved" in y):
+            return False
+    return True
+
+
+def cargo_lock_bump_ok(old, new):
+    """True when a Cargo.lock change only moves existing packages to other versions: the same package names, the
+    same number of entries per name, and only version, checksum and dependency lists differ on a package from the
+    crates.io registry. A package with no source (a workspace or path crate) or from another source counts as a
+    dependency bump only when it does not change at all, apart from its dependency list."""
+    try:
+        import tomllib
+        a, b = tomllib.loads(old), tomllib.loads(new)
+    except (ValueError, ImportError):
+        return False
+    if {k: v for k, v in a.items() if k != "package"} != {k: v for k, v in b.items() if k != "package"}:
+        return False
+
+    def split(doc):
+        """(registry packages by name, sorted fixed entries), or None for a list that cannot be read."""
+        registry, fixed = collections.defaultdict(list), []
+        for p in doc.get("package", []):
+            if not isinstance(p, dict) or not isinstance(p.get("name"), str):
+                return None
+            if p.get("source") == CARGO_REGISTRY:
+                registry[p["name"]].append(p)
+            else:
+                fixed.append(json.dumps({k: v for k, v in p.items() if k != "dependencies"}, sort_keys=True, default=str))
+        return registry, sorted(fixed)
+
+    sa, sb = split(a), split(b)
+    if sa is None or sb is None or sa[1] != sb[1] or set(sa[0]) != set(sb[0]):
+        return False
+    for name in sa[0]:
+        if len(sa[0][name]) != len(sb[0][name]):
+            return False
+        for p in sa[0][name] + sb[0][name]:
+            if set(p) - {"name", "version", "source", "checksum", "dependencies"}:
+                return False
+    return True
+
+
+def is_dependency_bump(repo, unit):
+    """True when every changed path is a modified lockfile (Cargo.lock, package-lock.json) or a modified manifest
+    (Cargo.toml, package.json) that differs from its parent only in versions."""
+    if not unit.changes:
+        return False
+    for c in unit.changes:
+        name = c.path.rsplit("/", 1)[-1]
+        if c.special or has_control_chars(c.path) or c.status != "M":
+            return False
+        if name in DEP_LOCKFILES:
+            old, new = show(repo, unit.parent, c.path), show(repo, unit.sha, c.path)
+            if old is None or new is None:
+                return False
+            ok = npm_lock_bump_ok(old, new) if name == "package-lock.json" else cargo_lock_bump_ok(old, new)
+            if not ok:
+                return False
+            continue
+        if name not in DEP_MANIFESTS:
+            return False
+        old, new = show(repo, unit.parent, c.path), show(repo, unit.sha, c.path)
+        if old is None or new is None:
+            return False
+        a, b = mask_versions(name, old), mask_versions(name, new)
+        if a is None or b is None or a != b:
+            return False
+    return True
+
+
+def gate_support_reason(path):
+    """Why a path is not covered by the test-only exemption although it may sit among tests: a fixture or helper
+    (scripts/tests/fixtures/gate-pass/ holds the recorded answers that check-gate-pass.py is tested against),
+    a file under scripts/tests/ that is not a test script, or a test of the gate's own scripts. None otherwise."""
+    parts = path.split("/")
+    if any(d.lower() in HELPER_DIRS for d in parts[:-1]) or parts[-1].lower() in HELPER_FILES:
+        return "a fixture or helper"
+    if path.startswith("scripts/tests/") and not re.fullmatch(r"scripts/tests/[^/]+(\.sh|_test\.py)", path):
+        return "a fixture or helper the gate uses (scripts/tests/ keeps only test scripts)"
+    if path in GATE_TESTS:
+        return "a test of the gate's own scripts"
+    return None
+
+
+def test_only_blockers(changes):
+    """[(path, why)] for every changed path that keeps a commit from being test-only. Empty (and changes not
+    empty) means every changed path is a test file that the gate does not itself depend on."""
+    out = []
+    for c in changes:
+        if c.special or has_control_chars(c.path):
+            out.append((c.path, "a symlink, a submodule or a path with a control character"))
+        else:
+            why = gate_support_reason(c.path)
+            if why:
+                out.append((c.path, why))
+            elif not TEST_ONLY_FILE_RE.fullmatch(c.path):
+                out.append((c.path, "not a test file"))
+    return out
+
+
+# main's head before the path rule of this change (#284) came in. A commit at or before it is judged by the rule that
+# was in force then: a commit was checked only when its subject starts with fix: or it has a Fixes-Test trailer, and it
+# got none of the exemptions. Hardcoded like RUN_FAILURE_SINCE, with no override.
+PATH_RULE_SINCE = "efc480d21cf6580895d0054fd65780fa9a0600d9"
+
+
+def before_path_rule(repo, sha, since=PATH_RULE_SINCE):
+    """True when sha is since or an ancestor of it: the commit is judged by the rule from before the path rule. A
+    cutoff that is not in this clone counts nothing as old, so the new rule applies."""
+    if not since:
+        return False
+    if subprocess.run(["git", "-C", repo, "cat-file", "-e", since + "^{commit}"], capture_output=True).returncode != 0:
+        return False
+    return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, since], capture_output=True).returncode == 0
+
+
+def classify(message, changes=(), forced=False, old_rule=False):
+    """Return (is_checked, why, fixes_test, no_test_reason). A commit is checked because of what it changes
+    (code_paths), not because of its subject; the subject fix: and a Fixes-Test trailer still check it."""
     subject = message.splitlines()[0] if message.strip() else ""
     fixes_test = trailer(message, "Fixes-Test")
     reason = trailer(message, "No-Test-Reason")
+    guarded = code_paths(changes)
     if forced:
         why = "named with --commit"
     elif FIX_SUBJECT_RE.match(subject):
         why = "subject starts with fix:"
     elif fixes_test is not None:
         why = "has a Fixes-Test trailer"
+    elif guarded and not old_rule:
+        why = "changes " + ", ".join(guarded[:3]) + (" ..." if len(guarded) > 3 else "")
     else:
-        return False, "not a fix", fixes_test, reason
+        return False, "not checked", fixes_test, reason
     return True, why, fixes_test, reason
 
 
@@ -78,6 +334,20 @@ def git(repo, *args, check=True):
     if check and p.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {p.stderr.strip() or p.stdout.strip()}")
     return p.stdout
+
+
+def changed_files(repo, parent, sha):
+    """The changes from parent to sha as Change objects. git diff -z gives NUL-separated, unquoted paths, so a
+    path with a space, a quote or a newline stays one path."""
+    out = git(repo, "diff", "--raw", "-z", "--no-renames", "--no-abbrev", parent, sha)
+    parts = out.split("\0")
+    changes, i = [], 0
+    while i + 1 < len(parts) and parts[i].startswith(":"):
+        meta = parts[i][1:].split()
+        old_mode, new_mode, status = meta[0], meta[1], meta[4][0]
+        changes.append(Change(parts[i + 1], status, bool({old_mode, new_mode} & {"120000", "160000"})))
+        i += 2
+    return changes
 
 
 def show(repo, rev, path):
@@ -249,8 +519,15 @@ NO_CODE_SUFFIXES = (".md",)
 
 
 def code_paths(paths):
-    """The paths in the list that need a test: everything except documentation (see NO_CODE_PREFIXES)."""
-    return [p for p in paths if not (p.startswith(NO_CODE_PREFIXES) or p.endswith(NO_CODE_SUFFIXES))]
+    """The paths in the list that need a test: everything except documentation (see NO_CODE_PREFIXES).
+    Items are path strings or Change objects. A symlink or submodule is code even when named .md, and so is a
+    path with a control character."""
+    out = []
+    for item in paths:
+        path, special = (item.path, item.special) if isinstance(item, Change) else (item, False)
+        if special or has_control_chars(path) or not (path.startswith(NO_CODE_PREFIXES) or path.endswith(NO_CODE_SUFFIXES)):
+            out.append(path)
+    return out
 
 
 # A failed assert!, assert_eq! or assert_ne! (also debug_assert*). A panic from unwrap, expect, an index,
@@ -327,8 +604,10 @@ def eval_cargo(output, exit_code, names):
 # ----------------------------------------------------------- the check
 
 class Unit:
-    def __init__(self, label, sha, parent, message, forced=False):
+    def __init__(self, label, sha, parent, message, forced=False, changes=None, old_rule=False):
         self.label, self.sha, self.parent, self.message, self.forced = label, sha, parent, message, forced
+        self.changes = changes if changes is not None else []
+        self.old_rule = old_rule
 
 
 class Tests:
@@ -374,10 +653,9 @@ def crate_dir(repo, rev, path):
 
 def find_tests(repo, unit):
     t = Tests()
-    changes = git(repo, "diff", "--name-status", "--no-renames", unit.parent, unit.sha).splitlines()
-    for line in changes:
-        status, _, path = line.partition("\t")
-        if status not in ("A", "M"):
+    for change in changed_files(repo, unit.parent, unit.sha):
+        status, path = change.status, change.path
+        if status not in ("A", "M") or change.special:
             continue
         if TS_TEST_RE.search(path):
             pkg = package_dir(repo, unit.sha, path)
@@ -402,8 +680,8 @@ def find_tests(repo, unit):
 
 
 class Runner:
-    def __init__(self, repo, workdir, timeout):
-        self.repo, self.timeout = repo, timeout
+    def __init__(self, repo, workdir, timeout, suite_cmd=None):
+        self.repo, self.timeout, self.suite_cmd = repo, timeout, suite_cmd
         os.makedirs(workdir, exist_ok=True)
         self.dir = tempfile.mkdtemp(prefix="fixtest-", dir=workdir)
         self.wt = os.path.join(self.dir, "wt")
@@ -446,6 +724,70 @@ class Runner:
             raise RuntimeError(f"cannot run {argv[0]}: {ex}")
         with open(log, errors="replace") as f:
             return code, f.read(), log
+
+    def suite_steps(self):
+        """[(name, argv, cwd, env)] for the full suite on the checked out commit."""
+        if self.suite_cmd:
+            return [("suite", ["bash", "-c", self.suite_cmd], self.wt, {})]
+        steps = []
+        scripts = os.path.join(self.wt, "scripts", "tests")
+        if os.path.isdir(scripts):
+            for name in sorted(os.listdir(scripts)):
+                if name.endswith(".sh"):
+                    steps.append((f"script scripts/tests/{name}", ["bash", f"scripts/tests/{name}"], self.wt, {}))
+        if os.path.isfile(os.path.join(self.wt, "frontend", "package.json")):
+            self.link_node_modules("frontend")
+            steps.append(("vitest frontend", ["npx", "--no-install", "vitest", "run", "--maxWorkers=2"],
+                          os.path.join(self.wt, "frontend"), {}))
+        if os.path.isfile(os.path.join(self.wt, "src-tauri", "Cargo.toml")):
+            steps.append(("cargo src-tauri", ["cargo", "test", "--locked"], os.path.join(self.wt, "src-tauri"),
+                          {"CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_TERM_COLOR": "never"}))
+        return steps
+
+    def list_tests(self):
+        """The tests the checked out commit lists, as a Counter of (kind, name): cargo test -- --list in src-tauri/ (inline
+        #[test] fns and tests/ files) and vitest list in frontend/ (vitest tests, in-source ones included). Raises
+        RuntimeError when a list cannot be made."""
+        names = collections.Counter()
+        crate = os.path.join(self.wt, "src-tauri")
+        if os.path.isfile(os.path.join(crate, "Cargo.toml")):
+            code, out, log = self.run(["cargo", "test", "--locked", "--", "--list"], crate,
+                                      {"CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_TERM_COLOR": "never"})
+            if code != 0:
+                raise RuntimeError(f"cargo test -- --list failed (exit {code}) [{log}]")
+            names.update(parse_cargo_list(out))
+            code, out, log = self.run(["cargo", "test", "--locked", "--", "--list", "--ignored"], crate,
+                                      {"CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_TERM_COLOR": "never"})
+            if code != 0:
+                raise RuntimeError(f"cargo test -- --list --ignored failed (exit {code}) [{log}]")
+            for key, n in parse_cargo_list(out).items():
+                names[("rust-ignored", key[1])] += n
+        pkg = os.path.join(self.wt, "frontend")
+        if os.path.isfile(os.path.join(pkg, "package.json")):
+            self.link_node_modules("frontend")
+            code, out, log = self.run(["npx", "--no-install", "vitest", "list"], pkg)
+            if code != 0:
+                raise RuntimeError(f"vitest list failed (exit {code}) [{log}]")
+            for line in out.splitlines():
+                if re.match(r"\S+\.[cm]?[jt]sx? > ", line):
+                    names[("vitest", line.strip())] += 1
+        return names
+
+    def run_suite(self):
+        """Run the full suite on the checked out commit. Return (status, detail, log): passed, failed or error."""
+        steps = self.suite_steps()
+        if not steps:
+            raise RuntimeError("no tests found to run as the suite")
+        last = ""
+        for name, argv, cwd, env in steps:
+            code, _, log = self.run(argv, cwd, env)
+            last = log
+            if code == 0:
+                continue
+            if code in (124, 126, 127):
+                return "error", f"{name}: exit {code}", log
+            return "failed", f"{name}: exit {code}", log
+        return "passed", f"{len(steps)} step(s)", last
 
     def run_tests(self, tests, overlay):
         """Run every group on the checked out commit; with overlay, Rust files get the new tests applied.
@@ -505,18 +847,138 @@ def needs_run_failure(repo, sha, since):
     return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, since], capture_output=True).returncode != 0
 
 
+def is_test_path(path):
+    return bool(TS_TEST_RE.search(path) or path.startswith("scripts/tests/") or "/tests/" in "/" + path
+                or "/__tests__/" in "/" + path)
+
+
+def removed_tests(before, after):
+    """The tests that the parent lists more often than the commit does, sorted: (kind, name) keys of the Counters
+    that Runner.list_tests gives."""
+    gone = [k for k, n in before.items() if after.get(k, 0) < n]
+    # A test that is newly ignored (cargo test -- --list --ignored) no longer runs: it counts as removed.
+    gone += [k for k, n in after.items() if k[0] == "rust-ignored" and before.get(k, 0) < n]
+    return sorted(gone)
+
+
+def parse_cargo_list(output):
+    """Counter of ("rust", "<target>: <test>") from the output of cargo test -- --list. A doctest is listed as
+    'src/lib.rs - item (line 12): test'; the line number is dropped so that moving code does not look like
+    removing a test. The same name twice (two doctests of one item) counts twice."""
+    names = collections.Counter()
+    target = ""
+    for line in output.splitlines():
+        m = re.match(r"\s*(?:Running|Doc-tests) (.+?)(?: \(|$)", line)
+        if m:
+            target = m.group(1)
+            continue
+        m = re.match(r"(\S.*): test$", line)
+        if m:
+            names[("rust", f"{target}: " + re.sub(r" \(line \d+\)$", "", m.group(1)))] += 1
+    return names
+
+
+def refactor_exempt(runner, unit, say, kind="refactor"):
+    """A refactor: commit (or a dependency bump) that changes no test file is exempt when the full suite passes on
+    the parent and on the commit and no test was removed. Return True when exempt; otherwise say why and return
+    False (the normal rule then applies)."""
+    tests = [c.path for c in unit.changes if is_test_path(c.path)]
+    if not tests and not find_tests(runner.repo, unit).empty():
+        tests = ["a test inside a source file"]
+    if tests:
+        say("   refactor exemption refused: the commit changes test files (" + ", ".join(tests[:5])
+            + (" ..." if len(tests) > 5 else "") + "); the normal rule applies")
+        return False
+    say(f"   {kind}: running the full suite on the parent and on the commit")
+    lists = {}
+    for label, sha in (("parent", unit.parent), ("commit", unit.sha)):
+        try:
+            runner.checkout(sha)
+            status, detail, log = runner.run_suite()
+            if status == "passed":
+                lists[label] = runner.list_tests()
+        except (RuntimeError, GitError) as e:
+            say(f"   refactor exemption refused: the suite could not run on the {label} ({e}); the normal rule applies")
+            return False
+        say(f"   suite on the {label} {short(sha)}: {status.upper()} ({detail})" + (f" [{log}]" if status != "passed" else ""))
+        if status != "passed":
+            tail_log(say, log)
+            say(f"   refactor exemption refused: the suite did not pass on the {label}; the normal rule applies")
+            return False
+    gone = removed_tests(lists["parent"], lists["commit"])
+    if gone:
+        say("   refactor exemption refused: the commit removes tests (" + ", ".join(f"{k} {n}" for k, n in gone[:5])
+            + (" ..." if len(gone) > 5 else "") + "); the normal rule applies")
+        return False
+    say(f"   REFACTOR EXEMPT: no test required for {short(unit.sha)} ({kind}: no test file changed, no test removed; the suite passes on both sides)")
+    gha("warning", f"REFACTOR EXEMPT {short(unit.sha)}")
+    return True
+
+
+def test_only_exempt(runner, unit, say):
+    """A commit that changes only test files (never a fixture or helper the gate uses) is exempt when the full
+    suite passes on the commit. Return True when exempt; otherwise say why and return False."""
+    if not unit.changes:
+        return False
+    blockers = test_only_blockers(unit.changes)
+    if blockers:
+        say("   test-only exemption refused: " + "; ".join(f"{p} is {w}" for p, w in blockers[:5])
+            + (" ..." if len(blockers) > 5 else "") + "; the normal rule applies")
+        return False
+    deleted = [c.path for c in unit.changes if c.status == "D"]
+    if deleted:
+        say("   test-only exemption refused: the commit deletes test files (" + ", ".join(deleted[:5])
+            + (" ..." if len(deleted) > 5 else "") + "); the normal rule applies")
+        return False
+    say("   test-only: running the full suite on the commit")
+    try:
+        runner.checkout(unit.sha)
+        status, detail, log = runner.run_suite()
+        after = runner.list_tests() if status == "passed" else None
+    except (RuntimeError, GitError) as e:
+        say(f"   test-only exemption refused: the suite could not run on the commit ({e}); the normal rule applies")
+        return False
+    say(f"   suite on the commit {short(unit.sha)}: {status.upper()} ({detail})" + (f" [{log}]" if status != "passed" else ""))
+    if status != "passed":
+        tail_log(say, log)
+        say("   test-only exemption refused: the suite did not pass on the commit; the normal rule applies")
+        return False
+    try:
+        runner.checkout(unit.parent)
+        gone = removed_tests(runner.list_tests(), after)
+    except (RuntimeError, GitError) as e:
+        say(f"   test-only exemption refused: the tests of the parent could not be listed ({e}); the normal rule applies")
+        return False
+    if gone:
+        say("   test-only exemption refused: the commit removes tests (" + ", ".join(f"{k} {n}" for k, n in gone[:5])
+            + (" ..." if len(gone) > 5 else "") + "); the normal rule applies")
+        return False
+    say(f"   TEST-ONLY EXEMPT: no failing test required for {short(unit.sha)} (only test files changed, no test removed; the suite passes on the commit)")
+    gha("warning", f"TEST-ONLY EXEMPT {short(unit.sha)}")
+    return True
+
+
+def exemption_candidate(repo, unit):
+    """True when check_unit would try the full suite for this unit (the plan step installs the tools for it)."""
+    subject = unit.message.splitlines()[0] if unit.message.strip() else ""
+    if unit.forced or unit.old_rule or trailer(unit.message, "Fixes-Test") is not None:
+        return False
+    if REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit):
+        return True
+    return not FIX_SUBJECT_RE.match(subject) and bool(unit.changes) and not test_only_blockers(unit.changes)
+
+
 def check_unit(runner, unit, say):
     """Return 'pass', 'fail', 'error' or 'optout'."""
-    is_fix, why, fixes_test, reason = classify(unit.message, unit.forced)
+    is_fix, why, fixes_test, reason = classify(unit.message, unit.changes, unit.forced, unit.old_rule)
     subject = unit.message.splitlines()[0] if unit.message.strip() else ""
-    say(f"== {unit.label} {short(unit.sha)} {subject}  [{why}]")
+    say(f"== {unit.label} {short(unit.sha)} {subject}  [{why}]" + ("  [from before the path rule: judged by the earlier rule]" if unit.old_rule else ""))
     if reason is not None:
         if not reason.strip():
             say("   FAIL  No-Test-Reason trailer has no text")
             return "fail"
         if needs_run_failure(runner.repo, unit.sha, runner.run_failure_since):
-            changed = git(runner.repo, "diff", "--name-only", "--no-renames", unit.parent, unit.sha).splitlines()
-            code = code_paths(changed)
+            code = code_paths(unit.changes)
             if code:
                 say("   FAIL  No-Test-Reason is allowed only when every changed path is a Markdown file (*.md, CHANGELOG.md,"
                     " docs/**/*.md) or under website/whats-new/; everything else needs a test. Needs a test: "
@@ -525,6 +987,14 @@ def check_unit(runner, unit, say):
         say(f"   NO-TEST OPT-OUT: no test required for {short(unit.sha)}. Reason: {reason}")
         gha("warning", f"NO-TEST OPT-OUT {short(unit.sha)}: {reason}")
         return "optout"
+    if not unit.forced and fixes_test is None and not unit.old_rule:
+        bump = is_dependency_bump(runner.repo, unit)
+        if (REFACTOR_SUBJECT_RE.match(subject) or bump) and refactor_exempt(
+                runner, unit, say, "dependency bump" if bump and not REFACTOR_SUBJECT_RE.match(subject) else "refactor"):
+            return "refactor"
+    if not unit.forced and fixes_test is None and not unit.old_rule and not FIX_SUBJECT_RE.match(subject):
+        if test_only_exempt(runner, unit, say):
+            return "testonly"
     tests = find_tests(runner.repo, unit)
     if tests.empty():
         say("   FAIL  this fix commit adds or changes no test (add one that fails without the fix, or give a No-Test-Reason trailer)")
@@ -604,6 +1074,38 @@ def gha(level, msg):
 
 # ---------------------------------------------------------------- main
 
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def last_tag(repo, head):
+    """The newest v* tag before head (the one before it when head is itself tagged)."""
+    head_sha = git(repo, "rev-parse", f"{head}^{{commit}}").strip()
+    tag = git(repo, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", head_sha, check=False).strip()
+    if tag and git(repo, "rev-parse", f"{tag}^{{commit}}").strip() == head_sha:
+        tag = git(repo, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", head_sha + "^", check=False).strip()
+    if not tag:
+        raise GitError("no release tag (v*) found before the head commit; use --range")
+    return tag
+
+
+def push_base(repo, before, head):
+    """The base of the range for a push event (github.event.before .. github.event.after). A zero before (a new
+    branch), a before this clone does not have, or a before that is not an ancestor of head (a force-push) cannot
+    give a range, so everything since the last tag is checked instead."""
+    head_sha = git(repo, "rev-parse", f"{head}^{{commit}}").strip()
+    if not before.strip("0"):
+        why = "the before sha is zero (a new branch)"
+    elif subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{before}^{{commit}}"], capture_output=True).returncode != 0:
+        why = f"the before sha {before[:9]} is not in this clone"
+    elif subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", before, head_sha], capture_output=True).returncode != 0:
+        why = f"the before sha {before[:9]} is not an ancestor of {head_sha[:9]} (a force-push)"
+    else:
+        return git(repo, "rev-parse", f"{before}^{{commit}}").strip()
+    tag = last_tag(repo, head)
+    print(f"push range: {why}; checking everything since the last tag {tag}", flush=True)
+    return tag
+
+
 def collect_units(repo, args):
     head = args.head
     units, seen = [], set()
@@ -618,8 +1120,12 @@ def collect_units(repo, args):
                 raise GitError(f"{sha} is a merge or root commit; name a regular commit")
             return
         message = git(repo, "log", "-1", "--format=%B", sha)
+        changes = changed_files(repo, parents[0], sha)
+        old_rule = not forced and before_path_rule(repo, sha)
+        if not forced and not classify(message, changes, old_rule=old_rule)[0]:
+            return
         seen.add(sha)
-        units.append(Unit("commit", sha, parents[0], message, forced))
+        units.append(Unit("commit", sha, parents[0], message, forced, changes, old_rule))
 
     base = None
     if args.range:
@@ -628,28 +1134,26 @@ def collect_units(repo, args):
             raise GitError("--range needs BASE..HEAD")
         head = args.range.split("..", 1)[1] or head
     elif args.since_last_tag:
-        head_sha = git(repo, "rev-parse", f"{head}^{{commit}}").strip()
-        tag = git(repo, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", head_sha, check=False).strip()
-        if tag and git(repo, "rev-parse", f"{tag}^{{commit}}").strip() == head_sha:
-            tag = git(repo, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", head_sha + "^", check=False).strip()
-        if not tag:
-            raise GitError("no release tag (v*) found before the head commit; use --range")
-        base = tag
+        base = last_tag(repo, head)
+    elif args.push_before is not None:
+        base = push_base(repo, args.push_before, head)
     elif args.base_ref:
         base = git(repo, "merge-base", args.base_ref, head).strip()
     if base:
         for sha in git(repo, "rev-list", "--no-merges", "--reverse", f"{base}..{head}").split():
-            message = git(repo, "log", "-1", "--format=%B", sha)
-            if classify(message)[0]:
-                add(sha)
-        if args.pr_title and FIX_SUBJECT_RE.match(args.pr_title):
+            add(sha)
+        head_sha = git(repo, "rev-parse", f"{head}^{{commit}}").strip()
+        merge_base = git(repo, "merge-base", base, head_sha).strip()
+        whole = changed_files(repo, merge_base, head_sha) if merge_base != head_sha else []
+        # The pull request is squash-merged, so what lands is one commit with the title as its subject. It is
+        # checked as one change when the title says fix: or when the whole change touches a code path.
+        old_pr = before_path_rule(repo, head_sha)
+        if args.pr_title and (FIX_SUBJECT_RE.match(args.pr_title) or (code_paths(whole) and not old_pr)):
             body = ""
             if args.pr_body_file and os.path.isfile(args.pr_body_file):
                 with open(args.pr_body_file, encoding="utf-8") as f:
                     body = f.read()
-            head_sha = git(repo, "rev-parse", f"{head}^{{commit}}").strip()
-            units.append(Unit("pull request", head_sha, git(repo, "merge-base", base, head_sha).strip(),
-                              args.pr_title + "\n\n" + body))
+            units.append(Unit("pull request", head_sha, merge_base, args.pr_title + "\n\n" + body, False, whole, old_pr))
         considered = len(git(repo, "rev-list", "--no-merges", f"{base}..{head}").split())
     else:
         considered = 0
@@ -658,24 +1162,43 @@ def collect_units(repo, args):
     return units, considered, base, head
 
 
+def suite_cmd_refused(env):
+    """Why --suite-cmd may not be used here, or None. The flag replaces the suite, so it is for the script's own
+    tests only: it needs FIXTEST_ALLOW_SUITE_CMD=1, and it is refused in CI and in the release gate."""
+    if str(env.get("CI", "")).strip().lower() not in ("", "false", "0") or env.get("GITHUB_ACTIONS") or env.get("SPARKDOWN_RELEASE_GATE"):
+        return "--suite-cmd is refused in CI and in the release gate (the real suite must run)"
+    if env.get("FIXTEST_ALLOW_SUITE_CMD") != "1":
+        return "--suite-cmd is only for the script's own tests; it needs FIXTEST_ALLOW_SUITE_CMD=1 in the environment"
+    return None
+
+
 def main(argv):
     ap = argparse.ArgumentParser(description="Check that bug-fix commits come with a test that fails on the parent.")
     ap.add_argument("--range", help="BASE..HEAD: check the fix commits in this range")
     ap.add_argument("--since-last-tag", action="store_true", help="range from the last v* tag before --head")
     ap.add_argument("--base-ref", help="range from the merge base of this ref and --head (pull requests)")
     ap.add_argument("--head", default="HEAD")
+    ap.add_argument("--push-before", metavar="SHA", help="range of a push event: SHA..--head (github.event.before..after); "
+                    "a zero or unknown SHA, or one that is not an ancestor of --head (force-push), means everything since the last tag")
     ap.add_argument("--commit", action="append", help="treat this commit as a fix commit (repeatable)")
     ap.add_argument("--pr-title", help="a pull request title; when it starts with fix: the whole PR is checked as one change")
     ap.add_argument("--pr-body-file", help="file with the pull request text (for a No-Test-Reason trailer)")
     ap.add_argument("--plan", action="store_true", help="list the fix commits and their tests; run nothing")
     ap.add_argument("--workdir", default=os.environ.get("TMPDIR", "/tmp"), help="where the temporary worktree goes")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds per test run")
+    ap.add_argument("--suite-cmd", help="shell command that runs the full suite instead of the default (scripts/tests/*.sh, "
+                    "vitest in frontend/, cargo test in src-tauri/); only for the script's own tests: needs "
+                    "FIXTEST_ALLOW_SUITE_CMD=1 and is refused in CI and in the release gate")
     ap.add_argument("--run-failure-since", default=RUN_FAILURE_SINCE, metavar="SHA",
                     help="fix commits that are not ancestors of SHA need a test that runs and fails on the parent "
                          "(default: the commit the rule came in with; tests use their own)")
     args = ap.parse_args(argv)
-    if not (args.range or args.since_last_tag or args.base_ref or args.commit):
-        ap.error("give --range, --since-last-tag, --base-ref or --commit")
+    if not (args.range or args.since_last_tag or args.base_ref or args.commit or args.push_before is not None):
+        ap.error("give --range, --since-last-tag, --base-ref, --push-before or --commit")
+    if args.suite_cmd:
+        why = suite_cmd_refused(os.environ)
+        if why:
+            ap.error(why)
     repo = git(os.getcwd(), "rev-parse", "--show-toplevel").strip()
 
     def say(msg):
@@ -687,13 +1210,17 @@ def main(argv):
         say(f"ERROR  {e}")
         return 2
     if base:
-        say(f"range {base}..{head}: {considered} commit(s), {len(units)} fix commit(s) to check")
+        say(f"range {base}..{head}: {considered} commit(s), {len(units)} commit(s) to check")
     if args.plan:
         needs_rust = needs_node = False
         node_dirs = set()
         for u in units:
-            is_fix, why, _, reason = classify(u.message, u.forced)
+            is_fix, why, _, reason = classify(u.message, u.changes, u.forced, u.old_rule)
             t = find_tests(repo, u)
+            if exemption_candidate(repo, u):
+                needs_rust |= os.path.isfile(os.path.join(repo, "src-tauri", "Cargo.toml"))
+                if os.path.isfile(os.path.join(repo, "frontend", "package.json")):
+                    node_dirs.add("frontend")
             say(f"{short(u.sha)} {u.message.splitlines()[0] if u.message.strip() else ''} [{why}] tests: {t.describe() or 'none'}"
                 + (f" NO-TEST-REASON: {reason}" if reason else ""))
             if reason is None:
@@ -705,10 +1232,10 @@ def main(argv):
                 f.write(f"fix_units={len(units)}\nneeds_rust={'true' if needs_rust else 'false'}\nnode_dirs={' '.join(sorted(node_dirs))}\n")
         return 0
     if not units:
-        say("RESULT: PASS (no fix commits to check)")
+        say("RESULT: PASS (no commits to check)")
         return 0
     try:
-        runner = Runner(repo, args.workdir, args.timeout)
+        runner = Runner(repo, args.workdir, args.timeout, args.suite_cmd)
         runner.run_failure_since = args.run_failure_since
     except (GitError, OSError) as e:
         say(f"ERROR  {e}")
@@ -716,23 +1243,28 @@ def main(argv):
     results = []
     for u in units:
         results.append((u, check_unit(runner, u, say)))
-    counts = {k: sum(1 for _, r in results if r == k) for k in ("pass", "fail", "error", "optout")}
+    counts = {k: sum(1 for _, r in results if r == k) for k in ("pass", "fail", "error", "optout", "refactor", "testonly")}
     for u, r in results:
         if r in ("fail", "error"):
             gha("error", f"fix-test check {r}: {short(u.sha)} {u.message.splitlines()[0] if u.message.strip() else ''}")
     tail = f"{counts['pass']} passed, {counts['fail']} failed, {counts['error']} without a verdict, {counts['optout']} opted out"
-    if counts["fail"]:
-        say(f"RESULT: FAIL ({tail})")
-        return 1
-    if counts["error"]:
-        say(f"RESULT: ERROR ({tail})")
-        return 2
-    say(f"RESULT: PASS ({tail})")
+    if counts["refactor"]:
+        tail += f", {counts['refactor']} refactor-exempt"
+    if counts["testonly"]:
+        tail += f", {counts['testonly']} test-only-exempt"
+    status = 1 if counts["fail"] else (2 if counts["error"] else 0)
+    label = ("PASS", "FAIL", "ERROR")[status]
+    say(f"RESULT: {label} ({tail})")
+    # The exemptions and opt-outs are listed whatever the result: the gate summary reads them from the log.
     for u, r in results:
+        subject = u.message.splitlines()[0] if u.message.strip() else ""
         if r == "optout":
-            subject = u.message.splitlines()[0] if u.message.strip() else ""
-            say(f"NO-TEST OPT-OUT {u.sha} {subject} -- Reason: {classify(u.message, u.forced)[3]}")
-    return 0
+            say(f"NO-TEST OPT-OUT {u.sha} {subject} -- Reason: {classify(u.message, u.changes, u.forced)[3]}")
+        elif r == "refactor":
+            say(f"REFACTOR EXEMPT {u.sha} {subject} -- the suite passes on the parent and on the commit")
+        elif r == "testonly":
+            say(f"TEST-ONLY EXEMPT {u.sha} {subject} -- only test files changed and the suite passes on the commit")
+    return status
 
 
 if __name__ == "__main__":

@@ -248,7 +248,8 @@ fix_tests() {
   [ -f "$tool" ] || { echo "check-fix-tests.py not found"; return 1; }
   echo "using $tool"
   mkdir -p "$WORK/fix-tests-tmp"
-  (cd "$REPO" && python3 "$tool" --since-last-tag --head HEAD --workdir "$WORK/fix-tests-tmp")
+  # SPARKDOWN_RELEASE_GATE makes the script refuse a replacement suite command: the gate always runs the real suite.
+  (cd "$REPO" && SPARKDOWN_RELEASE_GATE=1 python3 "$tool" --since-last-tag --head HEAD --workdir "$WORK/fix-tests-tmp")
 }
 step fix-tests fix_tests
 
@@ -406,6 +407,20 @@ if [ -f "$LOGS/fix-tests.log" ] && grep -q '^NO-TEST OPT-OUT ' "$LOGS/fix-tests.
   grep '^NO-TEST OPT-OUT ' "$LOGS/fix-tests.log" | sed 's/^/  /'
 else
   echo "fix-tests opt-outs (No-Test-Reason): none"
+fi
+# Every refactor: commit that fix-tests let through without a test (the suite passed on both sides).
+if [ -f "$LOGS/fix-tests.log" ] && grep -q '^REFACTOR EXEMPT [0-9a-f]\{40\} ' "$LOGS/fix-tests.log"; then
+  echo "fix-tests refactor exemptions:"
+  grep '^REFACTOR EXEMPT [0-9a-f]\{40\} ' "$LOGS/fix-tests.log" | sed 's/^/  /'
+else
+  echo "fix-tests refactor exemptions: none"
+fi
+# Every commit that changed only test files and that fix-tests let through (the suite passed on the commit).
+if [ -f "$LOGS/fix-tests.log" ] && grep -q '^TEST-ONLY EXEMPT [0-9a-f]\{40\} ' "$LOGS/fix-tests.log"; then
+  echo "fix-tests test-only exemptions:"
+  grep '^TEST-ONLY EXEMPT [0-9a-f]\{40\} ' "$LOGS/fix-tests.log" | sed 's/^/  /'
+else
+  echo "fix-tests test-only exemptions: none"
 fi
 echo "total: $(( $(date +%s) - START ))s   logs: $LOGS"
 if [ $FAILED -ne 0 ]; then

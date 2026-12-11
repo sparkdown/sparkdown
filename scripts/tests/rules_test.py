@@ -915,6 +915,113 @@ class ReleaseManifestOnly(unittest.TestCase):
         self.assertEqual(self.gh.calls(), [])
 
 
+class GateSummaryExemptions(unittest.TestCase):
+    """The release gate's summary lists every No-Test-Reason opt-out, every refactor: exemption and every test-only exemption."""
+
+    def summary(self, log):
+        with open(os.path.join(S, "release-gate.sh")) as f:
+            src = f.read()
+        start = src.index("# Every No-Test-Reason opt-out that fix-tests accepted")
+        end = src.index('echo "total: ')
+        d = tempfile.mkdtemp(prefix="gate-summary-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        if log is not None:
+            with open(os.path.join(d, "fix-tests.log"), "w") as f:
+                f.write(log)
+        return run(["bash", "-c", src[start:end]], env={"LOGS": d}).stdout
+
+    def test_exemptions_are_listed(self):
+        a, b = "a" * 40, "b" * 40
+        out = self.summary("== commit x\n   REFACTOR EXEMPT: no test required for aaaaaaaaa (...)\n"
+                           "RESULT: PASS\nREFACTOR EXEMPT %s refactor: tidy add -- the suite passes\n"
+                           "REFACTOR EXEMPT %s refactor(ui): move a file -- the suite passes\n"
+                           "NO-TEST OPT-OUT %s docs: x -- Reason: y\n" % (a, b, a))
+        self.assertIn("fix-tests refactor exemptions:\n  REFACTOR EXEMPT %s refactor: tidy add" % a, out)
+        self.assertIn("  REFACTOR EXEMPT %s refactor(ui): move a file" % b, out)
+        self.assertEqual(out.count("REFACTOR EXEMPT "), 2, out)  # the progress line is not repeated
+        self.assertIn("fix-tests opt-outs (No-Test-Reason):\n  NO-TEST OPT-OUT %s" % a, out)
+        self.assertIn("fix-tests test-only exemptions: none", out)
+
+    def test_test_only_exemptions_are_listed_next_to_the_refactor_ones(self):
+        a, b = "a" * 40, "b" * 40
+        out = self.summary("== commit x\n   TEST-ONLY EXEMPT: no failing test required for aaaaaaaaa (...)\n"
+                           "RESULT: PASS\nREFACTOR EXEMPT %s refactor: tidy add -- the suite passes\n"
+                           "TEST-ONLY EXEMPT %s test: more cases -- only test files changed\n"
+                           "TEST-ONLY EXEMPT %s test: more cases for b -- only test files changed\n" % (a, a, b))
+        self.assertIn("fix-tests test-only exemptions:\n  TEST-ONLY EXEMPT %s test: more cases --" % a, out)
+        self.assertIn("  TEST-ONLY EXEMPT %s test: more cases for b" % b, out)
+        self.assertEqual(out.count("TEST-ONLY EXEMPT "), 2, out)  # the progress line is not repeated
+        self.assertLess(out.index("fix-tests refactor exemptions:"), out.index("fix-tests test-only exemptions:"))
+
+    def test_exemptions_of_a_failed_run_are_listed_too(self):
+        a = "a" * 40
+        out = self.summary("RESULT: FAIL (0 passed, 1 failed, 0 without a verdict, 0 opted out, 1 refactor-exempt)\n"
+                           "REFACTOR EXEMPT %s refactor: tidy add -- the suite passes\n"
+                           "TEST-ONLY EXEMPT %s test: more -- only test files changed\n" % (a, a))
+        self.assertIn("fix-tests refactor exemptions:\n  REFACTOR EXEMPT %s refactor: tidy add" % a, out)
+        self.assertIn("fix-tests test-only exemptions:\n  TEST-ONLY EXEMPT %s test: more" % a, out)
+
+    def test_none_when_there_are_none(self):
+        for log in ("RESULT: PASS\n", None):
+            out = self.summary(log)
+            self.assertIn("fix-tests refactor exemptions: none", out)
+            self.assertIn("fix-tests test-only exemptions: none", out)
+            self.assertIn("fix-tests opt-outs (No-Test-Reason): none", out)
+
+
+class CiFixTestsWorkflow(unittest.TestCase):
+    """.github/workflows/ci.yml: fix-tests also runs on a push to main, and the jobs that run the suite have node and cargo."""
+
+    @staticmethod
+    def job(text, name):
+        m = re.search(r"^  %s:\n(.*?)(?=^  [a-z][a-z0-9-]*:\n)" % re.escape(name), text, re.M | re.S)
+        assert m, name
+        return m.group(1)
+
+    def setUp(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "ci.yml")) as f:
+            self.ci = f.read()
+
+    def test_fix_tests_runs_on_a_push_to_main_over_the_pushed_range(self):
+        self.assertRegex(self.ci, r"(?m)^on:\n  push:\n    branches: \[main\]\n")
+        job = self.job(self.ci, "fix-tests")
+        self.assertIn("github.event_name == 'push'", job)
+        self.assertIn("github.event_name == 'pull_request'", job)
+        self.assertIn("github.event.before", job)
+        self.assertIn("github.event.after", job)
+        self.assertIn("--push-before", job)
+        self.assertIn("fetch-depth: 0", job)
+        self.assertNotIn("continue-on-error", job)
+
+    def test_the_fix_tests_job_shows_on_the_commit_and_the_gate_runs_the_same_check(self):
+        # A failing job is a red check on the commit. The release gate runs the same script over everything since the tag.
+        self.assertIn("name: Fix commits have a test that fails on the parent", self.job(self.ci, "fix-tests"))
+        with open(os.path.join(S, "release-gate.sh")) as f:
+            gate = f.read()
+        self.assertIn('python3 "$tool" --since-last-tag --head HEAD', gate)
+
+    def test_neither_ci_nor_the_gate_replaces_the_suite(self):
+        # check-fix-tests.py refuses --suite-cmd in CI and in the gate; the gate also says so with an environment variable.
+        with open(os.path.join(S, "release-gate.sh")) as f:
+            gate = f.read()
+        self.assertNotIn("--suite-cmd", self.ci)
+        self.assertNotIn("--suite-cmd", gate)
+        self.assertIn('SPARKDOWN_RELEASE_GATE=1 python3 "$tool" --since-last-tag', gate)
+        self.assertNotIn("FIXTEST_ALLOW_SUITE_CMD", self.ci + gate)
+
+    def test_the_job_that_tests_the_script_has_the_full_history(self):
+        # The cutoff tests read commits from before the path rule, which a one-commit checkout does not have.
+        self.assertIn("fetch-depth: 0", self.job(self.ci, "fix-test-script"))
+
+    def test_the_job_that_tests_the_suite_end_to_end_has_node_and_cargo(self):
+        job = self.job(self.ci, "fix-test-script")
+        self.assertIn("actions/setup-node@", job)
+        self.assertIn("npm ci", job)
+        self.assertIn("dtolnay/rust-toolchain@", job)
+        self.assertIn("toolchain: stable", job)
+        self.assertIn('FIXTEST_REQUIRE_TOOLS: "1"', job)
+
+
 class ReleaseVersions(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="release-versions-")
