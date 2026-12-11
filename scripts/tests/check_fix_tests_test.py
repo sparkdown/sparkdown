@@ -18,6 +18,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1089,6 +1090,132 @@ class DependencyBumpTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         with open(out_file) as f:
             self.assertIn("node_dirs=frontend", f.read())
+
+
+class BumpInstallTest(unittest.TestCase):
+    """A change to an npm lockfile is tested against what the lockfile installs: npm ci in the worktree on the parent
+    and on the commit, not the node_modules of the checkout. npm and npx are small scripts here: npm ci writes
+    node_modules/.installed-from (the checksum of the lockfile it read), and vitest run fails when that does not
+    match the lockfile next to it."""
+
+    FAKE_NPM = """#!/bin/sh
+echo "npm $* in $PWD" >> "$FAKE_LOG"
+[ "$1" = ci ] || exit 2
+if [ -n "$FAKE_NPM_FAILS_ON" ] && grep -q "$FAKE_NPM_FAILS_ON" package-lock.json; then echo "npm ci: cannot install" >&2; exit 1; fi
+rm -rf node_modules
+mkdir node_modules
+cksum < package-lock.json > node_modules/.installed-from
+"""
+    FAKE_NPX = """#!/bin/sh
+echo "npx $* in $PWD" >> "$FAKE_LOG"
+[ "$3" = run ] || exit 0
+[ "$(cat node_modules/.installed-from)" = "$(cksum < package-lock.json)" ] || { echo "node_modules do not match package-lock.json"; exit 1; }
+"""
+    PKG = '{"name": "tiny-frontend", "private": true, "version": "0.0.1", "dependencies": {"left-pad": "^1.0.0"}}\n'
+
+    def setUp(self):
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.bin = tempfile.mkdtemp(prefix="fixtest-unit-bin-")
+        self.addCleanup(shutil.rmtree, self.bin, True)
+        for name, text in (("npm", self.FAKE_NPM), ("npx", self.FAKE_NPX)):
+            path = os.path.join(self.bin, name)
+            with open(path, "w") as f:
+                f.write(text)
+            os.chmod(path, 0o755)
+        self.log = os.path.join(self.r.work, "fake-tools.log")
+        self.r.write(".gitignore", "node_modules\n")
+        self.r.write("scripts/tests/ok.sh", "exit 0\n")
+        self.r.write("frontend/package.json", self.PKG)
+        self.r.write("frontend/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        # The checkout's own node_modules, as an earlier npm ci in it left them: they match the lockfile of the base.
+        self.host = os.path.join(self.r.dir, "frontend", "node_modules")
+        os.makedirs(self.host)
+        with open(os.path.join(self.host, ".installed-from"), "w") as f:
+            f.write(subprocess.run("cksum < frontend/package-lock.json", shell=True, cwd=self.r.dir, capture_output=True, text=True).stdout)
+        self.base = self.r.commit("base")
+
+    def tool_env(self, **extra):
+        return dict({"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_LOG": self.log}, **extra)
+
+    def calls(self, prefix):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as f:
+            return [line.strip() for line in f if line.startswith(prefix)]
+
+    def bump(self, message="chore(deps): bump left-pad", manifest=None):
+        if manifest:
+            self.r.write("frontend/package.json", manifest)
+        else:
+            self.r.write("frontend/package-lock.json", json.dumps(DependencyBumpTest.NPM_B) + "\n")
+        return self.r.commit(message)
+
+    def run_range(self, **env):
+        return self.r.check("--range", f"{self.base}..HEAD", env=self.tool_env(**env))
+
+    def test_a_lockfile_bump_installs_from_its_own_lockfile_on_both_sides(self):
+        sha = self.bump()
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"suite on the parent {self.base[:9]}: PASSED (2 step(s))", out)
+        self.assertIn(f"suite on the commit {sha[:9]}: PASSED (2 step(s))", out)
+        self.assertIn("1 refactor-exempt", out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 2, installs)
+        for line in installs:
+            self.assertTrue(line.endswith(os.path.join("wt", "frontend")), line)
+            self.assertNotIn(self.r.dir, line)
+
+    def test_the_checkouts_own_node_modules_are_left_as_they_were(self):
+        self.bump()
+        before = sorted(os.listdir(self.host))
+        with open(os.path.join(self.host, ".installed-from")) as f:
+            marker = f.read()
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(os.listdir(self.host)), before)
+        with open(os.path.join(self.host, ".installed-from")) as f:
+            self.assertEqual(f.read(), marker)
+
+    def test_a_bump_is_refused_when_the_install_fails_on_the_commit(self):
+        self.bump()
+        code, out = self.run_range(FAKE_NPM_FAILS_ON="sha512-bbb")
+        self.assertEqual(code, 1, out)
+        self.assertIn("npm ci failed in frontend for", out)
+        self.assertIn("refactor exemption refused: the suite could not run on the commit", out)
+        self.assertIn("adds or changes no test", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_a_bump_is_refused_when_the_install_fails_on_the_parent(self):
+        self.bump()
+        code, out = self.run_range(FAKE_NPM_FAILS_ON="sha512-aaa")
+        self.assertEqual(code, 1, out)
+        self.assertIn("refactor exemption refused: the suite could not run on the parent", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_a_manifest_only_bump_keeps_the_checkouts_node_modules(self):
+        self.bump(message="chore(deps): newer range", manifest=self.PKG.replace("^1.0.0", "^1.1.0"))
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        self.assertEqual(self.calls("npm"), [])
+
+    def test_a_refactor_after_a_bump_goes_back_to_the_checkouts_node_modules(self):
+        self.bump()
+        with mock.patch.dict(os.environ, self.tool_env()):
+            runner = cft.Runner(self.r.dir, self.r.work, 60)
+            self.addCleanup(runner.close)
+            runner.checkout(self.r.sh("git", "rev-parse", "HEAD"))
+            with runner.installing(["frontend"]):
+                runner.link_node_modules("frontend")
+            modules = os.path.join(runner.wt, "frontend", "node_modules")
+            self.assertFalse(os.path.islink(modules))
+            self.assertEqual(cft.npm_lock_dirs([cft.Change("frontend/package-lock.json"), cft.Change("a/package-lock.json", "D"),
+                                                cft.Change("frontend/package.json")]), ["frontend"])
+            runner.link_node_modules("frontend")
+            self.assertTrue(os.path.islink(modules))
+            self.assertEqual(os.path.realpath(modules), os.path.realpath(self.host))
 
 
 class SuiteCmdTest(unittest.TestCase):

@@ -76,7 +76,17 @@ removed, no package that changes may have an install script (a package with one 
 and version; in `Cargo.lock` the package names must stay, a package that moves must come from the crates.io registry (a `source` line equal to it), and a package with no source (a workspace or path crate) or from another source must not change, except for its dependency list. A new or removed dependency, a feature,
 a script, an edition, a name, a source change, a manifest that cannot be read, or any other changed
 path, makes it an ordinary change that needs a test. A bump must pass all three conditions above;
-the output calls it `dependency bump` and lists it as `REFACTOR EXEMPT`. A refactor
+the output calls it `dependency bump` and lists it as `REFACTOR EXEMPT`.
+
+A commit that changes a `package-lock.json` is tested against what that lockfile installs, not against the
+node_modules of the checkout: on each side (the parent, then the commit) the script runs
+`npm ci --no-audit --no-fund` in the package directory of the worktree, from the lockfile of the commit that is
+checked out there, and runs the suite on the result. The checkout's own node_modules are not read or changed. If an
+install fails (or `npm` is missing, or the install runs out of time), the exemption is refused and the output says so
+(`npm ci failed in frontend for <sha> (exit N)`), and the normal rule applies. A commit that changes only
+a manifest (a version in `package.json` with the lockfile as it was) keeps using the node_modules of the checkout,
+and so does every other commit. In CI the job's own `npm ci` step still runs first; the two installs in the worktree
+come on top of it. A refactor
 with a `No-Test-Reason` trailer is not exempt either (that trailer only covers
 documentation). Every exemption is listed at the end of the run as
 `REFACTOR EXEMPT <sha> <subject> -- ...`, and the release gate's summary repeats
@@ -128,6 +138,7 @@ script's own tests only: it does nothing unless `FIXTEST_ALLOW_SUITE_CMD=1` is s
 (the tests set it), and it is refused, with exit status 2, when `CI` is `true`, when `GITHUB_ACTIONS`
 is set, or when `SPARKDOWN_RELEASE_GATE` is set (the release gate sets it). `ci.yml` and
 `release-gate.sh` never pass the flag.
+The npm install for a lockfile change belongs to the default suite: with `--suite-cmd` nothing is installed.
 
 ### Commits from before the path rule
 

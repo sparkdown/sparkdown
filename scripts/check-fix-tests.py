@@ -36,6 +36,7 @@ vitest runs with --maxWorkers=2, and every test run is started with nice -n 19.
 import argparse
 import atexit
 import collections
+import contextlib
 import json
 import os
 import re
@@ -689,6 +690,9 @@ class Runner:
         os.makedirs(self.logs)
         git(repo, "worktree", "add", "--detach", "--quiet", self.wt, "HEAD")
         self.n = 0
+        self.head = None          # the commit checked out in the worktree
+        self.install_dirs = set()  # package dirs that get their own npm ci (see installing)
+        self.installed = {}       # package dir -> commit its node_modules was installed for
         atexit.register(self.close)
 
     def close(self):
@@ -700,14 +704,46 @@ class Runner:
     def checkout(self, sha):
         git(self.wt, "checkout", "--quiet", "--force", "--detach", sha)
         git(self.wt, "clean", "-fdq")
+        self.head = sha
+
+    @contextlib.contextmanager
+    def installing(self, dirs):
+        """Within the block, link_node_modules runs npm ci in these package dirs, for the commit that is checked out,
+        instead of linking the checkout's node_modules."""
+        self.install_dirs = set(dirs)
+        try:
+            yield
+        finally:
+            self.install_dirs = set()
 
     def link_node_modules(self, pkg):
-        src = os.path.join(self.repo, pkg, "node_modules")
         dst = os.path.join(self.wt, pkg, "node_modules")
+        if pkg in self.install_dirs:
+            self.install_node_modules(pkg, dst)
+            return
+        if pkg in self.installed:
+            # Packages installed for a bump must not reach the next commit: back to the checkout's node_modules.
+            shutil.rmtree(dst, ignore_errors=True)
+            del self.installed[pkg]
+        src = os.path.join(self.repo, pkg, "node_modules")
         if not os.path.isdir(src):
             raise RuntimeError(f"{os.path.join(pkg, 'node_modules')} is missing; run npm ci there first")
         if not os.path.lexists(dst):
             os.symlink(src, dst)
+
+    def install_node_modules(self, pkg, dst):
+        """npm ci in the worktree, from the lockfile of the commit that is checked out (once per commit)."""
+        if self.head is not None and self.installed.get(pkg) == self.head and os.path.isdir(dst) and not os.path.islink(dst):
+            return
+        if os.path.islink(dst):
+            os.unlink(dst)
+        elif os.path.isdir(dst):
+            shutil.rmtree(dst, ignore_errors=True)
+        self.installed.pop(pkg, None)
+        code, _, log = self.run(["npm", "ci", "--no-audit", "--no-fund"], os.path.join(self.wt, pkg))
+        if code != 0:
+            raise RuntimeError(f"npm ci failed in {pkg or '.'} for {short(self.head) if self.head else 'the checkout'} (exit {code}) [{log}]")
+        self.installed[pkg] = self.head
 
     def run(self, argv, cwd, env=None):
         self.n += 1
@@ -878,6 +914,12 @@ def parse_cargo_list(output):
     return names
 
 
+def npm_lock_dirs(changes):
+    """The package dirs whose package-lock.json the commit changes (not deletes)."""
+    return sorted({os.path.dirname(c.path) for c in changes
+                   if c.path.rsplit("/", 1)[-1] == "package-lock.json" and c.status != "D" and not c.special})
+
+
 def refactor_exempt(runner, unit, say, kind="refactor"):
     """A refactor: commit (or a dependency bump) that changes no test file is exempt when the full suite passes on
     the parent and on the commit and no test was removed. Return True when exempt; otherwise say why and return
@@ -891,12 +933,14 @@ def refactor_exempt(runner, unit, say, kind="refactor"):
         return False
     say(f"   {kind}: running the full suite on the parent and on the commit")
     lists = {}
+    # A change to an npm lockfile is tested against what that lockfile installs: npm ci in the worktree on each side.
     for label, sha in (("parent", unit.parent), ("commit", unit.sha)):
         try:
-            runner.checkout(sha)
-            status, detail, log = runner.run_suite()
-            if status == "passed":
-                lists[label] = runner.list_tests()
+            with runner.installing(npm_lock_dirs(unit.changes)):
+                runner.checkout(sha)
+                status, detail, log = runner.run_suite()
+                if status == "passed":
+                    lists[label] = runner.list_tests()
         except (RuntimeError, GitError) as e:
             say(f"   refactor exemption refused: the suite could not run on the {label} ({e}); the normal rule applies")
             return False
