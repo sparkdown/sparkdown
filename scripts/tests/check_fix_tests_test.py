@@ -1604,6 +1604,31 @@ class RealNpmLockfileTest(unittest.TestCase):
         self.refused("major", lambda p: p[""]["dependencies"].update({"left-pad": "~1.3.0"}))
         self.refused("minor", lambda p: p[""].update(name="other"))
 
+    def test_a_nested_copy_does_not_authorize_a_root_range_change(self):
+        """A nested node_modules/<pkg>/node_modules/<name> bump must not let the root range for
+        <name> change, and must not let a moving package gain or drop a dependency of that name,
+        when the top-level node_modules/<name> stayed put."""
+        def entry(name, version, deps=None):
+            pkg = {"version": version, "resolved": f"https://registry.npmjs.org/{name}/-/{name}-{version}.tgz",
+                   "integrity": f"sha512-{name}-{version}"}
+            if deps is not None:
+                pkg["dependencies"] = deps
+            return pkg
+
+        def lock(nested_ms, root_range="^2.1.3", other_ver="1.0.0", other_deps=None):
+            return {"name": "probe", "version": "1.0.0", "lockfileVersion": 3, "requires": True, "packages": {
+                "": {"name": "probe", "version": "1.0.0", "dependencies": {"lib": "^1.0.0", "ms": root_range, "other": "^1.0.0"}},
+                "node_modules/lib": entry("lib", "1.0.0", {"ms": "^2.0.0"}),
+                "node_modules/lib/node_modules/ms": entry("ms", nested_ms),
+                "node_modules/ms": entry("ms", "2.1.3"),
+                "node_modules/other": entry("other", other_ver, other_deps),
+            }}
+
+        old, new = lock("2.0.0"), lock("2.1.3")
+        self.assertTrue(self.ok(old, new))
+        self.assertFalse(self.ok(old, lock("2.1.3", root_range="^3.0.0")))
+        self.assertFalse(self.ok(old, lock("2.1.3", other_ver="1.0.1", other_deps={"ms": "^2.0.0"})))
+
     def test_a_package_that_does_not_move_keeps_its_ranges_and_engines(self):
         self.refused("major", lambda p: p["node_modules/left-pad"].update(engines={"node": ">=4"}))
         self.refused("transitive", lambda p: p["node_modules/debug"]["dependencies"].update(ms="^2.1.2"))

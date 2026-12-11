@@ -214,7 +214,9 @@ def npm_lock_bump_ok(old, new):
         return False
     if not all(isinstance(pa[k], dict) and isinstance(pb[k], dict) for k in pa):
         return False
-    bumped = {key.split("node_modules/")[-1] for key in pa if key and pa[key].get("version") != pb[key].get("version")}
+    # Top-level entries only (node_modules/<name>): a nested copy must not authorize the name.
+    bumped = {key.split("node_modules/")[-1] for key in pa
+              if key.count("node_modules/") == 1 and pa[key].get("version") != pb[key].get("version")}
     skip = NPM_MOVING_FIELDS + NPM_DEP_TABLES + ("engines",)
     for key in pa:
         x, y = pa[key], pb[key]
