@@ -15,6 +15,11 @@ Identifier patterns are checked too: a listed prefix followed by digits
 On a hit the output says only that a term from the list was used, and where
 (commit, or file and line). It never prints the term.
 
+--file also accepts one line as it is: the keychain lookup in scripts/release.sh
+that reads the updater key password (ALLOWED_FILE_LINES). The entry names that
+file and the line's exact text, so the same line in another file, or a changed
+version of it in scripts/release.sh, is still reported.
+
 Usage:
   check-wording.py --message-file FILE        commit-msg hook (comment lines ignored)
   check-wording.py --base A --head B          commits in A..B and CHANGELOG.md lines added since the merge base
@@ -41,6 +46,14 @@ SECTIONS = ("terms", "pairs", "allowed-pairs", "id-prefixes")
 
 MESSAGE_ERROR = "commit message uses a term from the wording list"
 LINE_ERROR = "line uses a term from the wording list"
+
+# (file relative to the repository root, the 1-based line number, the line's exact text). The text is built from
+# two pieces so this file does not contain the listed word itself.
+ALLOWED_FILE_LINES = (
+    ("scripts/release.sh", 277,
+     'elif SIGN_PASSWORD=$(sec'
+     + 'urity find-generic-password -a "$USER" -s sparkdown-updater-key -w 2>/dev/null); then'),
+)
 
 CAMEL = re.compile(r"([a-z0-9])([A-Z])")
 WORD = re.compile(r"[a-z0-9]+")
@@ -160,12 +173,26 @@ def check_range(base, head, lists, skip_bots):
     return hits
 
 
+def repo_relative(path):
+    """The path relative to the repository root (the parent of scripts/), or None outside it."""
+    root = os.path.dirname(HERE)
+    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(root))
+    return None if rel.startswith("..") else rel.replace(os.sep, "/")
+
+
+def allowed_file_line(path, number, line):
+    """True only for an exact (file, line number, text) entry in ALLOWED_FILE_LINES."""
+    rel = repo_relative(path)
+    return rel is not None and (rel, number, line) in ALLOWED_FILE_LINES
+
+
 def check_files(paths, lists):
     hits = 0
     for path in paths:
         with open(path, encoding="utf-8", errors="replace") as f:
-            for n, line in enumerate(f, 1):
-                if uses_listed_term(line, lists):
+            for n, raw in enumerate(f, 1):
+                line = raw.rstrip("\r\n")  # the line without its ending
+                if uses_listed_term(line, lists) and not allowed_file_line(path, n, line):
                     annotate(f"{path}:{n}: {LINE_ERROR}")
                     hits += 1
     return hits

@@ -186,6 +186,83 @@ class WordingRange(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
 
+class WordingFileAllowlist(unittest.TestCase):
+    """--file accepts one exact line in scripts/release.sh and nothing else."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="wording-allow-")
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        with open(os.path.join(ROOT, "scripts", "release.sh"), encoding="utf-8") as f:
+            self.lines = f.read().splitlines()
+        self.line = self.lines[276]
+
+    def check(self, path):
+        return run([sys.executable, os.path.join(S, "check-wording.py"), "--file", path])
+
+    def write(self, rel, text):
+        path = os.path.join(self.d, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def test_release_sh_passes(self):
+        p = self.check(os.path.join(ROOT, "scripts", "release.sh"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.lines[276], self.line)
+        self.assertTrue(self.line.startswith("elif SIGN_PASSWORD=$("), self.line[:20])
+
+    def test_the_same_line_in_another_file_is_flagged(self):
+        for rel in ("release.sh", "scripts/release-tag.sh", "other/scripts/release.sh", "copy.sh"):
+            with self.subTest(rel):
+                p = self.check(self.write(rel, "echo before\n" + self.line + "\n"))
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn(":2: " + NEUTRAL_LINE, p.stdout)
+
+    def test_a_copy_of_release_sh_outside_the_repo_is_flagged(self):
+        p = self.check(self.write("scripts/release.sh", "\n".join(self.lines) + "\n"))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn(":277: " + NEUTRAL_LINE, p.stdout)
+
+    def test_a_changed_version_of_the_line_is_flagged(self):
+        real = os.path.join(ROOT, "scripts", "release.sh")
+        with open(real, encoding="utf-8") as f:
+            original = f.read()
+        def restore():
+            with open(real, "w", encoding="utf-8") as f:
+                f.write(original)
+        self.addCleanup(restore)
+        changed = {
+            "trailing space": self.line + " ",
+            "leading space": " " + self.line,
+            "extra argument": self.line.replace(" -w 2>", " -g -w 2>"),
+            "other service": self.line.replace("sparkdown-updater-key", "sparkdown-other-key"),
+            "moved, with the original kept": None,
+        }
+        for label, text in changed.items():
+            with self.subTest(label):
+                lines = list(self.lines)
+                if text is None:
+                    lines.insert(10, self.line)   # the same text at another line of the same file
+                else:
+                    lines[276] = text
+                with open(real, "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+                p = self.check(real)
+                self.assertEqual(p.returncode, 1, label + ": " + p.stdout + p.stderr)
+                self.assertIn(NEUTRAL_LINE, p.stdout)
+        with open(real, "w", encoding="utf-8") as f:
+            f.write(original)
+        self.assertEqual(self.check(real).returncode, 0)
+
+    def test_the_allowlist_has_one_exact_entry(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("check_wording", os.path.join(S, "check-wording.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.ALLOWED_FILE_LINES, (("scripts/release.sh", 277, self.line),))
+
+
 class CommitPrefix(unittest.TestCase):
     def setUp(self):
         self.d = new_repo()
