@@ -720,10 +720,15 @@ class Runner:
 
     def install_all(self):
         """npm ci in every package dir of installing() that has a lockfile in the commit that is checked out (a
-        lockfile the commit adds is not there on the parent)."""
+        lockfile the commit adds is not there on the parent). A lockfile this side lacks must not keep the other
+        side's install: git clean leaves ignored node_modules, and only frontend is linked back afterward."""
         for pkg in sorted(self.install_dirs):
             if self.has_lockfile(pkg):
                 self.install_node_modules(pkg)
+            elif pkg in self.touched:
+                self.remove_modules(os.path.join(self.wt, pkg, "node_modules"))
+                self.touched.discard(pkg)
+                self.installed.pop(pkg, None)
 
     def has_lockfile(self, pkg):
         return os.path.isfile(os.path.join(self.wt, pkg, "package-lock.json"))
