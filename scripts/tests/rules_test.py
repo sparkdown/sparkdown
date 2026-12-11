@@ -915,6 +915,39 @@ class ReleaseManifestOnly(unittest.TestCase):
         self.assertEqual(self.gh.calls(), [])
 
 
+class GateSummaryExemptions(unittest.TestCase):
+    """The release gate's summary lists every No-Test-Reason opt-out and every refactor: exemption."""
+
+    def summary(self, log):
+        with open(os.path.join(S, "release-gate.sh")) as f:
+            src = f.read()
+        start = src.index("# Every No-Test-Reason opt-out that fix-tests accepted")
+        end = src.index('echo "total: ')
+        d = tempfile.mkdtemp(prefix="gate-summary-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        if log is not None:
+            with open(os.path.join(d, "fix-tests.log"), "w") as f:
+                f.write(log)
+        return run(["bash", "-c", src[start:end]], env={"LOGS": d}).stdout
+
+    def test_exemptions_are_listed(self):
+        a, b = "a" * 40, "b" * 40
+        out = self.summary("== commit x\n   REFACTOR EXEMPT: no test required for aaaaaaaaa (...)\n"
+                           "RESULT: PASS\nREFACTOR EXEMPT %s refactor: tidy add -- the suite passes\n"
+                           "REFACTOR EXEMPT %s refactor(ui): move a file -- the suite passes\n"
+                           "NO-TEST OPT-OUT %s docs: x -- Reason: y\n" % (a, b, a))
+        self.assertIn("fix-tests refactor exemptions:\n  REFACTOR EXEMPT %s refactor: tidy add" % a, out)
+        self.assertIn("  REFACTOR EXEMPT %s refactor(ui): move a file" % b, out)
+        self.assertEqual(out.count("REFACTOR EXEMPT "), 2, out)  # the progress line is not repeated
+        self.assertIn("fix-tests opt-outs (No-Test-Reason):\n  NO-TEST OPT-OUT %s" % a, out)
+
+    def test_none_when_there_are_none(self):
+        for log in ("RESULT: PASS\n", None):
+            out = self.summary(log)
+            self.assertIn("fix-tests refactor exemptions: none", out)
+            self.assertIn("fix-tests opt-outs (No-Test-Reason): none", out)
+
+
 class ReleaseVersions(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="release-versions-")

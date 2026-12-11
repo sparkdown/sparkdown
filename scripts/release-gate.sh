@@ -407,6 +407,13 @@ if [ -f "$LOGS/fix-tests.log" ] && grep -q '^NO-TEST OPT-OUT ' "$LOGS/fix-tests.
 else
   echo "fix-tests opt-outs (No-Test-Reason): none"
 fi
+# Every refactor: commit that fix-tests let through without a test (the suite passed on both sides).
+if [ -f "$LOGS/fix-tests.log" ] && grep -q '^REFACTOR EXEMPT [0-9a-f]\{40\} ' "$LOGS/fix-tests.log"; then
+  echo "fix-tests refactor exemptions:"
+  grep '^REFACTOR EXEMPT [0-9a-f]\{40\} ' "$LOGS/fix-tests.log" | sed 's/^/  /'
+else
+  echo "fix-tests refactor exemptions: none"
+fi
 echo "total: $(( $(date +%s) - START ))s   logs: $LOGS"
 if [ $FAILED -ne 0 ]; then
   [ ${#PENDING[@]} -gt 0 ] && echo "PENDING: ${PENDING[*]}"
