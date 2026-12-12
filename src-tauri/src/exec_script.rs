@@ -2,8 +2,8 @@
 //!
 //! Shared by the unit tests (`mod exec_script` in main.rs, reached as
 //! `crate::user_run::write_exec_script`) and by the integration tests under
-//! `tests/`, which include this file with `#[path]` because they cannot reach
-//! the crate. It uses only std.
+//! `tests/`, which include this file with `#[path]` and supply a local
+//! `crate::proc::command` because they cannot reach the app crate.
 
 use std::path::Path;
 
@@ -37,18 +37,18 @@ pub(crate) fn write_exec_script(path: &Path, body: &str) {
     start_once(path);
 }
 
-// The integration tests that include this file cannot reach `crate::proc::command`.
+// Integration tests that #[path]-include this file provide a local
+// `crate::proc::command` (they cannot reach the app crate's helper).
 #[cfg(unix)]
-#[allow(clippy::disallowed_methods)]
 fn start_once(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        match Command::new(path)
+        match crate::proc::command(path)
             .env(SCRIPT_READY_VAR, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

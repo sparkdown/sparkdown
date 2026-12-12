@@ -7,6 +7,18 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+// Stand-in for the app crate's `proc::command` so the shared #[path] helper
+// can spawn; integration tests cannot reach the real module.
+mod proc {
+    use std::ffi::OsStr;
+    use std::process::Command;
+
+    #[allow(clippy::disallowed_methods)]
+    pub fn command<S: AsRef<OsStr>>(program: S) -> Command {
+        Command::new(program)
+    }
+}
+
 #[path = "../src/exec_script.rs"]
 mod exec_script;
 
