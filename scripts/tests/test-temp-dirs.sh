@@ -239,7 +239,12 @@ for path in files:
             if g == "_":
                 continue
             for d in re.finditer(r"\bdrop\s*\(\s*" + re.escape(g) + r"\s*\)\s*;|\b" + re.escape(g) + r"\s*\.\s*close\s*\(\s*\)", body):
-                tail = re.sub(r"^\s*;?", "", body[d.end():])
+                # A close() may handle its result: .unwrap(), .expect(..) or ?.
+                tail = re.sub(
+                    r"^\s*(?:\.\s*unwrap\(\s*\)|\.\s*expect\([^)]*\)|\?)?\s*;?",
+                    "",
+                    body[d.end():],
+                )
                 if tail.strip():
                     report(a + d.start(), f"{name} drops the temp folder guard {g} before the end of the function")
     for want in FOLDER_TESTS.get(path, ()):
