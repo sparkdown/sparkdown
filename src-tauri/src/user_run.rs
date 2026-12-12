@@ -701,57 +701,10 @@ pub(crate) fn spawn_retrying_busy(cmd: &mut Command) -> std::io::Result<Child> {
     }
 }
 
-/// Set in the environment of the one start [`write_exec_script`] makes to see
-/// that the script can run; the line it adds to the script ends that start.
+/// Test helper that writes a script another program starts; see `exec_script.rs`.
 #[cfg(test)]
-const SCRIPT_READY_VAR: &str = "SPARKDOWN_SCRIPT_READY_CHECK";
-
-/// Test helper: write `body` (it starts with a `#!` line) to `path` as an
-/// executable script, and return only once the script can be started.
-///
-/// A script that was just written can still be open for writing in a child
-/// that another test thread is starting, until that child's exec, and an
-/// exec of the script fails with "Text file busy" until then. A program the
-/// test starts itself can use [`spawn_retrying_busy`]; git, tmux and a shell
-/// start the script on their own and cannot. So the script is started once
-/// here, with [`SCRIPT_READY_VAR`] set so that it ends before its own
-/// commands, and once that start works nothing holds it open for writing.
-#[cfg(test)]
-pub(crate) fn write_exec_script(path: &Path, body: &str) {
-    let (shebang, rest) = body.split_once('\n').expect("a script body has lines");
-    assert!(
-        shebang.starts_with("#!"),
-        "a script starts with #!: {body:?}"
-    );
-    std::fs::write(
-        path,
-        format!("{shebang}\n[ -z \"${{{SCRIPT_READY_VAR}}}\" ] || exit 0\n{rest}"),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let mut cmd = crate::proc::command(path);
-            cmd.env(SCRIPT_READY_VAR, "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            match spawn_retrying_busy(&mut cmd) {
-                Ok(mut child) => {
-                    child.wait().unwrap();
-                    return;
-                }
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
-                        && Instant::now() < deadline => {}
-                Err(e) => panic!("cannot start {}: {e}", path.display()),
-            }
-        }
-    }
-}
+#[allow(unused_imports)] // only the unix tests use it
+pub(crate) use crate::exec_script::write_exec_script;
 
 /// Run `argv` in `cwd` for up to `timeout`. Stdin is discarded. The first
 /// element is the program; the rest are arguments. No shell is started.

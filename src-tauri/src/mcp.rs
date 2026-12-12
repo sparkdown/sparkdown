@@ -6336,7 +6336,7 @@ mod tests {
 /// in, so tests can check where each probe spawns its child.
 #[cfg(all(test, unix))]
 pub(crate) mod cwd_probe {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -6409,15 +6409,13 @@ pub(crate) mod cwd_probe {
         pub(crate) fn new(tag: &str) -> Self {
             let dir = scratch_dir(tag);
             let script = dir.join("shell");
-            std::fs::write(
+            crate::user_run::write_exec_script(
                 &script,
-                format!(
+                &format!(
                     "#!/bin/sh\n{{ {REPORT_SCRIPT}; }} > \"$0.cwd\"\n\
                      printf '\\n__SD_PATH__%s\\n' \"$(pwd -P)\"\n"
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             Self { dir, script }
         }
 

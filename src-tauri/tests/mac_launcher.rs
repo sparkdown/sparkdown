@@ -4,9 +4,11 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+
+#[path = "../src/exec_script.rs"]
+mod exec_script;
 
 fn run_launcher(args: &[&str]) -> Vec<String> {
     run_launcher_at("Contents/Resources/resources/bin", args)
@@ -32,15 +34,13 @@ fn run_launcher_at(rel_bin_dir: &str, args: &[&str]) -> Vec<String> {
     fs::create_dir_all(&fake).unwrap();
     let log = root.join("open.log");
     let open = fake.join("open");
-    fs::write(
+    exec_script::write_exec_script(
         &open,
-        format!(
+        &format!(
             "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\n",
             log.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let path = format!(
         "{}:{}",
         fake.display(),
