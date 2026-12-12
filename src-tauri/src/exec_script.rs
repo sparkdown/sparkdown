@@ -37,18 +37,18 @@ pub(crate) fn write_exec_script(path: &Path, body: &str) {
     start_once(path);
 }
 
-// The integration tests that include this file cannot reach `crate::proc::command`.
+// `crate::proc` is src/proc.rs in the app and a small stand-in module in each
+// integration test that includes this file with #[path].
 #[cfg(unix)]
-#[allow(clippy::disallowed_methods)]
 fn start_once(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        match Command::new(path)
+        match crate::proc::command(path)
             .env(SCRIPT_READY_VAR, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

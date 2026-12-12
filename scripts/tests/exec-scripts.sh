@@ -217,6 +217,8 @@ for rel in sorted(rs_files()):
     calls[rel] = len(re.findall(r"\bwrite_exec_script\s*\(", nostr)) - len(re.findall(r"\bfn\s+write_exec_script\b", nostr))
     if rel == DEFINITION and not re.search(r"\bfn\s+write_exec_script\b", nostr):
         problems.append(f"{rel}: write_exec_script is not defined")
+    if rel == DEFINITION and re.search(r"\bCommand::new\b", nostr):
+        problems.append(f"{rel}: starts the script with Command::new; use crate::proc::command (proc::tests::no_raw_command_new_outside_proc rejects the raw call in src)")
 
 for rel, want in CALLS.items():
     if calls.get(rel, 0) < want:

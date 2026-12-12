@@ -7,6 +7,16 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+// exec_script.rs starts scripts through `crate::proc::command`; this test crate
+// has no src/proc.rs, so it gets a plain stand-in with the same name.
+#[cfg(unix)]
+mod proc {
+    #[allow(clippy::disallowed_methods)]
+    pub fn command<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command {
+        std::process::Command::new(program)
+    }
+}
+
 #[path = "../src/exec_script.rs"]
 mod exec_script;
 
