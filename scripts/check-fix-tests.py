@@ -53,7 +53,7 @@ SCRIPT_TEST_RE = re.compile(r"^scripts/tests/[^/]+\.(sh|py)$")
 
 def trailer(message, name):
     """Value of a "Name: value" trailer line (a leading bullet or quote mark is fine), or None."""
-    m = re.search(r"^[\s*>-]*" + re.escape(name) + r":[ \t]*(.*?)[ \t]*$", message, re.I | re.M)
+    m = re.search(r"^(?:[^\S\n]|[*>-])*" + re.escape(name) + r":[ \t]*(.*?)[ \t]*$", message, re.I | re.M)
     return m.group(1) if m else None
 
 
@@ -769,7 +769,7 @@ class Runner:
             if code != 0:
                 raise RuntimeError(f"vitest list failed (exit {code}) [{log}]")
             for line in out.splitlines():
-                if re.match(r"\S+\.[cm]?[jt]sx? > ", line):
+                if re.match(r"(?<!\S)\S+\.[cm]?[jt]sx? > ", line):
                     names[("vitest", line.strip())] += 1
         return names
 
@@ -868,11 +868,11 @@ def parse_cargo_list(output):
     names = collections.Counter()
     target = ""
     for line in output.splitlines():
-        m = re.match(r"\s*(?:Running|Doc-tests) (.+?)(?: \(|$)", line)
+        m = re.match(r"(?<!\s)\s*(?:Running|Doc-tests) (.+?)(?: \(|$)", line)
         if m:
             target = m.group(1)
             continue
-        m = re.match(r"(\S.*): test$", line)
+        m = re.match(r"(?<!\S)(\S.*): test$", line)
         if m:
             names[("rust", f"{target}: " + re.sub(r" \(line \d+\)$", "", m.group(1)))] += 1
     return names
