@@ -238,6 +238,11 @@ step npm-audit   npm_audit
 in_rust() { (cd "$REPO/src-tauri" && "$@"); }
 step cargo-fmt     in_rust cargo fmt --check
 step cargo-clippy  in_rust cargo clippy --all-targets -- -D warnings
+# The permission tests in context.rs skip themselves when the dir they make
+# read-only can still be removed, as it can for root; a skip must not stand in
+# for a pass, so the gate does not run them as root.
+not_root() { [ "$(id -u)" != 0 ] || { echo "the Rust tests must not run as root: permission tests would skip"; return 1; }; }
+step cargo-not-root not_root
 step cargo-test    in_rust cargo test
 
 # --- 5. fix commits have a test that fails on the parent -----------------------
