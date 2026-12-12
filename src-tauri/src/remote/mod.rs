@@ -2380,7 +2380,27 @@ pub fn tmux_redraw_session(session: &str) -> Result<(), String> {
 /// with commands.rs tests: a session left set (even briefly) reroutes local
 /// read_file/list_directory through the remote transport mid-test.
 #[cfg(test)]
-pub(crate) static TEST_SESSION_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static TEST_SESSION_LOCK: SessionLock = SessionLock::new();
+
+/// A lock for tests whose guard still comes out of lock() when an earlier
+/// holder panicked. A std Mutex stays marked as poisoned after that, so every
+/// later test that called .lock().unwrap() failed on the unwrap too: one failing
+/// test showed up as 20 or more, and the first panic was far above the end of
+/// the log. lock() keeps the std signature, so callers keep writing
+/// .lock().unwrap(), and it never returns an error.
+#[cfg(test)]
+pub(crate) struct SessionLock(Mutex<()>);
+
+#[cfg(test)]
+impl SessionLock {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(()))
+    }
+
+    pub(crate) fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, ()>> {
+        Ok(self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2390,6 +2410,26 @@ mod tests {
     use super::*;
 
     use super::TEST_SESSION_LOCK as TEST_LOCK;
+
+    #[test]
+    fn a_panic_while_holding_the_session_lock_does_not_fail_later_lockers() {
+        let lock = std::sync::Arc::new(SessionLock::new());
+        let holder = lock.clone();
+        let panicked = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("a test failed while it held the session lock");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(lock.0.is_poisoned(), "the panic marked the inner lock");
+        let guard = lock.lock();
+        assert!(guard.is_ok(), "a later test still gets the lock");
+        drop(guard);
+        assert!(
+            lock.lock().is_ok(),
+            "and gets it again after the first one is released"
+        );
+    }
 
     #[test]
     fn the_redraw_line_targets_exactly_one_session_and_each_of_its_clients() {
