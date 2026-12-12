@@ -29,3 +29,7 @@ node_modules/
 
 # A worktree may symlink node_modules (a symlink is not matched by "node_modules/").
 node_modules
+
+# Python cache files that the script tests write
+__pycache__/
+*.pyc
