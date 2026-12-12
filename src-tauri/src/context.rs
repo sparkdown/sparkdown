@@ -24,7 +24,7 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Max bytes we'll mirror for one unsaved buffer (agents don't need more, and
 /// this is rewritten on every debounced update). Shared with mcp.rs, which
@@ -227,42 +227,70 @@ const REMOVE_RETRY_BUDGET: Duration = Duration::from_millis(1000);
 /// Pause between two retries.
 const REMOVE_RETRY_PAUSE: Duration = Duration::from_millis(50);
 
+/// The retry time a removal may still use: what is left of `budget` after
+/// the time used so far.
+///
+/// `budget` counts time on the clock, not only the pauses that were asked
+/// for. A pause can last longer than asked when the machine is busy, and a
+/// removal attempt takes time too; both use up the budget. The pauses asked
+/// for also count, so a wait that returns early still uses up the budget.
+fn retry_time_left(budget: Duration, started: Instant, paused: Duration) -> Duration {
+    budget.saturating_sub(started.elapsed().max(paused))
+}
+
 /// [`remove_context_dir`] with the removal and the wait passed in, so a test
 /// can produce the Windows "access denied while another thread deletes it"
-/// result on any platform. `budget` is the wait still available; each wait
-/// is taken off it, so callers that share one budget share the deadline.
+/// result on any platform. `budget` is the time still available; the time
+/// this call takes is taken off it, so callers that share one budget share
+/// the deadline. A pause is cut to the time left, and no new attempt starts
+/// once the time is used up.
 fn remove_context_dir_with(
     dir: &Path,
     remove: &mut dyn FnMut(&Path) -> std::io::Result<()>,
     wait: &mut dyn FnMut(Duration),
     budget: &mut Duration,
 ) -> std::io::Result<()> {
+    let started = Instant::now();
+    let allowed = *budget;
+    let mut paused = Duration::ZERO;
     let mut first_denied: Option<std::io::Error> = None;
-    loop {
+    let outcome = loop {
         match remove(dir) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(()) => break Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 if dir_is_gone(dir) {
-                    return Ok(());
+                    break Ok(());
                 }
                 if first_denied.is_none() {
                     first_denied = Some(e);
                 }
-                if budget.is_zero() {
-                    break;
+                let left = retry_time_left(allowed, started, paused);
+                if left.is_zero() {
+                    break Err(None);
                 }
-                let pause = REMOVE_RETRY_PAUSE.min(*budget);
+                let pause = REMOVE_RETRY_PAUSE.min(left);
                 wait(pause);
-                *budget -= pause;
+                paused += pause;
+                if retry_time_left(allowed, started, paused).is_zero() {
+                    break Err(None);
+                }
             }
-            Err(e) => return Err(e),
+            Err(e) => break Err(Some(e)),
+        }
+    };
+    *budget = retry_time_left(allowed, started, paused);
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(Some(e)) => Err(e),
+        Err(None) => {
+            if dir_is_gone(dir) {
+                Ok(())
+            } else {
+                Err(first_denied.expect("set on the first access denied"))
+            }
         }
     }
-    if dir_is_gone(dir) {
-        return Ok(());
-    }
-    Err(first_denied.expect("set on the first access denied"))
 }
 
 /// `true` only when `dir` is confirmed missing. On Windows a dir that is
@@ -1754,5 +1782,41 @@ mod tests {
             Duration::ZERO
         );
         assert_eq!(stuck.iter().filter(|d| d.dir.exists()).count(), 3);
+    }
+
+    /// A wait that lasts three times as long as asked, like a pause that runs
+    /// late because the machine is busy.
+    fn late_wait(d: Duration) {
+        std::thread::sleep(d * 3);
+    }
+
+    fn always_denied(_: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ))
+    }
+
+    #[test]
+    fn retries_stop_at_the_deadline_when_pauses_run_late() {
+        let dir = std::env::temp_dir().join(format!("sd-ctx-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut budget = REMOVE_RETRY_BUDGET;
+        let started = std::time::Instant::now();
+        let result = remove_context_dir_with(&dir, &mut always_denied, &mut late_wait, &mut budget);
+        let elapsed = started.elapsed();
+        let still_there = dir.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        // Pauses that take three times as long still end near one budget.
+        // Counting only the pauses asked for waits about three budgets.
+        assert_eq!(
+            elapsed.saturating_sub(REMOVE_RETRY_BUDGET * 2),
+            Duration::ZERO
+        );
+        assert!(still_there);
     }
 }
