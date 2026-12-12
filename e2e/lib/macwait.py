@@ -57,3 +57,39 @@ class RefusalCounter:
         if REFUSAL in (stderr or ""):
             self.refused += 1
             raise AccessRefused(self.message())
+
+
+BASE_CHECKS = [
+    "two-windows", "one-process-focus", "cli-forward-keeps-b", "open-with-keeps-b", "window-menu",
+    "empty-reuse", "mcp-isolation", "red-close", "dock-reopen", "quit-prompt", "quit-prompt-menu",
+    "quit-prompt-bg-occluded", "quit-prompt-bg-occluded-menu", "quit-prompt-bg-minimized",
+]
+TMUX_CHECKS = ["quit-prompt-probe-timeout", "tmux-split-pane", "tmux-transient-failure", "tmux-nested-pty"]
+AFTER_CHECKS = ["restore", "must-pass-3"]
+TMUX_AFTER_CHECKS = ["must-pass-3-relaunched"]
+LAST_CHECKS = ["geometry-stable", "save-dialog-dir", "image-paste"]
+MANUAL_CHECKS = ["manual-gatekeeper", "manual-git-signing-credentials", "manual-spaces"]
+
+
+def planned_checks(tmux):
+    """(check ids in the order main() runs them, manual ids) for this tmux mode."""
+    ids = list(BASE_CHECKS)
+    if tmux:
+        ids += TMUX_CHECKS
+    ids += AFTER_CHECKS
+    if tmux:
+        ids += TMUX_AFTER_CHECKS
+    ids += LAST_CHECKS
+    return ids, list(MANUAL_CHECKS)
+
+
+def skipped_rows(done_ids, tmux, refused):
+    """Rows for the checks that did not run after a refusal: (id, status, detail). Checks still to run
+    are FAIL "skipped: System Events refused N calls"; the manual rows stay MANUAL, as when they run."""
+    ids, manual = planned_checks(tmux)
+    done = set(done_ids)
+    n = refused
+    detail = f"skipped: System Events refused {n} call{'' if n == 1 else 's'}"
+    rows = [(cid, "FAIL", detail) for cid in ids if cid not in done]
+    rows += [(cid, "MANUAL", "not reached: System Events refused calls") for cid in manual if cid not in done]
+    return rows

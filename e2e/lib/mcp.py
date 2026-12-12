@@ -57,6 +57,8 @@ def norm(p):
 def not_opened_note(name, ctx, earlier):
     """Text that says `name` was not opened by an earlier check: the app reports the folder has no
     window, or empty-reuse (the check that opens gamma) did not pass. "" when neither applies."""
+    if name != "gamma":
+        return ""
     prior = (earlier or {}).get("empty-reuse")
     prior_failed = prior is not None and prior != "PASS"
     if "is not open in SparkDown" in str(ctx) or prior_failed:

@@ -139,5 +139,59 @@ class McpIsolationNote(unittest.TestCase):
         self.assertIn("gamma: get_context failed: no reply", detail)
 
 
+class GammaNoteOnly(unittest.TestCase):
+    def isolation(self, folders, reply, earlier):
+        import mcp
+        fc = FakeClock()
+        real, real_context = mcp.time, mcp.context
+        mcp.time = types.SimpleNamespace(time=fc.clock, sleep=fc.sleep)
+        mcp.context = lambda exe, folder: reply
+        try:
+            return mcp.isolation_check("exe", folders, lambda *a: None, earlier=earlier)
+        finally:
+            mcp.time, mcp.context = real, real_context
+
+    def test_alpha_and_beta_failures_do_not_get_the_note(self):
+        for name in ("alpha", "beta"):
+            for reply in ((False, f"/tmp/x/{name} is not open in SparkDown. Open windows: none"), (False, "no reply")):
+                status, detail = self.isolation({name: f"/tmp/x/{name}"}, reply, {"empty-reuse": "FAIL"})
+                self.assertEqual(status, "FAIL")
+                self.assertNotIn("not opened by an earlier check", detail, name)
+                self.assertTrue(detail.startswith(f"{name}: get_context failed: "), detail)
+
+    def test_gamma_failure_still_gets_the_note(self):
+        status, detail = self.isolation({"gamma": "/tmp/x/gamma"}, (False, "no reply"), {"empty-reuse": "FAIL"})
+        self.assertIn("gamma was not opened by an earlier check (empty-reuse: FAIL)", detail)
+
+
+class SkippedRows(unittest.TestCase):
+    def test_remaining_checks_are_fail_skipped(self):
+        import macwait
+        done = ["two-windows", "one-process-focus"]
+        rows = macwait.skipped_rows(done, False, 1)
+        ids = [r[0] for r in rows]
+        self.assertNotIn("two-windows", ids)
+        self.assertEqual(ids[0], "cli-forward-keeps-b")
+        self.assertIn("restore", ids)
+        self.assertIn("image-paste", ids)
+        self.assertNotIn("tmux-nested-pty", ids)
+        fails = [r for r in rows if r[0] not in macwait.MANUAL_CHECKS]
+        self.assertTrue(fails)
+        for cid, status, detail in fails:
+            self.assertEqual((status, detail), ("FAIL", "skipped: System Events refused 1 call"), cid)
+
+    def test_tmux_mode_lists_the_tmux_checks(self):
+        import macwait
+        ids = [r[0] for r in macwait.skipped_rows([], True, 2)]
+        for cid in macwait.TMUX_CHECKS + ["must-pass-3-relaunched"]:
+            self.assertIn(cid, ids)
+        self.assertEqual(macwait.skipped_rows([], True, 2)[0][2], "skipped: System Events refused 2 calls")
+
+    def test_driver_records_the_skipped_rows_on_a_refusal_outside_a_check(self):
+        src = (ROOT / "e2e" / "macos" / "run.py").read_text(encoding="utf-8")
+        body = src[src.index("def run_main("):]
+        self.assertIn("macwait.skipped_rows(", body)
+
+
 if __name__ == "__main__":
     unittest.main()

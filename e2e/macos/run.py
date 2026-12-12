@@ -951,6 +951,9 @@ def run_main():
         return main()
     except macwait.AccessRefused as e:
         R.add("system-events", "FAIL", str(e), title="System Events accessibility access")
+        # The refusal came outside a check (after one, or between two): keep every row that is still to come.
+        for cid, status, detail in macwait.skipped_rows([c["id"] for c in R.checks], fixtures.TMUX, refusals.refused):
+            R.add(cid, status, detail)
         subprocess.run(["pkill", "-x", "sparkdown"])
         return R.write()
 
