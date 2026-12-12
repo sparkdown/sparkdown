@@ -38,7 +38,7 @@ def source_patterns():
         src = f.read()
     trailer = re.search(r'm = re\.search\(r"(\^.*?)\*" \+ re\.escape\(name\) \+ r"(:\[ \\t\]\*\(\.\*\?\)\[ \\t\]\*\$)"', src)
     vitest = re.search(r'if re\.match\(r"(.+?)", line\):\n\s+names\[\("vitest"', src)
-    running = re.search(r'm = re\.match\(r"((?:\(\?<!\\s\))?\\s\*\(\?:Running.+?)", line\)', src)
+    running = re.search(r'm = re\.match\(r"((?:\\A)?(?:\(\?<!\\s\))?\\s\*\(\?:Running.+?)", line\)', src)
     cargo = re.search(r'm = re\.match\(r"(.+?: test\$)", line\)', src)
     found = {"trailer": trailer, "vitest": vitest, "running": running, "cargo": cargo}
     missing = [k for k, v in found.items() if v is None]
@@ -61,7 +61,8 @@ INPUTS = {
                 ("line breaks and spaces", lambda n: "\n " * (n // 2) + "x")],
     "vitest": [("dots", lambda n: "." * n)],
     "running": [("tabs", lambda n: "\t" * n), ("spaces", lambda n: " " * n + "x")],
-    "cargo": [("letters", lambda n: "a" * n), ("dots", lambda n: "." * n)],
+    "cargo": [("letters", lambda n: "a" * n), ("dots", lambda n: "." * n),
+              ("short words", lambda n: "a " * (n // 2))],
 }
 
 
