@@ -954,7 +954,7 @@ mod tests {
         if !git_available() {
             return;
         }
-        let _guard = crate::remote::TEST_SESSION_LOCK.lock().unwrap();
+        let _guard = crate::remote::lock_session_for_test();
         let base = std::env::temp_dir().join(format!("sparkdown_wt_moved_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
@@ -1037,7 +1037,7 @@ mod tests {
         {
             return;
         }
-        let _guard = crate::remote::TEST_SESSION_LOCK.lock().unwrap();
+        let _guard = crate::remote::lock_session_for_test();
         let base =
             std::env::temp_dir().join(format!("sparkdown_git_symlink_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -2421,9 +2421,7 @@ mod tests {
         if !git_available() {
             return;
         }
-        let _guard = crate::remote::TEST_SESSION_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::remote::lock_session_for_test();
 
         static N: AtomicU32 = AtomicU32::new(0);
         let id = N.fetch_add(1, Ordering::Relaxed);

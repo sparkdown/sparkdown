@@ -1934,7 +1934,7 @@ mod tests {
 
     #[test]
     fn is_directory_returns_correct_value() {
-        let _session_guard = crate::remote::TEST_SESSION_LOCK.lock().unwrap();
+        let _session_guard = crate::remote::lock_session_for_test();
         let dir = std::env::temp_dir();
         assert!(is_directory_impl(dir.to_str().unwrap()));
         assert!(!is_directory_impl("/nonexistent/path"));

@@ -562,7 +562,7 @@ pub fn review_state_save(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::TEST_SESSION_LOCK as TEST_LOCK;
+    use crate::remote::lock_session_for_test;
 
     fn ch(path: &str, status: &str) -> ChangeRef {
         ChangeRef {
@@ -634,9 +634,7 @@ mod tests {
     #[test]
     fn local_stats_on_a_real_repo_and_fingerprint_invalidation() {
         // Other tests install a fake remote session; hold them off.
-        let _session = crate::remote::TEST_SESSION_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _session = crate::remote::lock_session_for_test();
         let dir = std::env::temp_dir().join(format!("sd-review-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -731,7 +729,7 @@ mod tests {
 
     #[test]
     fn remote_script_quotes_every_path_and_skips_empty_loops() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let s = remote_stats_script("/srv/repo", true, &["a b.md", "it's.md"], &["new.md"], q)
             .expect("remote_stats_script should succeed");
         assert!(s.contains("-C '/srv/repo'"));
@@ -786,9 +784,7 @@ mod tests {
         // block for 30s in `git diff --no-index`. With the `[ -f "$f" ]`
         // guard the FIFO yields the `-` unknown marker and the regular
         // untracked file still gets its numstat.
-        let _session = crate::remote::TEST_SESSION_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _session = crate::remote::lock_session_for_test();
         let dir = std::env::temp_dir().join(format!("sd-review-fifo-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

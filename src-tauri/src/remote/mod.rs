@@ -2382,14 +2382,21 @@ pub fn tmux_redraw_session(session: &str) -> Result<(), String> {
 #[cfg(test)]
 pub(crate) static TEST_SESSION_LOCK: Mutex<()> = Mutex::new(());
 
+/// Takes [`TEST_SESSION_LOCK`]. A test that panicked while holding it leaves
+/// the lock marked as poisoned; the next test still gets the lock, so one
+/// failing test shows up as one failure and not as a failure for every test
+/// that locks after it.
+#[cfg(test)]
+pub(crate) fn lock_session_for_test() -> std::sync::MutexGuard<'static, ()> {
+    TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::ssh::{
         classify_remote_watch_delta, parse_ssh_config, split_watch_fingerprint, ssh_argv,
     };
     use super::*;
-
-    use super::TEST_SESSION_LOCK as TEST_LOCK;
 
     #[test]
     fn the_redraw_line_targets_exactly_one_session_and_each_of_its_clients() {
@@ -2785,7 +2792,7 @@ Host *.example.com
 
     #[test]
     fn ssh_calls_set_fixed_options_on_the_command_line() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         // Background and agent-tool calls: host-key checking and no forwarding.
         let argv = ssh_argv("dev");
         for opt in [
@@ -2821,7 +2828,7 @@ Host *.example.com
 
     #[test]
     fn watch_and_git_scripts_run_on_remote() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let watch = ssh::watch_fingerprint_script("/home/u/proj")
             .expect("watch_fingerprint_script should succeed");
         assert!(watch.contains("core.fsmonitor=false"));
@@ -2849,7 +2856,7 @@ Host *.example.com
     #[cfg(unix)]
     #[test]
     fn watch_fingerprint_script_runs_under_local_sh() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let dir = std::env::temp_dir().join(format!("sd-watch-fp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -2922,7 +2929,7 @@ Host *.example.com
 
     #[test]
     fn password_only_fails_without_probe() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let hosts = parse_ssh_config(SAMPLE);
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let err = connect_with(&hosts, "passwordbox", "/tmp", |_h, _c| {
@@ -3058,7 +3065,7 @@ Host *.example.com
     #[test]
     #[ignore]
     fn live_first_connect_scan_trust_then_changed_key() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_session_for_test();
         let dest = std::env::var("SPARKDOWN_SSH_TEST_DEST").expect("SPARKDOWN_SSH_TEST_DEST");
         close_mux(&dest);
         let err = ssh_run(&dest, "true").unwrap_err();
@@ -3111,7 +3118,7 @@ Host *.example.com
     #[test]
     #[ignore]
     fn live_key_needs_agent() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_session_for_test();
         let alias = std::env::var("SPARKDOWN_SSH_TEST_PASS_ALIAS").expect("alias");
         let hosts = load_ssh_hosts().unwrap();
         let err = connect_with(&hosts, &alias, "~", ssh_run).unwrap_err();
@@ -3128,7 +3135,7 @@ Host *.example.com
     #[test]
     #[ignore]
     fn live_askpass_unlocks_passphrase_key_without_agent() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_session_for_test();
         assert!(
             std::env::var_os("SSH_AUTH_SOCK").is_none(),
             "run with SSH_AUTH_SOCK unset"
@@ -3292,7 +3299,7 @@ Host *.example.com
     fn typed_host_not_in_config_connects_through_ssh() {
         // #22: a host typed in the dialog (not in ~/.ssh/config) goes to ssh,
         // which applies the user's normal config, keys and agent.
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let seen = std::sync::Mutex::new(Vec::new());
         let s = connect_with(&[], "me@127.0.0.1:2222", "/", |h, _| {
             seen.lock().unwrap().push(h.to_string());
@@ -3315,7 +3322,7 @@ Host *.example.com
     #[test]
     #[ignore]
     fn live_remote_save_shows_in_changes() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_session_for_test();
         let dest = std::env::var("SPARKDOWN_SSH_TEST_DEST").expect("SPARKDOWN_SSH_TEST_DEST");
         let repo = std::env::var("SPARKDOWN_SSH_TEST_REPO").expect("SPARKDOWN_SSH_TEST_REPO");
         let s = connect_with(&[], &dest, &repo, ssh_run).unwrap();
@@ -3421,7 +3428,7 @@ Host *.example.com
 
     #[test]
     fn unreachable_maps_clear_error() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let hosts = parse_ssh_config("Host box\n  IdentityFile ~/.ssh/id_ed25519\n");
         let err = connect_with(&hosts, "box", "/tmp", |_h, _c| {
             Err("ssh: connect to host 10.255.255.1 port 22: Connection timed out".into())
@@ -3440,7 +3447,7 @@ Host *.example.com
 
     #[test]
     fn one_workspace_at_a_time() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let hosts =
             parse_ssh_config("Host a\n  IdentityFile ~/.ssh/a\nHost b\n  IdentityFile ~/.ssh/b\n");
         disconnect_now();
@@ -4103,7 +4110,7 @@ Host *.example.com
         assert_eq!(ssh::quote_cd_target("~/notes"), "\"$HOME\"/'notes'");
         assert_eq!(ssh::quote_cd_target("/abs/path"), "'/abs/path'");
 
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let hosts = parse_ssh_config("Host dev\n  IdentityFile ~/.ssh/id\n");
         disconnect_now();
         let seen = std::cell::RefCell::new(String::new());
@@ -4201,7 +4208,7 @@ Host *.example.com
     #[cfg(unix)]
     #[test]
     fn remote_git_status_script_runs_through_a_symlink() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         use std::fs;
         let git_ok = crate::proc::command("git")
             .arg("--version")
@@ -4249,7 +4256,7 @@ Host *.example.com
 
     #[test]
     fn remote_git_status_script_asks_for_the_way_up() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let script = git_status_script("/tmp/x").expect("git_status_script should succeed");
         assert_eq!(script.matches(GIT_SECTION_SEP).count(), 4, "{script}");
         assert!(script.contains("rev-parse --show-cdup"), "{script}");
@@ -4267,7 +4274,7 @@ Host *.example.com
 
     #[test]
     fn probe_captures_home_and_context_dir_lives_under_it() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let hosts = parse_ssh_config("Host dev\n  IdentityFile ~/.ssh/id\n");
         disconnect_now();
         let s = connect_with(&hosts, "dev", "~/proj", |_h, _c| {
@@ -4291,7 +4298,7 @@ Host *.example.com
     /// single-quoted part, whatever the folder name or the agent command.
     #[test]
     fn remote_terminal_command_holds_no_shell_specific_characters() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let hosts = parse_ssh_config("Host dev\n  IdentityFile ~/.ssh/id\n");
         disconnect_now();
         connect_with(&hosts, "dev", "~/proj", |_h, _c| {
@@ -4329,7 +4336,7 @@ Host *.example.com
     #[cfg(unix)]
     #[test]
     fn remote_terminal_command_runs_the_script() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let hosts = parse_ssh_config("Host dev\n  IdentityFile ~/.ssh/id\n");
         disconnect_now();
         connect_with(&hosts, "dev", "~/proj", |_h, _c| {
@@ -4373,7 +4380,7 @@ Host *.example.com
 
     #[test]
     fn remote_terminal_command_runs_launch_in_login_shell() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let hosts = parse_ssh_config("Host dev\n  IdentityFile ~/.ssh/id\n");
         disconnect_now();
         connect_with(&hosts, "dev", "~/proj", |_h, _c| {
@@ -4414,7 +4421,7 @@ Host *.example.com
 
     #[test]
     fn remote_tmux_sessions_hide_the_status_line_session_scoped() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let hosts = parse_ssh_config("Host dev\n  IdentityFile ~/.ssh/id\n");
         disconnect_now();
         connect_with(&hosts, "dev", "~/proj", |_h, _c| {
@@ -4618,7 +4625,7 @@ Host *.example.com
 
     #[test]
     fn remote_terminal_exports_the_mcp_socket_only_while_the_forward_is_live() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let hosts = parse_ssh_config("Host dev\n  IdentityFile ~/.ssh/id\n");
         disconnect_now();
         connect_with(&hosts, "dev", "~/proj", |_h, _c| {
@@ -4644,7 +4651,7 @@ Host *.example.com
     #[test]
     #[serial_test::serial(hostkey_cache)]
     fn remote_terminal_pins_host_key_algorithms_and_exports_the_window_token() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         let hosts = parse_ssh_config("Host dev\n  HostName dev.example\n");
         disconnect_now();
         connect_with(&hosts, "dev", "~/proj", |_h, _c| {
@@ -4990,7 +4997,7 @@ Host *.example.com
             eprintln!("SPARKDOWN_LIVE_HOST not set; skipping");
             return;
         };
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
 
         // Stand-in for the app's MCP server: answers tools/list with a marker.
         let local = std::env::temp_dir().join(format!("sd-live-{}.sock", std::process::id()));
@@ -5098,7 +5105,7 @@ Host *.example.com
     #[test]
     #[serial_test::serial(session)]
     fn pref_off_drains_remote_published_tracker_for_every_window() {
-        let _guard = TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_session_for_test();
         // Start clean: labels from earlier tests must not carry over.
         published_remote().clear();
         let sess_a = RemoteSession {
@@ -5130,7 +5137,7 @@ Host *.example.com
     #[test]
     #[serial_test::serial(session)]
     fn pref_off_without_any_remote_session_is_a_noop() {
-        let _guard = TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_session_for_test();
         published_remote().clear();
         clear_all_published_contexts();
         assert!(published_remote().is_empty());
@@ -5142,7 +5149,7 @@ Host *.example.com
     #[test]
     #[serial_test::serial(session)]
     fn forget_published_removes_only_the_named_label() {
-        let _guard = TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_session_for_test();
         published_remote().clear();
         let sess = RemoteSession {
             host: "hostA".into(),
@@ -5311,7 +5318,7 @@ mod image_tests {
 
     #[test]
     fn read_image_rejects_paths_outside_the_window_folder_before_ssh() {
-        let _guard = TEST_SESSION_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         set_session_for_test(Some(RemoteSession {
             host: "dev".into(),
             path: "/srv/proj".into(),
@@ -5343,7 +5350,7 @@ mod image_tests {
     // pass this check; that branch is the unchanged `cat` script.
     #[test]
     fn remote_read_file_with_folder_only_rejects_paths_outside_the_window_folder() {
-        let _guard = TEST_SESSION_LOCK.lock().unwrap();
+        let _guard = lock_session_for_test();
         set_session_for_test(Some(RemoteSession {
             host: "dev".into(),
             path: "/srv/proj".into(),

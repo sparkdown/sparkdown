@@ -3214,9 +3214,7 @@ mod tests {
 
     #[test]
     fn fetch_after_rejected_push_shows_behind() {
-        let _session = crate::remote::TEST_SESSION_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _session = crate::remote::lock_session_for_test();
         let sb = sandbox();
         let env = sb.env();
         let other = sb.other();
@@ -4789,9 +4787,7 @@ mod tests {
     fn discard_and_fetch_are_refused_in_remote_sessions() {
         // Process-global session map: serialize against remote connect tests and
         // always clear, even if an assert panics mid-body.
-        let _session = crate::remote::TEST_SESSION_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _session = crate::remote::lock_session_for_test();
         struct ClearSession;
         impl Drop for ClearSession {
             fn drop(&mut self) {
@@ -4982,9 +4978,7 @@ mod tests {
         // Remote connect tests install a session there under TEST_SESSION_LOCK;
         // without this lock, a parallel suite run returns Unsupported instead of
         // exercising the real non-fast-forward Rejected path.
-        let _session = crate::remote::TEST_SESSION_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _session = crate::remote::lock_session_for_test();
         let sb = sandbox();
         let env = sb.env();
         let other = sb.other();
@@ -5005,9 +4999,7 @@ mod tests {
     fn force_in_user_push_refspec_config_is_not_used() {
         // A `+` refspec in remote.origin.push would force; our explicit
         // refspec overrides it.
-        let _session = crate::remote::TEST_SESSION_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _session = crate::remote::lock_session_for_test();
         let sb = sandbox();
         let env = sb.env();
         sb.git(

@@ -5635,7 +5635,7 @@ mod tests {
         if !root.join(".git").exists() {
             return;
         }
-        let _guard = crate::remote::TEST_SESSION_LOCK.lock().unwrap();
+        let _guard = crate::remote::lock_session_for_test();
         let snap = Snapshot {
             workspace_root: Some(root.to_string_lossy().into_owned()),
             ..Snapshot::default()
