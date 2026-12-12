@@ -303,6 +303,29 @@ def fixed_bindings(src, masked, a, b):
                 break
             j += 1
         out.append((a + m.start(), m.group(1), literal_value(src[start:j])))
+    for m in re.finditer(r"\bconst\s+(\w+)\s*:[^=;]+=", masked[a:b]):
+        start = a + m.end()
+        j = masked.find(";", start)
+        j = b if j < 0 else j
+        out.append((a + m.start(), m.group(1), literal_value(src[start:j])))
+    # Plain assignment: name = ...; (not ==, =>, and not part of a let).
+    for m in re.finditer(r"(?:^|[;{}\s])(\w+)\s*=(?![=>])\s*", masked[a:b]):
+        before = masked[:a + m.start(1)].rstrip()
+        if before.endswith("let") or before.endswith("const") or before.endswith("mut"):
+            continue
+        start = a + m.end()
+        depth, j = 0, start
+        while j < b:
+            c = masked[j]
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth -= 1
+            elif c == ";" and depth <= 0:
+                break
+            j += 1
+        out.append((a + m.start(1), m.group(1), literal_value(src[start:j])))
+    out.sort(key=lambda e: e[0])
     return out
 
 
@@ -321,7 +344,13 @@ def visible_bindings(events, fns, pos):
     for at, name, v in events:
         if at >= pos:
             break
-        if lo is not None and not (lo <= at < hi):
+        # The binding counts only when it is in the same innermost function as
+        # pos: a nested function's binding does not reach the outer function.
+        blo, bhi = None, None
+        for _, fa, fb in fns:
+            if fa <= at < fb and (blo is None or fa > blo):
+                blo, bhi = fa, fb
+        if (blo, bhi) != (lo, hi):
             continue
         if v is None:
             out.pop(name, None)
@@ -353,6 +382,12 @@ for path in files:
 
     fns = []
     for a, b in spans:
+        # A bare #[test] or #[cfg(test)] fn at file level: the span is its body,
+        # so the fn itself is not found by searching inside the span.
+        head = masked[max(0, a - 400):a - 1]
+        own = re.search(r"\bfn\s+(\w+)\s*(?:<[^>{};]*>)?\s*\([^{};]*\)\s*(?:->[^{};]*)?$", head)
+        if own and masked[a - 1] == "{":
+            fns.append((own.group(1), a, b))
         fns += functions(masked, a, b)
         events = fixed_bindings(src, masked, a, b)
         span_fns = functions(masked, a, b)
@@ -362,11 +397,21 @@ for path in files:
                 report(a + t.start(), "a test builds a temp folder from a fixed name; use tempfile::tempdir()")
     for name, a, b in fns:
         body = masked[a:b]
-        for v in re.finditer(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*(?:std::)?env::temp_dir\(\)\s*;", body):
+        for v in re.finditer(r"(?:\blet\s+(?:mut\s+)?|(?:^|[;{}])\s*)(\w+)\s*=\s*(?:std::)?env::temp_dir\(\)\s*;", body):
             vn = re.escape(v.group(1))
             pat = r"(?:\b" + vn + r"|\b(?:std::path::)?Path(?:Buf)?::(?:new|from)\(\s*&?\s*" + vn + r"\s*\))\s*\.\s*join\("
             for j in re.finditer(pat, body[v.end():]):
                 at = a + v.end() + j.end()
+                # A later assignment or new let of the same name ends the
+                # temp_dir() binding, unless it assigns temp_dir() again.
+                stop = False
+                seg = body[v.end():a + v.end() + j.start()]
+                for r_ in re.finditer(r"(?:^|[;{}\s])(?:let\s+(?:mut\s+)?)?" + vn + r"\s*=(?![=>])\s*", seg):
+                    rhs = body[v.end() + r_.end():v.end() + r_.end() + 80]
+                    if not re.match(r"\s*(?:std::)?env::temp_dir\(\)", rhs):
+                        stop = True
+                if stop:
+                    continue
                 if fixed_arg(path, src, at, visible_bindings(fixed_bindings(src, masked, a, b), fns, at)):
                     report(at, f"{name} joins a fixed name onto the system temp folder; use tempfile::tempdir()")
         for d in re.finditer(r"\blet\s+_\s*(?::[^=;]+)?=[^;]*\b(?:tempdir|test_tree)\s*\(", body):
@@ -432,6 +477,22 @@ for path in files:
         for m in re.finditer(r"\blet\s+_\s*(?::[^=;]+)?=\s*(\w+)\s*;", body):
             if m.group(1) in owners:
                 report(a + m.start(), f"{name} moves the temp folder guard {m.group(1)} into _ and drops it at once")
+        # A guard moved into a Vec is dropped where the Vec is dropped.
+        vecs = {}
+        for g in list(owners):
+            for m in re.finditer(r"\b(\w+)\s*\.\s*push\s*\(\s*" + re.escape(g) + r"\s*\)", body):
+                if depth_at(m.start()) == 0:
+                    vecs.setdefault(m.group(1), m.start())
+            for m in re.finditer(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*vec!\s*\[\s*" + re.escape(g) + r"\s*\]", body):
+                if depth_at(m.start()) == 0:
+                    vecs.setdefault(m.group(1), m.start())
+        for v, at in vecs.items():
+            end = close_of_block(at) if depth_at(at) > 0 else len(body)
+            if depth_at(at) > 0 and body[end + 1:].strip():
+                report(a + at, f"{name} moves a temp folder guard into {v}, which ends before the end of the function")
+            for d in re.finditer(r"\bdrop\s*\(\s*" + re.escape(v) + r"\s*\)\s*;|\b" + re.escape(v) + r"\s*\.\s*(?:clear|drain)\s*\(", body):
+                if body[d.end():].strip():
+                    report(a + d.start(), f"{name} drops the temp folder guards in {v} before the end of the function")
         for g, at in owners.items():
             if at is None:
                 continue

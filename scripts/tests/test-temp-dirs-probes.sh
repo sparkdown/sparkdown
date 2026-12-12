@@ -10,12 +10,22 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 CHECK="$ROOT/scripts/tests/test-temp-dirs.sh"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+# Check the copy of the guard in HEAD, not the working tree: when
+# scripts/check-fix-tests.py runs the changed tests on the parent commit, it
+# writes the new test scripts into the working tree, so the working tree there
+# holds the new guard. HEAD is the parent during that run and the commit itself
+# otherwise.
+if git -C "$ROOT" rev-parse --verify -q HEAD >/dev/null 2>&1 &&
+    git -C "$ROOT" show HEAD:scripts/tests/test-temp-dirs.sh > "$WORK/guard.sh" 2>/dev/null; then
+    CHECK="$WORK/guard.sh"
+fi
 fails=0
 n=0
 
-# case <fail|pass> <name> <rust test body>
+# case <fail|pass> <name> <rust test body> [bare]
+# With bare, the body is written at file level instead of inside a #[cfg(test)] mod.
 case_() {
-    local want="$1" name="$2" body="$3"
+    local want="$1" name="$2" body="$3" bare="${4:-}"
     local d="$WORK/c$n"
     n=$((n + 1))
     mkdir -p "$d/src-tauri/src/remote"
@@ -25,12 +35,17 @@ case_() {
         git -C "$ROOT" show ":src-tauri/src/$f" > "$d/src-tauri/src/$f" 2>/dev/null ||
             cp "$ROOT/src-tauri/src/$f" "$d/src-tauri/src/$f"
     done
-    {
-        echo '#[cfg(test)]'
-        echo 'mod tests {'
-        printf '%s\n' "$body"
-        echo '}'
-    } > "$d/src-tauri/src/probe_case.rs"
+    if [ "$bare" = bare ]; then
+        # The case is written at file level, outside any module.
+        printf '%s\n' "$body" > "$d/src-tauri/src/probe_case.rs"
+    else
+        {
+            echo '#[cfg(test)]'
+            echo 'mod tests {'
+            printf '%s\n' "$body"
+            echo '}'
+        } > "$d/src-tauri/src/probe_case.rs"
+    fi
     git -C "$d" init -q .
     git -C "$d" add -A
     local out code
@@ -133,6 +148,60 @@ case_ pass "moved to another binding dropped at the end" '#[test]
 fn a() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); let moved = g; assert!(p.exists()); drop(moved); }'
 case_ pass "moved into an inner block that is the last statement" '#[test]
 fn a() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); assert!(p.exists()); { let inner = g; } }'
+
+# (a) Bare test functions at file level, outside any #[cfg(test)] mod
+case_ fail "bare #[test] fn: early drop" '#[test]
+fn bare_case() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); drop(g); assert!(p.exists()); }' bare
+case_ fail "bare #[test] fn: let _ = tempdir()" '#[test]
+fn bare_case() { let _ = tempfile::tempdir().unwrap(); }' bare
+case_ fail "bare #[test] fn: temp folder in a variable, fixed name" '#[test]
+fn bare_case() { let t = std::env::temp_dir(); let d = t.join("sparkdown_probe"); }' bare
+case_ fail "bare #[cfg(test)] fn: early drop" '#[cfg(test)]
+fn bare_case() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); drop(g); assert!(p.exists()); }' bare
+case_ pass "bare #[test] fn: own tempfile folder" '#[test]
+fn bare_case() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); assert!(p.exists()); }' bare
+case_ pass "bare #[test] fn: final drop" '#[test]
+fn bare_case() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); assert!(p.exists()); drop(g); }' bare
+
+# (b) A nested function's binding does not reach the outer function
+case_ fail "nested fn binds unique name, outer fixed name" '#[test]
+fn a() { let n = "sparkdown_probe"; fn helper() { let n = format!("p-{}", std::process::id()); let _ = n.len(); } let d = std::env::temp_dir().join(n); }'
+case_ pass "nested fn binds fixed name, outer unique name" '#[test]
+fn a() { let n = format!("p-{}", std::process::id()); fn helper() { let n = "sparkdown_probe"; let _ = n.len(); } let d = std::env::temp_dir().join(&n); }'
+case_ fail "nested fn binds unique name, outer fixed name, temp folder in a variable" '#[test]
+fn a() { let t = std::env::temp_dir(); let n = "sparkdown_probe"; fn helper() { let n = format!("p-{}", std::process::id()); let _ = n.len(); } let d = t.join(n); }'
+case_ pass "nested fn binds fixed name, outer unique name, temp folder in a variable" '#[test]
+fn a() { let t = std::env::temp_dir(); let n = format!("p-{}", std::process::id()); fn helper() { let n = "sparkdown_probe"; let _ = n.len(); } let d = t.join(&n); }'
+case_ fail "fixed name bound inside the nested fn itself" '#[test]
+fn a() { fn helper() { let n = "sparkdown_probe"; let d = std::env::temp_dir().join(n); let _ = d; } helper(); }'
+
+# (c) A temp_dir() binding reassigned to a unique folder
+case_ pass "temp folder variable reassigned to a unique folder" '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let mut t = std::env::temp_dir(); t = g.path().to_path_buf(); let f = t.join("file.txt"); assert!(f.starts_with(g.path())); }'
+case_ pass "temp folder variable shadowed by a unique folder" '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let t = std::env::temp_dir(); let t = g.path().to_path_buf(); let f = t.join("file.txt"); assert!(f.starts_with(g.path())); }'
+case_ fail "temp folder variable still the temp folder, fixed name" '#[test]
+fn a() { let t = std::env::temp_dir(); let d = t.join("sparkdown_probe"); let _ = d; }'
+case_ fail "temp folder variable reassigned to the temp folder again, fixed name" '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let mut t = g.path().to_path_buf(); t = std::env::temp_dir(); let d = t.join("sparkdown_probe"); let _ = d; }'
+
+# (d) const, plain assignment, guard moved into a Vec
+case_ fail "fixed name from a const" '#[test]
+fn a() { const NAME: &str = "sparkdown_probe"; let d = std::env::temp_dir().join(NAME); let _ = d; }'
+case_ pass "const with a fixed name that is not joined" '#[test]
+fn a() { let n = format!("probe-{}", std::process::id()); const NAME: &str = "sparkdown_probe"; let _ = NAME; let d = std::env::temp_dir().join(&n); let _ = d; }'
+case_ fail "fixed name from a plain assignment" '#[test]
+fn a() { let mut n = format!("p-{}", std::process::id()); n = "sparkdown_probe".to_string(); let d = std::env::temp_dir().join(&n); let _ = d; }'
+case_ pass "fixed name assigned, then assigned a unique name before the join" '#[test]
+fn a() { let mut n = String::new(); n = "sparkdown_probe".to_string(); n = format!("p-{}", std::process::id()); let d = std::env::temp_dir().join(&n); let _ = d; }'
+case_ fail "guard moved into a Vec that is dropped early" '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); let mut v = Vec::new(); v.push(g); drop(v); assert!(p.exists()); }'
+case_ fail "guard moved into a Vec that is cleared early" '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); let mut v = Vec::new(); v.push(g); v.clear(); assert!(p.exists()); }'
+case_ fail "guard moved into a vec![] binding dropped early" '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); let v = vec![g]; drop(v); assert!(p.exists()); }'
+case_ pass "guard moved into a Vec that lives to the end" '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); let mut v = Vec::new(); v.push(g); assert!(p.exists()); }'
 
 if [ "$fails" -ne 0 ]; then
     echo "$fails probe(s) failed"
