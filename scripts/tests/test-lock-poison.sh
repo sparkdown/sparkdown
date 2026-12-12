@@ -22,7 +22,8 @@ import os, re, subprocess, sys
 
 root = os.environ["ROOT"]
 
-PLAIN_MUTEX = re.compile(r"\bstatic\s+(TEST_\w*LOCK)\s*:\s*(?:std\s*::\s*sync\s*::\s*)?Mutex\b")
+MUTEX = r"(?:std\s*::\s*sync\s*::\s*)?Mutex\b"
+STATIC = re.compile(r"\bstatic\s+(TEST_\w*LOCK)\s*:\s*([^;=]+?)\s*=")
 
 
 def read_index(path):
@@ -49,17 +50,26 @@ def list_files():
     return sorted(n for n in names if n.endswith(".rs"))
 
 
+PREFIX = re.compile(r"(?:br|rb|r|b)(?P<h>#*)\"")
+
+
 def mask(s):
-    """The source with comments and string contents blanked (same length, same newlines)."""
+    """The source with comments and the contents of strings, byte strings, raw
+    strings and char literals blanked (same length, same newlines). Lifetimes
+    are kept."""
     out = list(s)
     i, n = 0, len(s)
 
     def blank(a, b):
-        for k in range(a, b):
+        for k in range(a, min(b, n)):
             if out[k] != "\n":
                 out[k] = " "
 
+    def ident(c):
+        return c.isalnum() or c == "_"
+
     while i < n:
+        c = s[i]
         if s.startswith("//", i):
             j = s.find("\n", i)
             j = n if j < 0 else j
@@ -76,15 +86,61 @@ def mask(s):
                     j += 1
             blank(i, j)
             i = j
-        elif s[i] == '"':
+        elif c in "rb" and not (i > 0 and ident(s[i - 1])) and (m := PREFIX.match(s, i)):
+            p = m.group(0)
+            if "r" in p[:-1 - len(m.group("h"))]:
+                close = '"' + m.group("h")
+                j = s.find(close, m.end())
+                if j < 0:
+                    blank(m.end(), n)
+                    i = n
+                else:
+                    blank(m.end(), j)
+                    i = j + len(close)
+            else:
+                # byte string b"..."
+                j = m.end()
+                while j < n and s[j] != '"':
+                    j += 2 if s[j] == "\\" else 1
+                blank(m.end(), j)
+                i = min(j + 1, n)
+        elif c == "b" and s.startswith("b'", i) and not (i > 0 and ident(s[i - 1])):
+            j = _char_end(s, i + 1)
+            if j is not None:
+                blank(i + 2, j)
+                i = j + 1
+            else:
+                i += 1
+        elif c == '"':
             j = i + 1
             while j < n and s[j] != '"':
                 j += 2 if s[j] == "\\" else 1
             blank(i + 1, j)
-            i = j + 1
+            i = min(j + 1, n)
+        elif c == "'":
+            j = _char_end(s, i)
+            if j is not None:
+                blank(i + 1, j)
+                i = j + 1
+            else:
+                i += 1
         else:
             i += 1
     return "".join(out)
+
+
+def _char_end(s, q):
+    """q is the index of the opening quote of a char literal. Returns the index
+    of the closing quote, or None if this is a lifetime or label."""
+    n = len(s)
+    if q + 1 < n and s[q + 1] == "\\":
+        j = q + 2
+        while j < n and s[j] != "'" and s[j] != "\n":
+            j += 1
+        return j if j < n and s[j] == "'" else None
+    if q + 2 < n and s[q + 2] == "'" and s[q + 1] != "'":
+        return q + 2
+    return None
 
 
 failures = []
@@ -94,9 +150,20 @@ for path in files:
     if src is None:
         continue
     masked = mask(src)
-    for m in PLAIN_MUTEX.finditer(masked):
-        line = src.count("\n", 0, m.start()) + 1
-        failures.append(f"FAIL {path}:{line}: {m.group(1)} is a plain Mutex; use SessionLock so a failed test does not fail every later test that takes the lock")
+    # Type aliases that stand for a plain Mutex, e.g. type TestLock = Mutex<()>;
+    aliases = set()
+    for t in re.finditer(r"\btype\s+(\w+)\s*(?:<[^>]*>)?\s*=\s*([^;]+);", masked):
+        if re.search(r"\b" + MUTEX, t.group(2)):
+            aliases.add(t.group(1))
+    for m in STATIC.finditer(masked):
+        ty = m.group(2)
+        lazy = re.match(r"(?:std\s*::\s*sync\s*::\s*)?LazyLock\s*<\s*(.*)>\s*$", ty, re.S)
+        inner = lazy.group(1).strip() if lazy else ty
+        plain = re.match(MUTEX, inner) is not None
+        alias = any(re.fullmatch(r"(?:\w+\s*::\s*)*" + re.escape(a) + r"(?:\s*<.*>)?", inner, re.S) for a in aliases)
+        if plain or alias:
+            line = src.count("\n", 0, m.start()) + 1
+            failures.append(f"FAIL {path}:{line}: {m.group(1)} is a plain Mutex; use SessionLock so a failed test does not fail every later test that takes the lock")
 
 if not files:
     print("FAIL no Rust files found under src-tauri")
