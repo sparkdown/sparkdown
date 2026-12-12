@@ -397,18 +397,39 @@ for path in files:
                 report(a + t.start(), "a test builds a temp folder from a fixed name; use tempfile::tempdir()")
     for name, a, b in fns:
         body = masked[a:b]
+        blocks, opens = [], []
+        for k, ch in enumerate(body):
+            if ch == "{":
+                opens.append(k)
+            elif ch == "}" and opens:
+                blocks.append((opens.pop(), k))
+        blocks += [(o, len(body)) for o in opens]
+
+        def block_end(pos):
+            """End of the innermost block around pos (the end of the function body at its own level)."""
+            best, end = -1, len(body)
+            for o, c in blocks:
+                if o < pos < c and o > best:
+                    best, end = o, c
+            return end
+
         for v in re.finditer(r"(?:\blet\s+(?:mut\s+)?|(?:^|[;{}])\s*)(\w+)\s*=\s*(?:std::)?env::temp_dir\(\)\s*;", body):
             vn = re.escape(v.group(1))
-            pat = r"(?:\b" + vn + r"|\b(?:std::path::)?Path(?:Buf)?::(?:new|from)\(\s*&?\s*" + vn + r"\s*\))\s*\.\s*join\("
-            for j in re.finditer(pat, body[v.end():]):
-                at = a + v.end() + j.end()
-                # A later assignment or new let of the same name ends the
-                # temp_dir() binding, unless it assigns temp_dir() again.
+            join_re = re.compile(r"(?:\b" + vn + r"|\b(?:std::path::)?Path(?:Buf)?::(?:new|from)\(\s*&?\s*" + vn + r"\s*\))\s*\.\s*join\(")
+            again_re = re.compile(r"(?:^|[;{}\s])(?:let\s+(?:mut\s+)?)?(?P<n>" + vn + r")\s*=(?![=>])\s*")
+            scope_end = block_end(v.start(1))
+            for j in join_re.finditer(body, v.end()):
+                if j.start() >= scope_end:
+                    break
+                at = a + j.end()
+                # Between the binding and this join, an assignment or a new let of
+                # the same name ends the temp_dir() binding when it sits in a block
+                # that is still open at the join, unless it assigns temp_dir() again.
                 stop = False
-                seg = body[v.end():a + v.end() + j.start()]
-                for r_ in re.finditer(r"(?:^|[;{}\s])(?:let\s+(?:mut\s+)?)?" + vn + r"\s*=(?![=>])\s*", seg):
-                    rhs = body[v.end() + r_.end():v.end() + r_.end() + 80]
-                    if not re.match(r"\s*(?:std::)?env::temp_dir\(\)", rhs):
+                for r_ in again_re.finditer(body, v.end(), j.start()):
+                    if block_end(r_.start("n")) <= j.start():
+                        continue
+                    if not re.match(r"\s*(?:std::)?env::temp_dir\(\)", body[r_.end():r_.end() + 80]):
                         stop = True
                 if stop:
                     continue
@@ -490,7 +511,7 @@ for path in files:
             end = close_of_block(at) if depth_at(at) > 0 else len(body)
             if depth_at(at) > 0 and body[end + 1:].strip():
                 report(a + at, f"{name} moves a temp folder guard into {v}, which ends before the end of the function")
-            for d in re.finditer(r"\bdrop\s*\(\s*" + re.escape(v) + r"\s*\)\s*;|\b" + re.escape(v) + r"\s*\.\s*(?:clear|drain)\s*\(", body):
+            for d in re.finditer(r"\bdrop\s*\(\s*" + re.escape(v) + r"\s*\)\s*;|\b" + re.escape(v) + r"\s*\.\s*(?:clear\s*\(\s*\)|drain\s*\([^)]*\)(?:\s*\.\s*\w+\s*\([^)]*\))*)\s*;?", body):
                 if body[d.end():].strip():
                     report(a + d.start(), f"{name} drops the temp folder guards in {v} before the end of the function")
         for g, at in owners.items():

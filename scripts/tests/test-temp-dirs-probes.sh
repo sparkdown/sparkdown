@@ -203,6 +203,26 @@ fn a() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); l
 case_ pass "guard moved into a Vec that lives to the end" '#[test]
 fn a() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); let mut v = Vec::new(); v.push(g); assert!(p.exists()); }'
 
+# Reassignments after the join, scope of a reassignment, a last clear() or drain()
+case_ fail 'temp folder variable reassigned after the join' '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let mut t = std::env::temp_dir(); let d = t.join("sparkdown_probe"); t = g.path().to_path_buf(); let _ = (d, t); }'
+case_ fail 'temp folder variable shadowed after the join' '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let t = std::env::temp_dir(); let d = t.join("sparkdown_probe"); let t = g.path().to_path_buf(); let _ = (d, t); }'
+case_ pass 'temp folder variable reassigned in an inner block that also holds the join' '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let mut t = std::env::temp_dir(); if true { t = g.path().to_path_buf(); let f = t.join("file.txt"); let _ = f; } }'
+case_ fail 'temp folder variable shadowed in an inner block, fixed name joined after it' '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let t = std::env::temp_dir(); { let t = g.path().to_path_buf(); let _ = t.join("file.txt"); } let d = t.join("sparkdown_probe"); let _ = d; }'
+case_ fail 'temp folder variable rebound in a nested fn, fixed name joined in the outer fn' '#[test]
+fn a() { let t = std::env::temp_dir(); fn helper() { let t = std::path::PathBuf::from("x"); let _ = t; } let d = t.join("sparkdown_probe"); let _ = d; }'
+case_ pass 'temp folder variable bound, reassigned and joined in one inner block' '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); { let mut t = std::env::temp_dir(); t = g.path().to_path_buf(); let f = t.join("file.txt"); let _ = f; } }'
+case_ pass 'guard moved into a Vec that is cleared as the last statement' '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); let mut v = Vec::new(); v.push(g); assert!(p.exists()); v.clear(); }'
+case_ pass 'guard moved into a Vec that is drained as the last statement' '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); let mut v = Vec::new(); v.push(g); assert!(p.exists()); v.drain(..); }'
+case_ fail 'guard moved into a Vec that is drained early' '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); let mut v = Vec::new(); v.push(g); v.drain(..); assert!(p.exists()); }'
+
 if [ "$fails" -ne 0 ]; then
     echo "$fails probe(s) failed"
     exit 1
