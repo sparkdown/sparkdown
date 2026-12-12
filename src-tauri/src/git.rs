@@ -1617,17 +1617,10 @@ mod tests {
 
         let marker = base.join("marker");
         let marker_script = base.join("script.sh");
-        fs::write(
+        crate::user_run::write_exec_script(
             &marker_script,
-            format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
-        )
-        .unwrap();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&marker_script, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            &format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
+        );
 
         crate::proc::command(&git)
             .current_dir(&repo)
@@ -1770,7 +1763,6 @@ mod tests {
     fn filter_name_that_is_not_utf8_stops_the_git_call() {
         use std::fs;
         use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
 
         let git = git_bin();
         let base =
@@ -1792,12 +1784,10 @@ mod tests {
         }
         let marker = base.join("marker");
         let script = base.join("filter.sh");
-        fs::write(
+        crate::user_run::write_exec_script(
             &script,
-            format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
+        );
         let mut cfg = fs::OpenOptions::new()
             .append(true)
             .open(repo.join(".git").join("config"))
@@ -1878,15 +1868,10 @@ mod tests {
         let included = base.join("included.gitconfig");
         let marker = base.join("marker");
         let marker_script = base.join("script.sh");
-        fs::write(
+        crate::user_run::write_exec_script(
             &marker_script,
-            format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&marker_script, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            &format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
+        );
 
         fs::write(
             &included,
@@ -1981,15 +1966,10 @@ mod tests {
 
         let marker = base.join("marker");
         let marker_script = base.join("script.sh");
-        fs::write(
+        crate::user_run::write_exec_script(
             &marker_script,
-            format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&marker_script, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            &format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
+        );
 
         let set_ext_status = crate::proc::command(&git)
             .current_dir(&repo)
@@ -2139,18 +2119,13 @@ mod tests {
 
         let marker = base.join("uploadpack-ran");
         let marker_script = base.join("uploadpack.sh");
-        fs::write(
+        crate::user_run::write_exec_script(
             &marker_script,
-            format!(
+            &format!(
                 "#!/bin/sh\ntouch {}\nexec git-upload-pack \"$@\"\n",
                 marker.display()
             ),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&marker_script, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         crate::proc::command(&git)
             .current_dir(&clone)
@@ -2204,7 +2179,6 @@ mod tests {
         name: &str,
     ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
 
         let git = git_bin();
         let base = std::env::temp_dir().join(format!("sparkdown_{name}_{}", std::process::id()));
@@ -2227,8 +2201,10 @@ mod tests {
         let marker = base.join("marker");
         let hook = repo.join(".git/hooks/post-index-change");
         fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::user_run::write_exec_script(
+            &hook,
+            &format!("#!/bin/sh\ntouch {}\n", marker.display()),
+        );
 
         fs::write(repo.join("a.txt"), "initial\n").unwrap();
         for args in [vec!["add", "a.txt"], vec!["commit", "-q", "-m", "initial"]] {

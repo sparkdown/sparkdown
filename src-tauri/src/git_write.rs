@@ -2955,16 +2955,10 @@ mod tests {
         let sb = sandbox();
         let env = sb.env();
         let hook = sb.work.join(".git/hooks/pre-commit");
-        fs::write(
+        crate::user_run::write_exec_script(
             &hook,
             "#!/bin/sh\necho 'pre-commit hook says no' >&2\nexit 1\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         fs::write(sb.work.join("a.md"), "a\n").unwrap();
         let e = commit_impl(&root(&sb), "x", None, &env).unwrap_err();
         assert_eq!(e.kind, GitErrorKind::Hook, "{e:?}");
@@ -3838,18 +3832,13 @@ mod tests {
 
         let _ = fs::remove_file(&marker);
         let helper = sb.work.join("receive-and-mark");
-        fs::write(
+        crate::user_run::write_exec_script(
             &helper,
-            format!(
+            &format!(
                 "#!/bin/sh\ntouch {}\nexec git-receive-pack \"$@\"\n",
                 marker.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = fs::metadata(&helper).unwrap().permissions();
-        perm.set_mode(0o755);
-        fs::set_permissions(&helper, perm).unwrap();
+        );
         set_local(&sb, "remote.origin.receivepack", &helper.to_string_lossy());
         sb.commit_in(&sb.work, "p.md", "p\n", "local");
         let _ = fs::remove_file(&marker);
