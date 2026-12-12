@@ -5368,8 +5368,9 @@ mod image_tests {
     #[cfg(unix)]
     #[test]
     fn remote_image_script_runs_under_sh() {
-        let dir = std::env::temp_dir().join("sparkdown_test_remote_image_script");
-        std::fs::create_dir_all(&dir).unwrap();
+        // Each run gets its own folder, so parallel test processes do not share one.
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let img = dir.join("pic.PNG");
         std::fs::write(&img, [0u8, 1, 2, 255]).unwrap();
         let secret = dir.join("secret");
@@ -5397,8 +5398,8 @@ mod image_tests {
         assert!(parse_image_payload(&run(&dir.join("none.png")), "x").is_err());
         // An image beside the folder is refused, and so is a link inside the
         // folder that points to an image outside it.
-        let outside_dir = std::env::temp_dir().join("sparkdown_test_remote_image_outside");
-        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_guard = tempfile::tempdir().unwrap();
+        let outside_dir = outside_guard.path().to_path_buf();
         let outside = outside_dir.join("out.png");
         std::fs::write(&outside, [9u8, 9, 9]).unwrap();
         let out_link = dir.join("out-link.png");
@@ -5420,8 +5421,6 @@ mod image_tests {
             parse_image_payload(&run(&in_link), "x").unwrap(),
             vec![0u8, 1, 2, 255]
         );
-        let _ = std::fs::remove_dir_all(&outside_dir);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // `read_file(path, folder_only=true)` reads a symlink inside the folder
@@ -5429,14 +5428,12 @@ mod image_tests {
     #[cfg(unix)]
     #[test]
     fn remote_read_file_script_stays_inside_the_folder() {
-        let dir = std::env::temp_dir().join("sparkdown_test_remote_read_file_script");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let inside = dir.join("note.md");
         std::fs::write(&inside, b"hello\n").unwrap();
-        let outside_dir = std::env::temp_dir().join("sparkdown_test_remote_read_file_outside");
-        let _ = std::fs::remove_dir_all(&outside_dir);
-        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_guard = tempfile::tempdir().unwrap();
+        let outside_dir = outside_guard.path().to_path_buf();
         let elsewhere = outside_dir.join("other.md");
         std::fs::write(&elsewhere, b"other\n").unwrap();
         let escape = dir.join("k");
@@ -5465,8 +5462,6 @@ mod image_tests {
         // folder that points to another file inside it.
         assert_eq!(parse_read_payload(&run(&inside), "x").unwrap(), "hello\n");
         assert_eq!(parse_read_payload(&run(&in_link), "x").unwrap(), "hello\n");
-        let _ = std::fs::remove_dir_all(&outside_dir);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // On a host whose `readlink` has no `-f`, the image and file scripts
@@ -5476,8 +5471,8 @@ mod image_tests {
     #[cfg(unix)]
     #[test]
     fn image_and_file_scripts_without_readlink_f() {
-        let base = std::env::temp_dir().join(format!("sd-no-readlink-f-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base_guard = tempfile::tempdir().unwrap();
+        let base = base_guard.path().to_path_buf();
         let dir = base.join("root");
         let outside_dir = base.join("outside");
         std::fs::create_dir_all(&dir).unwrap();
@@ -5524,7 +5519,6 @@ mod image_tests {
             Err(AppError::InvalidPath(_))
         ));
         assert!(!String::from_utf8_lossy(&out).contains("elsewhere"));
-        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
@@ -5577,8 +5571,9 @@ mod mkdir_tests {
     #[cfg(unix)]
     #[test]
     fn remote_mkdir_script_runs_under_sh() {
-        let dir = std::env::temp_dir().join("sparkdown_test_remote_mkdir_script");
-        let _ = std::fs::remove_dir_all(&dir);
+        // Each run gets its own folder, so parallel test processes do not share one.
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let target = dir.join("a b").join("-c");
         for _ in 0..2 {
             // The second run hits an existing folder: still a success.
@@ -5590,7 +5585,6 @@ mod mkdir_tests {
             assert!(status.success());
             assert!(target.is_dir());
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
