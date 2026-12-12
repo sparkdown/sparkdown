@@ -59,6 +59,11 @@ FOLDER_TESTS = {
 # Fixed names that are not a test's own folder: on macOS the app puts its socket in
 # <temp folder>/sparkdown, and the test only compares against that path.
 ALLOWED_FIXED = {"src-tauri/src/mcp.rs": ("sparkdown",)}
+TEMP_JOIN = re.compile(
+    r"(?:\b(?:std::)?env::temp_dir\(\)"
+    r"|\b(?:std::path::)?Path(?:Buf)?::(?:new|from)\(\s*&?\s*(?:std::)?env::temp_dir\(\)\s*\))"
+    r"\s*\.\s*join\("
+)
 UNIQUE = re.compile(r"\btempfile::(?:tempdir|Builder)\b|\btest_tree\s*\(")
 
 
@@ -176,14 +181,129 @@ def functions(masked, a, b):
     return out
 
 
-def fixed_arg(path, src, at):
+def literal_value(expr):
+    """The text of a fixed name expression, or None when it is not a fixed name.
+
+    Fixed: a string literal, format! without a placeholder, concat! of fixed
+    parts, String::from / .to_string() / .to_owned() of a fixed part.
+    """
+    e = expr.strip()
+    while e.startswith("&"):
+        e = e[1:].strip()
+    m = re.fullmatch(r'"([^"]*)"(?:\s*\.\s*(?:to_string|to_owned|into)\s*\(\s*\))?', e)
+    if m:
+        return m.group(1)
+    m = re.fullmatch(r'format!\s*\(\s*"([^"]*)"\s*(?:,\s*)?\)', e)
+    if m:
+        return None if "{" in m.group(1) else m.group(1)
+    m = re.fullmatch(r"(?:String::from|PathBuf::from|Path::new)\s*\((.*)\)", e, re.S)
+    if m:
+        return literal_value(m.group(1))
+    m = re.fullmatch(r"concat!\s*\((.*)\)", e, re.S)
+    if m:
+        parts = [x for x in split_args(m.group(1))]
+        vals = [literal_value(x) for x in parts]
+        if parts and all(v is not None for v in vals):
+            return "".join(vals)
+        return None
+    return None
+
+
+def split_args(text):
+    out, depth, cur, q = [], 0, [], False
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if q:
+            cur.append(c)
+            if c == "\\":
+                if i + 1 < len(text):
+                    cur.append(text[i + 1])
+                i += 1
+            elif c == '"':
+                q = False
+        elif c == '"':
+            q = True
+            cur.append(c)
+        elif c in "([{":
+            depth += 1
+            cur.append(c)
+        elif c in ")]}":
+            depth -= 1
+            cur.append(c)
+        elif c == "," and depth == 0:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    if "".join(cur).strip():
+        out.append("".join(cur))
+    return out
+
+
+def call_arg(src, at):
+    """The argument text that starts at src[at], up to the ) that closes the call."""
+    depth, q, i = 0, False, at
+    while i < len(src):
+        c = src[i]
+        if q:
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                q = False
+        elif c == '"':
+            q = True
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return src[at:i]
+            depth -= 1
+        elif c == "," and depth == 0:
+            return src[at:i]
+        i += 1
+    return src[at:]
+
+
+IDENT = re.compile(r"&?\s*(\w+)\s*(?:\.\s*(?:as_str|as_ref|as_os_str)\s*\(\s*\)|\.\s*clone\s*\(\s*\))*$")
+
+
+def fixed_arg(path, src, at, fixed_vars=()):
     """True when the argument that starts at src[at] names a fixed folder."""
-    rest = src[at:at + 400].lstrip()
-    rest = rest.lstrip("&").lstrip()
-    m = re.match(r"\"([^\"]*)\"", rest) or re.match(r"format!\(\s*\"([^\"]*)\"", rest)
-    if not m or (m.group(0).startswith("format!") and "{" in m.group(1)):
+    arg = call_arg(src, at).strip()
+    v = literal_value(arg)
+    if v is None:
+        m = IDENT.fullmatch(arg)
+        if m and m.group(1) in fixed_vars:
+            v = fixed_vars[m.group(1)]
+    if v is None:
         return False
-    return m.group(1) not in ALLOWED_FIXED.get(path, ())
+    return v not in ALLOWED_FIXED.get(path, ())
+
+
+def fixed_bindings(src, masked, a, b):
+    """name -> text for the let bindings in a..b whose value is a fixed name."""
+    out = {}
+    for m in re.finditer(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=", masked[a:b]):
+        start = a + m.end()
+        # the statement end, found on the masked text
+        depth, j = 0, start
+        while j < b:
+            c = masked[j]
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth -= 1
+            elif c == ";" and depth <= 0:
+                break
+            j += 1
+        v = literal_value(src[start:j])
+        if v is not None:
+            out[m.group(1)] = v
+        else:
+            out.pop(m.group(1), None)
+    return out
 
 
 problems = []
@@ -210,16 +330,19 @@ for path in files:
     fns = []
     for a, b in spans:
         fns += functions(masked, a, b)
-        for t in re.finditer(r"\b(?:std::)?env::temp_dir\(\)\s*\.\s*join\(", masked[a:b]):
+        fvars = fixed_bindings(src, masked, a, b)
+        for t in re.finditer(TEMP_JOIN, masked[a:b]):
             at = a + t.end()
-            if fixed_arg(path, src, at):
+            if fixed_arg(path, src, at, fvars):
                 report(a + t.start(), "a test builds a temp folder from a fixed name; use tempfile::tempdir()")
     for name, a, b in fns:
         body = masked[a:b]
         for v in re.finditer(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*(?:std::)?env::temp_dir\(\)\s*;", body):
-            for j in re.finditer(r"\b" + re.escape(v.group(1)) + r"\s*\.\s*join\(", body[v.end():]):
+            vn = re.escape(v.group(1))
+            pat = r"(?:\b" + vn + r"|\b(?:std::path::)?Path(?:Buf)?::(?:new|from)\(\s*&?\s*" + vn + r"\s*\))\s*\.\s*join\("
+            for j in re.finditer(pat, body[v.end():]):
                 at = a + v.end() + j.end()
-                if fixed_arg(path, src, at):
+                if fixed_arg(path, src, at, fixed_bindings(src, masked, a, b)):
                     report(at, f"{name} joins a fixed name onto the system temp folder; use tempfile::tempdir()")
         for d in re.finditer(r"\blet\s+_\s*(?::[^=;]+)?=[^;]*\b(?:tempdir|test_tree)\s*\(", body):
             report(a + d.start(), f"{name} drops its temp folder guard at once (let _ = ...)")
@@ -247,6 +370,63 @@ for path in files:
                 )
                 if tail.strip():
                     report(a + d.start(), f"{name} drops the temp folder guard {g} before the end of the function")
+        # A guard moved to another binding, or into an inner block, is dropped
+        # where that binding ends. Track such moves inside the same function.
+        def depth_at(pos):
+            return body.count("{", 0, pos) - body.count("}", 0, pos)
+
+        def close_of_block(pos):
+            """End of the innermost block around pos, or len(body) at function level."""
+            depth = 0
+            for k in range(pos, len(body)):
+                if body[k] == "{":
+                    depth += 1
+                elif body[k] == "}":
+                    if depth == 0:
+                        return k
+                    depth -= 1
+            return len(body)
+
+        owners = {}  # binding -> (position of its let, depth)
+        for g in guards:
+            if g != "_":
+                owners[g] = None
+        moved = True
+        while moved:
+            moved = False
+            for m in re.finditer(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*(\w+)\s*;", body):
+                new, old = m.group(1), m.group(2)
+                if old in owners and new not in owners and new != "_":
+                    owners[new] = m.start()
+                    moved = True
+            for m in re.finditer(r"(?:^|[;{}]\s*)(\w+)\s*=\s*(\w+)\s*;", body):
+                new, old = m.group(1), m.group(2)
+                if old in owners and new not in owners and new != "_":
+                    owners[new] = m.start()
+                    moved = True
+        for m in re.finditer(r"\blet\s+_\s*(?::[^=;]+)?=\s*(\w+)\s*;", body):
+            if m.group(1) in owners:
+                report(a + m.start(), f"{name} moves the temp folder guard {m.group(1)} into _ and drops it at once")
+        for g, at in owners.items():
+            if at is None:
+                continue
+            # The binding lives until the end of its block. Inside an inner
+            # block that is the block's closing brace.
+            end = close_of_block(at) if depth_at(at) > 0 else len(body)
+            if body[end + 1:].strip():
+                report(a + at, f"{name} moves the temp folder guard {g} into a binding that ends before the end of the function")
+        for g in owners:
+            for d in re.finditer(r"\bdrop\s*\(\s*" + re.escape(g) + r"\s*\)\s*;|\b" + re.escape(g) + r"\s*\.\s*close\s*\(\s*\)", body):
+                if g in guards:
+                    continue
+                tail = re.sub(
+                    r"^\s*(?:\.\s*unwrap\(\s*\)|\.\s*expect\([^)]*\)|\?)?\s*;?",
+                    "",
+                    body[d.end():],
+                )
+                if tail.strip():
+                    report(a + d.start(), f"{name} drops the moved temp folder guard {g} before the end of the function")
+
     for want in FOLDER_TESTS.get(path, ()):
         hits = [f for f in fns if f[0] == want]
         if not hits:
