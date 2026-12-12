@@ -2474,7 +2474,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn agent_cli_marker_write_does_not_follow_an_existing_link() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("sd-marker-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let bin = root.join("bin");
@@ -2484,15 +2483,10 @@ mod tests {
         let target = root.join("target.txt");
         std::fs::write(&target, "keep me\n").unwrap();
         let wrapper = bin.join("mkdir");
-        std::fs::write(
-            &wrapper,
-            format!(
+        crate::user_run::write_exec_script(&wrapper, &format!(
                 "#!/bin/sh\n/bin/mkdir \"$@\" || exit $?\nfor a; do d=$a; done\nln -s {} \"$d/t\"\n",
                 target.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ));
         let script_path = root.join("agent-cli.sh");
         std::fs::write(&script_path, remote_agent_cli_script("sleep 4", "sleep", 1)).unwrap();
         let path = format!(
@@ -2665,9 +2659,7 @@ Host *.example.com
     fn probe_with_shell(shell_name: &str) -> String {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join(shell_name);
-        std::fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$2\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::user_run::write_exec_script(&fake, "#!/bin/sh\nprintf '%s\\n' \"$2\"\n");
         let out = crate::proc::command("sh")
             .arg("-c")
             .arg(detect_agent_probe(&["claude", "grok"]))
@@ -2684,13 +2676,7 @@ Host *.example.com
     fn launch_with_shell(shell_name: &str, launch: &str) -> (Option<i32>, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join(shell_name);
-        std::fs::write(
-            &fake,
-            "#!/bin/sh\n[ \"$1\" = -l ] && echo LOGIN && exit 0\nprintf 'BODY:%s\\n' \"$2\" >&2\n[ \"${0##*/}\" = fish ] && exit 0\neval \"$2\"\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::user_run::write_exec_script(&fake, "#!/bin/sh\n[ \"$1\" = -l ] && echo LOGIN && exit 0\nprintf 'BODY:%s\\n' \"$2\" >&2\n[ \"${0##*/}\" = fish ] && exit 0\neval \"$2\"\n");
         let out = crate::proc::command("sh")
             .arg("-c")
             .arg(format!(
@@ -3522,7 +3508,6 @@ Host *.example.com
     #[cfg(unix)]
     #[test]
     fn remote_agent_cli_script_runs_times_out_and_reports() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("sd-remote-cli-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3534,16 +3519,11 @@ Host *.example.com
         // that exits instantly makes that likely; real agents run far longer.
         // So `ok` and `fail` first wait until this run's watchdog (a sibling
         // process of the agent that already has a running `sleep`) is up.
-        std::fs::write(
-            &agent,
-            "#!/bin/sh\n\
+        crate::user_run::write_exec_script(&agent, "#!/bin/sh\n\
              wait_watchdog() { n=0; while [ $n -lt 100 ]; do\n\
              for c in $(pgrep -P $PPID); do [ \"$c\" = \"$$\" ] && continue; pgrep -x -P \"$c\" sleep >/dev/null 2>&1 && return; done\n\
              sleep 0.1; n=$((n + 1)); done; }\n\
-             case \"$1\" in ok) wait_watchdog; echo added;; fail) wait_watchdog; echo 'Error: bad config' >&2; exit 3;; hang) sleep 60;; esac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+             case \"$1\" in ok) wait_watchdog; echo added;; fail) wait_watchdog; echo 'Error: bad config' >&2; exit 3;; hang) sleep 60;; esac\n");
         let run = |arg: &str, secs: u64| {
             let script = remote_agent_cli_script(&format!("fakeagent {arg}"), "fakeagent", secs);
             let out = crate::proc::command("/bin/sh")
@@ -4341,15 +4321,10 @@ Host *.example.com
         std::fs::create_dir(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
         let fake_shell = tmp.path().join("fake-shell");
-        std::fs::write(
+        crate::user_run::write_exec_script(
             &fake_shell,
             "#!/bin/sh\nprintf '%s|%s' \"$1\" \"$(pwd -P)\"\n",
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         let (cmd, mode) = terminal_command(Some(dir.to_str().unwrap()), None, None).unwrap();
         assert_eq!(mode, "shell");
         let outer = cmd

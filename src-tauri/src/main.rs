@@ -7,6 +7,8 @@ mod cli_install;
 mod commands;
 mod config;
 mod context;
+#[cfg(test)]
+mod exec_script;
 mod file_index;
 mod fsio;
 mod git;

@@ -2040,16 +2040,13 @@ mod exec_tests {
 
     #[cfg(unix)]
     fn fake_git(dir: &Path, stderr_line: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("fakebin");
         std::fs::create_dir_all(&bin).unwrap();
         let script = bin.join("git");
-        std::fs::write(
+        crate::user_run::write_exec_script(
             &script,
-            format!("#!/bin/sh\necho '{stderr_line}' >&2\nexit 128\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho '{stderr_line}' >&2\nexit 128\n"),
+        );
         bin
     }
 

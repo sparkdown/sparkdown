@@ -701,6 +701,11 @@ pub(crate) fn spawn_retrying_busy(cmd: &mut Command) -> std::io::Result<Child> {
     }
 }
 
+/// Test helper that writes a script another program starts; see `exec_script.rs`.
+#[cfg(test)]
+#[allow(unused_imports)] // only the unix tests use it
+pub(crate) use crate::exec_script::write_exec_script;
+
 /// Run `argv` in `cwd` for up to `timeout`. Stdin is discarded. The first
 /// element is the program; the rest are arguments. No shell is started.
 pub fn run_argv(
@@ -1668,5 +1673,64 @@ mod tests {
         assert!(!out.timed_out);
         assert!(out.output.contains("oops"));
         assert_eq!(out.error, None);
+    }
+
+    /// A script that another writer still has open for writing cannot be
+    /// started ("Text file busy"); `write_exec_script` returns only after the
+    /// writer let go, and the script then runs its own commands. Linux only:
+    /// macOS starts such a script without complaint.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn write_exec_script_waits_for_a_writer_that_still_holds_the_file() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.sh");
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let err = crate::proc::command(&path)
+            .spawn()
+            .expect_err("busy while open for writing");
+        assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        let released = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&released);
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::SeqCst);
+            drop(writer);
+        });
+        write_exec_script(&path, "#!/bin/sh\necho ran\n");
+        assert!(
+            released.load(Ordering::SeqCst),
+            "returned while the file was still open for writing"
+        );
+        holder.join().unwrap();
+        let out = crate::proc::command(&path).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n");
+    }
+
+    /// The tests that write a script for git, tmux or a shell to start use
+    /// `write_exec_script`: `scripts/tests/exec-scripts.sh` fails when one of
+    /// them sets the execute bit itself, and `scripts/tests/skip-notes.sh` fails
+    /// when a test that needs enforced permissions can skip without a note.
+    #[test]
+    #[cfg(unix)]
+    fn scripts_for_git_tmux_and_shell_tests_are_written_by_the_helper() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for script in ["exec-scripts.sh", "skip-notes.sh"] {
+            let out = crate::proc::command("bash")
+                .arg(format!("scripts/tests/{script}"))
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{script}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

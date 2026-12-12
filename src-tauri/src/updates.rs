@@ -2489,7 +2489,6 @@ mod tests {
     /// stub that prints it.
     #[cfg(unix)]
     fn make_bundle(dir: &Path, version: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let app = dir.join("SparkDown.app");
         fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         fs::write(
@@ -2503,8 +2502,7 @@ mod tests {
         )
         .unwrap();
         let bin = app.join("Contents/MacOS/sparkdown");
-        fs::write(&bin, format!("#!/bin/sh\necho {version}\n")).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::user_run::write_exec_script(&bin, &format!("#!/bin/sh\necho {version}\n"));
         app
     }
 
