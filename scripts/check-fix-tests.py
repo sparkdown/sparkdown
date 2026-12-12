@@ -872,7 +872,7 @@ def parse_cargo_list(output):
         if m:
             target = m.group(1)
             continue
-        m = re.match(r"(?<!\S)(\S.*): test$", line)
+        m = re.match(r"^(\S.*): test$", line)
         if m:
             names[("rust", f"{target}: " + re.sub(r" \(line \d+\)$", "", m.group(1)))] += 1
     return names

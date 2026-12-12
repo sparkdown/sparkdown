@@ -61,7 +61,9 @@ INPUTS = {
                 ("line breaks and spaces", lambda n: "\n " * (n // 2) + "x")],
     "vitest": [("dots", lambda n: "." * n)],
     "running": [("tabs", lambda n: "\t" * n), ("spaces", lambda n: " " * n + "x")],
-    "cargo": [("letters", lambda n: "a" * n), ("dots", lambda n: "." * n)],
+    # Many short words: (?<!\S)(\S.*): test$ is quadratic under search (one start per word).
+    "cargo": [("letters", lambda n: "a" * n), ("dots", lambda n: "." * n),
+              ("words", lambda n: " ".join(["a"] * (n // 2)))],
 }
 
 

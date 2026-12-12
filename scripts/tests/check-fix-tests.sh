@@ -4,4 +4,5 @@
 # Run: bash scripts/tests/check-fix-tests.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-exec python3 scripts/tests/check_fix_tests_test.py "$@"
+python3 scripts/tests/check_fix_tests_test.py "$@"
+exec python3 scripts/tests/check_fix_tests_linear_test.py
