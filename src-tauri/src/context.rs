@@ -1805,6 +1805,7 @@ mod tests {
         let started = std::time::Instant::now();
         let result = remove_context_dir_with(&dir, &mut always_denied, &mut late_wait, &mut budget);
         let elapsed = started.elapsed();
+        let still_there = dir.exists();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             result.unwrap_err().kind(),
@@ -1816,6 +1817,6 @@ mod tests {
             elapsed.saturating_sub(REMOVE_RETRY_BUDGET * 2),
             Duration::ZERO
         );
-        assert!(dir.exists());
+        assert!(still_there);
     }
 }
