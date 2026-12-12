@@ -223,6 +223,18 @@ fn a() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); l
 case_ fail 'guard moved into a Vec that is drained early' '#[test]
 fn a() { let g = tempfile::tempdir().unwrap(); let p = g.path().to_path_buf(); let mut v = Vec::new(); v.push(g); v.drain(..); assert!(p.exists()); }'
 
+# A let shadow is block-scoped; a plain assignment carries over after its block
+case_ fail 'outer temp folder binding, let shadow in a closed inner block, fixed name joined after it' '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let t = std::env::temp_dir(); { let t = g.path().to_path_buf(); let _ = t; } let d = t.join("sparkdown_probe"); let _ = d; }'
+case_ pass 'temp folder variable assigned a unique folder in a closed inner block, joined after it' '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let mut t = std::env::temp_dir(); { t = g.path().to_path_buf(); } let f = t.join("file.txt"); let _ = f; }'
+case_ fail 'unique folder variable assigned the temp folder in a closed inner block, fixed name joined after it' '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let mut t = g.path().to_path_buf(); { t = std::env::temp_dir(); } let d = t.join("sparkdown_probe"); let _ = d; }'
+case_ fail 'unique folder variable assigned the temp folder in a closed inner block, then a nested block, fixed name' '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let mut t = g.path().to_path_buf(); if true { t = std::env::temp_dir(); } let d = t.join("sparkdown_probe"); assert!(d.starts_with(&t)); }'
+case_ fail 'temp folder variable assigned a unique folder in a closed inner block, then assigned the temp folder again' '#[test]
+fn a() { let g = tempfile::tempdir().unwrap(); let mut t = std::env::temp_dir(); { t = g.path().to_path_buf(); } t = std::env::temp_dir(); let d = t.join("sparkdown_probe"); let _ = d; }'
+
 if [ "$fails" -ne 0 ]; then
     echo "$fails probe(s) failed"
     exit 1

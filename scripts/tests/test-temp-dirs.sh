@@ -417,7 +417,12 @@ for path in files:
             vn = re.escape(v.group(1))
             join_re = re.compile(r"(?:\b" + vn + r"|\b(?:std::path::)?Path(?:Buf)?::(?:new|from)\(\s*&?\s*" + vn + r"\s*\))\s*\.\s*join\(")
             again_re = re.compile(r"(?:^|[;{}\s])(?:let\s+(?:mut\s+)?)?(?P<n>" + vn + r")\s*=(?![=>])\s*")
-            scope_end = block_end(v.start(1))
+            # A let binding ends with its block; a plain assignment t = temp_dir()
+            # changes the outer variable, so joins after that block still count.
+            if re.search(r"\blet\s+(?:mut\s+)?$", body[:v.start(1)]):
+                scope_end = block_end(v.start(1))
+            else:
+                scope_end = len(body)
             for j in join_re.finditer(body, v.end()):
                 if j.start() >= scope_end:
                     break
@@ -425,13 +430,18 @@ for path in files:
                 # Between the binding and this join, an assignment or a new let of
                 # the same name ends the temp_dir() binding when it sits in a block
                 # that is still open at the join, unless it assigns temp_dir() again.
-                stop = False
+                # Walk the assignments and lets of the same name in source order;
+                # the last one that still applies at the join decides. A let is
+                # block-scoped and stops applying when its block ends. A plain
+                # assignment changes the variable itself and keeps applying after
+                # its block ends.
+                tainted = True
                 for r_ in again_re.finditer(body, v.end(), j.start()):
-                    if block_end(r_.start("n")) <= j.start():
+                    is_let = re.search(r"\blet\s+(?:mut\s+)?$", body[:r_.start("n")]) is not None
+                    if is_let and block_end(r_.start("n")) <= j.start():
                         continue
-                    if not re.match(r"\s*(?:std::)?env::temp_dir\(\)", body[r_.end():r_.end() + 80]):
-                        stop = True
-                if stop:
+                    tainted = re.match(r"\s*(?:std::)?env::temp_dir\(\)", body[r_.end():r_.end() + 80]) is not None
+                if not tainted:
                     continue
                 if fixed_arg(path, src, at, visible_bindings(fixed_bindings(src, masked, a, b), fns, at)):
                     report(at, f"{name} joins a fixed name onto the system temp folder; use tempfile::tempdir()")
