@@ -10,6 +10,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
 import fixtures  # noqa: E402
 import image_paste  # noqa: E402
+import macwait  # noqa: E402
 import mcp  # noqa: E402
 from report import Report  # noqa: E402
 
@@ -19,15 +20,18 @@ R = Report("macOS" + fixtures.variant(), sys.argv[2])
 SUF = " — SparkDown"
 PROC = "sparkdown"
 step_n = [0]
+refusals = macwait.RefusalCounter()
 
 
 def osa(*lines, timeout=30):
+    refusals.before_call()
     args = ["osascript"]
     for line in lines:
         args += ["-e", line]
     p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     if p.returncode:
         R.log(f"osascript error: {p.stderr.strip()[:300]}")
+        refusals.after_failed_call(p.stderr)
     return p.stdout.strip()
 
 
@@ -365,12 +369,9 @@ def main():
 
     def two_windows():
         cli(B)
-        w = wait_for(lambda: titled(["alpha", "beta"]) <= set(windows()) and windows(), 20)
+        result = macwait.two_windows(windows, procs, titled(["alpha", "beta"]), 20)
         shot("two-windows")
-        n = procs()
-        if set(w) == titled(["alpha", "beta"]) and n == 1:
-            return "PASS", f"windows={w}; app processes={n}"
-        return "FAIL", f"windows={w}; app processes={n}"
+        return result
     R.run("two-windows", two_windows)
 
     def one_process_focus():
@@ -433,7 +434,7 @@ def main():
         if not got:
             return "FAIL", f"no empty window after ⌘⇧N: {windows()}"
         cli(C)
-        w = wait_for(lambda: ("gamma" + SUF) in windows() and windows(), 15)
+        w = macwait.wait_windows(windows, lambda ws: ("gamma" + SUF) in ws, 15)
         shot("gamma-in-empty")
         ok = set(w) == titled(["alpha", "beta", "gamma"]) and len(w) == n_mid
         entries, _ = window_menu_entries()
@@ -441,11 +442,12 @@ def main():
         return ("PASS" if ok and menu_ok else "FAIL"), f"empty window → {w}; Window menu entries={entries}"
     R.run("empty-reuse", empty_reuse)
 
-    R.run("mcp-isolation", lambda: mcp.isolation_check(BIN, {"alpha": A, "beta": B, "gamma": C}, R.log))
+    R.run("mcp-isolation", lambda: mcp.isolation_check(
+        BIN, {"alpha": A, "beta": B, "gamma": C}, R.log, earlier={c["id"]: c["status"] for c in R.checks}))
 
     def red_close():
         close_window("gamma" + SUF)
-        w = wait_for(lambda: ("gamma" + SUF) not in windows() and windows(), 10)
+        w = macwait.wait_windows(windows, lambda ws: ("gamma" + SUF) not in ws, 10)
         entries, _ = window_menu_entries()
         shot("red-close")
         ok = set(w) == titled(["alpha", "beta"]) and sorted(entries) == sorted(titled(["alpha", "beta"]))
@@ -654,7 +656,7 @@ def main():
             ds = dialogs()
             return "FAIL", f"app did not exit on a clean ⌘Q (saved={saved}); dialogs={ds}"
         launch()
-        w = wait_for(lambda: titled(["alpha", "beta"]) <= set(windows()) and windows(), 40)
+        w = macwait.wait_windows(windows, lambda ws: titled(["alpha", "beta"]) <= set(ws), 40)
         time.sleep(2)
         w = windows()
         shot("restored")
@@ -943,5 +945,15 @@ def main():
     return R.write()
 
 
+def run_main():
+    """main(); when System Events refuses a call outside a check, the run still writes its summary and fails."""
+    try:
+        return main()
+    except macwait.AccessRefused as e:
+        R.add("system-events", "FAIL", str(e), title="System Events accessibility access")
+        subprocess.run(["pkill", "-x", "sparkdown"])
+        return R.write()
+
+
 if __name__ == "__main__":
-    sys.exit(1 if main() else 0)
+    sys.exit(1 if run_main() else 0)

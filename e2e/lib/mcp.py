@@ -54,9 +54,21 @@ def norm(p):
     return os.path.normcase(os.path.realpath(p)) if p else p
 
 
-def isolation_check(exe, folders, log):
+def not_opened_note(name, ctx, earlier):
+    """Text that says `name` was not opened by an earlier check: the app reports the folder has no
+    window, or empty-reuse (the check that opens gamma) did not pass. "" when neither applies."""
+    prior = (earlier or {}).get("empty-reuse")
+    prior_failed = prior is not None and prior != "PASS"
+    if "is not open in SparkDown" in str(ctx) or prior_failed:
+        why = f" (empty-reuse: {prior})" if prior_failed else ""
+        return f"{name} was not opened by an earlier check{why}; "
+    return ""
+
+
+def isolation_check(exe, folders, log, earlier=None):
     """Each folder's agent sees its own workspace root; list_windows lists
-    them all. Returns (status, detail)."""
+    them all. `earlier` maps the ids of the checks already run to their status.
+    Returns (status, detail)."""
     roots = {}
     stale = []
     for name, path in folders.items():
@@ -71,7 +83,8 @@ def isolation_check(exe, folders, log):
                 break
             time.sleep(1.5)
         if not ok or not isinstance(ctx, dict):
-            return "FAIL", f"{name}: get_context failed: {str(ctx)[:200]}"
+            note = not_opened_note(name, ctx, earlier)
+            return "FAIL", f"{note or name + ': '}get_context failed: {str(ctx)[:200]}"
         if ctx.get("workspace_root") is None and ctx.get("updated_at") is None:
             # The window never published (#95 regression: a reused empty
             # window that adopted a folder from `sparkdown <dir>`). Check the
