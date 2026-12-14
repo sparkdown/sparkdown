@@ -162,9 +162,10 @@ class RustTest(unittest.TestCase):
         self.assertEqual(RUST_NEW.splitlines()[first - 1], "#[cfg(test)]")
         self.assertEqual(last, len(RUST_NEW.splitlines()))
 
-    def test_cfg_conditions_that_include_test_open_a_test_region(self):
+    def test_cfg_conditions_that_need_test_open_a_test_region(self):
         for cond in ("test", " test ", "all(test, unix)", "all(unix, test)", "all(unix, not(windows), test)",
-                     "any(test, feature = \"x\")", "all(any(test, windows), unix)", "all(test)"):
+                     "all(any(test, test), unix)", "any(test, all(test, unix))", "all(any(test, all(unix, test)), unix)",
+                     "all(test)", "any(test)"):
             src = "#[cfg(%s)]\nmod t {\n    #[test]\n    fn inner() { assert!(true); }\n}\n" % cond
             _, regions = cft.rust_tests(src)
             self.assertEqual(len(regions), 2, cond)
@@ -172,10 +173,19 @@ class RustTest(unittest.TestCase):
             _, regions = cft.rust_tests(src)
             self.assertEqual(regions, [(2, 6)], cond)
 
+    def test_cfg_conditions_that_also_build_outside_tests_do_not(self):
+        # any(test, X) builds whenever X holds, so a module under it can hold code that ships
+        for cond in ("any(test, unix)", "any(unix, test)", "any(test, feature = \"x\")", "any(test, not(unix))",
+                     "all(any(test, windows), unix)", "any(all(test, unix), windows)", "any(test, all(unix, windows))"):
+            src = "#[cfg(%s)]\nmod t {\n    fn helper() {}\n}\n" % cond
+            _, regions = cft.rust_tests(src)
+            self.assertEqual(regions, [], cond)
+
     def test_cfg_conditions_without_the_test_word_do_not(self):
         for cond in ("not(test)", "all(testing, unix)", "all(unix, not(test))", "any(not(test), unix)",
                      "all(feature = \"test\", unix)", "feature = \"test\"", "test = \"x\"", "unix",
-                     "all(unix, windows)", "all(my_test, unix)", "all(test_support, unix)", "all(unix, test_ok)"):
+                     "all(unix, windows)", "all(my_test, unix)", "all(test_support, unix)", "all(unix, test_ok)",
+                     "all(not(test), test_x)", "any()", "all()"):
             src = "#[cfg(%s)]\nmod t {\n    fn helper() {}\n}\n" % cond
             _, regions = cft.rust_tests(src)
             self.assertEqual(regions, [], cond)
@@ -202,7 +212,7 @@ class RustTest(unittest.TestCase):
             cft.rust_tests(src)
             self.assertLess(time.monotonic() - t0, 5, unit)
         t0 = time.monotonic()
-        self.assertFalse(cft.cfg_includes_test("all(" * 50000 + "test" + ")" * 50000 + "(" * 10) is False)
+        self.assertTrue(cft.cfg_requires_test("all(" * 50000 + "test" + ")" * 50000))
         self.assertLess(time.monotonic() - t0, 5)
 
     def test_raw_strings_chars_and_lifetimes(self):
