@@ -181,6 +181,51 @@ class RustTest(unittest.TestCase):
         self.assertIn("focused: None", patched)                     # the test helper change is
         self.assertIn("fn new_test()", patched)
 
+    def test_cfg_all_test_module_is_test_code(self):
+        src = textwrap.dedent('''\
+            fn prod() {}
+
+            #[cfg(all(test, unix))]
+            mod exec_tests {
+                /// helper
+                fn h() {}
+            }
+
+            #[cfg(any(test, feature = "x"))]
+            mod maybe_prod {
+                fn p() {}
+            }
+
+            #[cfg(not(test))]
+            mod not_tests {
+                fn q() {}
+            }
+        ''')
+        _, regions = cft.rust_tests(src)
+        lines = src.splitlines()
+        self.assertEqual([lines[a - 1] for a, _ in regions], ["#[cfg(all(test, unix))]"])
+        self.assertTrue(cft.cfg_requires_test("all(unix, test)"))
+        self.assertTrue(cft.cfg_requires_test("all(test, not(windows))"))
+        self.assertFalse(cft.cfg_requires_test("all(not(test), unix)"))
+        self.assertFalse(cft.cfg_requires_test("any(test, unix)"))
+
+    def test_overlay_applies_a_documented_test_in_a_cfg_all_test_module(self):
+        # A new test with a doc comment and #[cfg(unix)] above #[test], inside #[cfg(all(test, unix))]: the doc
+        # comment lines are outside the fn, so only the module region makes the hunk test code (main 2f9605e).
+        old = "fn prod() -> u8 { 1 }\n\n#[cfg(all(test, unix))]\nmod exec_tests {\n    #[test]\n    fn a() {}\n}\n"
+        new = ("fn prod() -> u8 { 2 }\n\n#[cfg(all(test, unix))]\nmod exec_tests {\n    #[test]\n    fn a() {}\n\n"
+               "    /// The fix must hold.\n    #[cfg(unix)]\n    #[test]\n    fn b() { assert_eq!(super::prod(), 2); }\n}\n")
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (("old.rs", old), ("new.rs", new)):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            diff = subprocess.run(["git", "diff", "--no-index", "-U0", "--no-color", "old.rs", "new.rs"], cwd=d,
+                                  capture_output=True, text=True).stdout
+        patched, names = cft.rust_overlay(old, new, diff)
+        self.assertEqual(names, ["b"])
+        self.assertIn("fn b()", patched)
+        self.assertIn("{ 1 }", patched)                             # the production change is not applied
+
     def test_new_file_is_taken_whole(self):
         patched, names = cft.rust_overlay(None, RUST_NEW, "")
         self.assertEqual(patched, RUST_NEW)

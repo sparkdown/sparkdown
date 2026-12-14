@@ -422,7 +422,31 @@ def match_brace(masked, open_idx):
 
 ATTRS = r"(?:\s*#\[[^\]]*\])*\s*"
 TEST_FN_RE = re.compile(r"#\[\s*test\s*\]" + ATTRS + r"(?:pub\s+)?(?:async\s+)?fn\s+(\w+)")
-CFG_TEST_MOD_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]" + ATTRS + r"(?:pub\s+)?mod\s+\w+\s*\{")
+# A test module: #[cfg(test)], or #[cfg(all(...))] with test as one of its top-level predicates, such as
+# #[cfg(all(test, unix))] (cfg_requires_test). #[cfg(any(test, ...))] and #[cfg(not(test))] also build outside
+# tests, so they are not test modules.
+CFG_TEST_MOD_RE = re.compile(r"#\[\s*cfg\s*\(\s*(test|all\s*\((?:[^()\]]|\([^()\]]*\))*\))\s*\)\s*\]" + ATTRS
+                             + r"(?:pub\s+)?mod\s+\w+\s*\{")
+
+
+def cfg_requires_test(expr):
+    """True when the cfg predicate builds only under test: test itself, or all(...) with test as a top-level item."""
+    expr = expr.strip()
+    if expr == "test":
+        return True
+    m = re.fullmatch(r"all\s*\((.*)\)", expr, re.S)
+    if not m:
+        return False
+    depth, part, parts = 0, [], []
+    for ch in m.group(1):
+        depth += (ch == "(") - (ch == ")")
+        if ch == "," and depth == 0:
+            parts.append("".join(part))
+            part = []
+        else:
+            part.append(ch)
+    parts.append("".join(part))
+    return any(p.strip() == "test" for p in parts)
 
 
 def rust_tests(src):
@@ -434,6 +458,8 @@ def rust_tests(src):
         return src.count("\n", 0, a) + 1, src.count("\n", 0, b) + 1
 
     for m in CFG_TEST_MOD_RE.finditer(masked):
+        if not cfg_requires_test(m.group(1)):
+            continue
         end = match_brace(masked, m.end() - 1)
         if end > 0:
             regions.append(lines(m.start(), end))

@@ -152,8 +152,8 @@ Then, in a temporary git worktree (your checkout is not touched):
 
 1. check out the parent and apply the new tests: vitest and script test files
    are taken from the fix commit; for Rust only the hunks inside test code
-   (`#[cfg(test)]` modules and `#[test]` fns, or a `tests/` directory) are
-   applied, so the fix itself is not;
+   (`#[cfg(test)]` and `#[cfg(all(test, ...))]` modules and `#[test]` fns, or
+   a `tests/` directory) are applied, so the fix itself is not;
 2. run them: **at least one must run and fail on an assertion**. The check
    reads this from the runners' output, not from exit codes alone:
    - cargo: a test reported `test <name> ... FAILED` whose
