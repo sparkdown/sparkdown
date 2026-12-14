@@ -128,8 +128,8 @@ at the end as `DEPENDABOT EXEMPT <sha> <subject> -- ...`.
 The author email is text in the commit: anyone who can push can write it, and the check does not read signatures.
 What the exemption accepts is therefore limited by the file and manifest rules above and by the suite, not by who
 wrote the commit. A commit whose lockfile change adds a package is judged only by the suite, so a review of a bump
-that adds or changes packages still matters. The release gate's summary does not list `DEPENDABOT EXEMPT` lines (they stay
-in the fix-tests log).
+that adds or changes packages still matters. The release gate's summary repeats the `DEPENDABOT EXEMPT` lines under
+"fix-tests dependabot exemptions" (or says `none`).
 
 ### The test-only exemption
 

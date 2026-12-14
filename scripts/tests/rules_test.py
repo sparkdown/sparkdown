@@ -916,7 +916,8 @@ class ReleaseManifestOnly(unittest.TestCase):
 
 
 class GateSummaryExemptions(unittest.TestCase):
-    """The release gate's summary lists every No-Test-Reason opt-out, every refactor: exemption and every test-only exemption."""
+    """The release gate's summary lists every No-Test-Reason opt-out, every refactor: exemption, every test-only exemption
+    and every dependabot exemption."""
 
     def summary(self, log):
         with open(os.path.join(S, "release-gate.sh")) as f:
@@ -960,6 +961,22 @@ class GateSummaryExemptions(unittest.TestCase):
                            "TEST-ONLY EXEMPT %s test: more -- only test files changed\n" % (a, a))
         self.assertIn("fix-tests refactor exemptions:\n  REFACTOR EXEMPT %s refactor: tidy add" % a, out)
         self.assertIn("fix-tests test-only exemptions:\n  TEST-ONLY EXEMPT %s test: more" % a, out)
+
+    def test_dependabot_exemptions_are_listed_next_to_the_other_ones(self):
+        a, b = "a" * 40, "b" * 40
+        out = self.summary("== commit x\n   DEPENDABOT EXEMPT: no test required for aaaaaaaaa (...)\n"
+                           "RESULT: PASS\nREFACTOR EXEMPT %s refactor: tidy add -- the suite passes\n"
+                           "TEST-ONLY EXEMPT %s test: more cases -- only test files changed\n"
+                           "DEPENDABOT EXEMPT %s build(deps): bump nix -- the suite passes on the parent and on the commit\n"
+                           "DEPENDABOT EXEMPT %s build(deps): bump group -- the suite passes on the parent and on the commit\n" % (a, a, a, b))
+        self.assertIn("fix-tests dependabot exemptions:\n  DEPENDABOT EXEMPT %s build(deps): bump nix" % a, out)
+        self.assertIn("  DEPENDABOT EXEMPT %s build(deps): bump group" % b, out)
+        self.assertEqual(out.count("DEPENDABOT EXEMPT "), 2, out)  # the progress line is not repeated
+        self.assertLess(out.index("fix-tests test-only exemptions:"), out.index("fix-tests dependabot exemptions:"))
+
+    def test_no_dependabot_exemptions_says_none(self):
+        for log in ("RESULT: PASS\n", None):
+            self.assertIn("fix-tests dependabot exemptions: none", self.summary(log))
 
     def test_none_when_there_are_none(self):
         for log in ("RESULT: PASS\n", None):
