@@ -24,7 +24,7 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Max bytes we'll mirror for one unsaved buffer (agents don't need more, and
 /// this is rewritten on every debounced update). Shared with mcp.rs, which
@@ -110,13 +110,56 @@ fn is_context_key(name: &str) -> bool {
     name.len() == 16 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Whether context dirs may be listed and removed under `base`: it must be a
+/// real directory (not a link, junction or other reparse point) owned by the
+/// current user. Only reads metadata: unlike [`ensure_owned_dir`], it never
+/// creates `base` or changes its permissions, since the purge runs at startup,
+/// at exit and when the pref is switched off. `false` (nothing is removed)
+/// when `base` is missing, is a link, or belongs to another user.
+fn base_can_be_purged(base: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(base) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    base_owner_is_current_user(base, &meta)
+}
+
+#[cfg(unix)]
+fn base_owner_is_current_user(_base: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == current_euid()
+}
+
+#[cfg(windows)]
+fn base_owner_is_current_user(base: &Path, meta: &std::fs::Metadata) -> bool {
+    if windows_acl::is_reparse_point(meta) {
+        return false;
+    }
+    windows_acl::require_owner_is_current_user(base).is_ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn base_owner_is_current_user(_base: &Path, _meta: &std::fs::Metadata) -> bool {
+    // Other platforms: symlink_metadata already turned down a link.
+    true
+}
+
 /// Remove every context dir under `base` whose name is not in `keep`.
 /// Only real directories with a key-shaped name are removed; a link is
 /// left alone, so nothing outside `base` is touched. Errors are ignored.
+/// All dirs share one retry budget (see [`remove_context_dirs`]).
 fn remove_context_dirs_in(base: &Path, keep: &HashSet<String>) {
+    // A link at `base` itself would make `read_dir` and `remove_dir_all`
+    // below work in the folder it points to.
+    if !base_can_be_purged(base) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(base) else {
         return;
     };
+    let mut dirs = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -127,9 +170,10 @@ fn remove_context_dirs_in(base: &Path, keep: &HashSet<String>) {
             .map(|m| m.file_type().is_dir())
             .unwrap_or(false);
         if is_dir {
-            let _ = remove_context_dir(&entry.path());
+            dirs.push(entry.path());
         }
     }
+    let _ = remove_context_dirs(&dirs);
 }
 
 /// Remove every local context dir on this machine: at startup (left over
@@ -158,9 +202,15 @@ pub fn release_window(label: &str) {
     // that is on its way out.
     crate::remote::forget_published(label);
     let Some(base) = context_root() else { return };
-    for key in release_keys(&mut written_dirs(), label) {
-        let _ = remove_context_dir(&base.join(key));
+    let freed = release_keys(&mut written_dirs(), label);
+    // As in `remove_context_dirs_in`: `base.join(key)` would go through a link
+    // at `base`. The window's entry is already dropped; only the removal on
+    // disk is skipped.
+    if !base_can_be_purged(&base) {
+        return;
     }
+    let dirs: Vec<PathBuf> = freed.into_iter().map(|key| base.join(key)).collect();
+    let _ = remove_context_dirs(&dirs);
 }
 
 /// Drop `label`'s entry and return the ones no other window still uses.
@@ -184,50 +234,108 @@ fn release_keys(map: &mut HashMap<String, HashSet<String>>, label: &str) -> Vec<
 /// success only once the dir is actually gone (or a retry reports NotFound);
 /// otherwise the first error is returned. Other errors are returned at once.
 fn remove_context_dir(dir: &Path) -> std::io::Result<()> {
-    remove_context_dir_with(dir, &mut |p| std::fs::remove_dir_all(p), &mut |d| {
-        std::thread::sleep(d)
-    })
+    remove_context_dir_with(
+        dir,
+        &mut |p| std::fs::remove_dir_all(p),
+        &mut |d| std::thread::sleep(d),
+        &mut REMOVE_RETRY_BUDGET.clone(),
+    )
 }
 
-/// How long the retries of [`remove_context_dir`] wait in total.
+/// Remove several context dirs with one retry budget between them, so a
+/// purge of N stuck dirs waits about [`REMOVE_RETRY_BUDGET`] in total, not
+/// that long for each dir. The purge runs on the main thread (startup, exit,
+/// the pref switch and the window close handler), where a wait is a frozen
+/// window. Every dir still gets its own first attempt once the budget is
+/// spent, so a dir that can be removed right away is never skipped.
+/// Returns the first error after trying all of them.
+fn remove_context_dirs(dirs: &[PathBuf]) -> std::io::Result<()> {
+    let mut budget = REMOVE_RETRY_BUDGET;
+    let mut first_error: Option<std::io::Error> = None;
+    for dir in dirs {
+        let result = remove_context_dir_with(
+            dir,
+            &mut |p| std::fs::remove_dir_all(p),
+            &mut |d| std::thread::sleep(d),
+            &mut budget,
+        );
+        if let Err(e) = result {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// How long the retries of one [`remove_context_dir`], or of one
+/// [`remove_context_dirs`] call, wait in total.
 const REMOVE_RETRY_BUDGET: Duration = Duration::from_millis(1000);
 /// Pause between two retries.
 const REMOVE_RETRY_PAUSE: Duration = Duration::from_millis(50);
 
+/// The retry time a removal may still use: what is left of `budget` after
+/// the time used so far.
+///
+/// `budget` counts time on the clock, not only the pauses that were asked
+/// for. A pause can last longer than asked when the machine is busy, and a
+/// removal attempt takes time too; both use up the budget. The pauses asked
+/// for also count, so a wait that returns early still uses up the budget.
+fn retry_time_left(budget: Duration, started: Instant, paused: Duration) -> Duration {
+    budget.saturating_sub(started.elapsed().max(paused))
+}
+
 /// [`remove_context_dir`] with the removal and the wait passed in, so a test
 /// can produce the Windows "access denied while another thread deletes it"
-/// result on any platform.
+/// result on any platform. `budget` is the time still available; the time
+/// this call takes is taken off it, so callers that share one budget share
+/// the deadline. A pause is cut to the time left, and no new attempt starts
+/// once the time is used up.
 fn remove_context_dir_with(
     dir: &Path,
     remove: &mut dyn FnMut(&Path) -> std::io::Result<()>,
     wait: &mut dyn FnMut(Duration),
+    budget: &mut Duration,
 ) -> std::io::Result<()> {
-    let mut waited = Duration::ZERO;
+    let started = Instant::now();
+    let allowed = *budget;
+    let mut paused = Duration::ZERO;
     let mut first_denied: Option<std::io::Error> = None;
-    loop {
+    let outcome = loop {
         match remove(dir) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(()) => break Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 if dir_is_gone(dir) {
-                    return Ok(());
+                    break Ok(());
                 }
                 if first_denied.is_none() {
                     first_denied = Some(e);
                 }
-                if waited >= REMOVE_RETRY_BUDGET {
-                    break;
+                let left = retry_time_left(allowed, started, paused);
+                if left.is_zero() {
+                    break Err(None);
                 }
-                wait(REMOVE_RETRY_PAUSE);
-                waited += REMOVE_RETRY_PAUSE;
+                let pause = REMOVE_RETRY_PAUSE.min(left);
+                wait(pause);
+                paused += pause;
+                if retry_time_left(allowed, started, paused).is_zero() {
+                    break Err(None);
+                }
             }
-            Err(e) => return Err(e),
+            Err(e) => break Err(Some(e)),
+        }
+    };
+    *budget = retry_time_left(allowed, started, paused);
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(Some(e)) => Err(e),
+        Err(None) => {
+            if dir_is_gone(dir) {
+                Ok(())
+            } else {
+                Err(first_denied.expect("set on the first access denied"))
+            }
         }
     }
-    if dir_is_gone(dir) {
-        return Ok(());
-    }
-    Err(first_denied.expect("set on the first access denied"))
 }
 
 /// `true` only when `dir` is confirmed missing. On Windows a dir that is
@@ -376,9 +484,15 @@ fn agent_context_clear_impl(root: String) -> Result<(), String> {
     for keys in written_dirs().values_mut() {
         keys.remove(&key);
     }
-    let Some(dir) = context_dir_for(&root) else {
+    let Some(base) = context_root() else {
         return Ok(()); // Nothing to clear if no context dir is available.
     };
+    // As in `remove_context_dirs_in`: nothing is removed through a link at
+    // `base`. The entry above is already dropped.
+    if !base_can_be_purged(&base) {
+        return Ok(());
+    }
+    let dir = base.join(&key);
     match remove_context_dir(&dir) {
         Ok(()) => Ok(()),
         Err(e) => Err(format!("context clear: {e}")),
@@ -1068,6 +1182,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A link at the context root: the purge removes nothing in the folder
+    /// the link points to, and leaves the link itself.
+    #[cfg(unix)]
+    #[test]
+    fn purge_leaves_the_target_of_a_link_at_the_context_root() {
+        let scratch = tempfile::tempdir().unwrap();
+        let target = scratch.path().join("elsewhere");
+        let hex = "0123456789abcdef";
+        assert!(is_context_key(hex));
+        std::fs::create_dir_all(target.join(hex)).unwrap();
+        std::fs::write(target.join(hex).join("file.txt"), "keep me").unwrap();
+        let base = scratch.path().join("sparkdown");
+        std::os::unix::fs::symlink(&target, &base).unwrap();
+        remove_context_dirs_in(&base, &HashSet::new());
+        assert!(target.join(hex).join("file.txt").exists());
+        assert!(std::fs::symlink_metadata(&base).is_ok());
+    }
+
+    /// A real context root owned by this user: key-named dirs are removed as
+    /// before.
+    #[test]
+    fn purge_removes_key_dirs_under_a_real_context_root() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("sparkdown");
+        let key = workspace_key("/valid");
+        std::fs::create_dir_all(base.join(&key).join("buffers")).unwrap();
+        std::fs::write(base.join(&key).join("buffers").join("x.md"), "t").unwrap();
+        remove_context_dirs_in(&base, &HashSet::new());
+        assert!(!base.join(&key).exists());
+        assert!(base.exists());
+    }
+
     #[test]
     fn a_closed_window_releases_only_dirs_no_other_window_uses() {
         let mut map: HashMap<String, HashSet<String>> = HashMap::new();
@@ -1602,5 +1748,158 @@ mod tests {
             0,
             "remove_all_context_dirs must wait out a passing access denied"
         );
+    }
+
+    /// Read-only dirs under key-shaped names in a private base: removing them
+    /// is refused until the mode is restored, like a dir another thread is
+    /// still deleting.
+    #[cfg(unix)]
+    struct StuckDirs {
+        base: PathBuf,
+        dirs: Vec<PathBuf>,
+    }
+
+    #[cfg(unix)]
+    impl StuckDirs {
+        fn new(tag: &str, n: usize) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let base = std::env::temp_dir().join(format!("sd-ctx-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let dirs: Vec<PathBuf> = (0..n)
+                .map(|i| {
+                    let dir = base.join(workspace_key(&format!("/{tag}-{i}")));
+                    std::fs::create_dir_all(dir.join("buffers")).unwrap();
+                    std::fs::write(dir.join("buffers").join("x.md"), "text").unwrap();
+                    std::fs::set_permissions(
+                        dir.join("buffers"),
+                        std::fs::Permissions::from_mode(0o555),
+                    )
+                    .unwrap();
+                    dir
+                })
+                .collect();
+            Self { base, dirs }
+        }
+
+        /// `false` when permissions are not enforced (running as root), so
+        /// there is nothing to wait on.
+        fn is_enforced(&self) -> bool {
+            std::fs::remove_dir_all(&self.dirs[0]).is_err()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for StuckDirs {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in &self.dirs {
+                let _ = std::fs::set_permissions(
+                    dir.join("buffers"),
+                    std::fs::Permissions::from_mode(0o755),
+                );
+            }
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_of_stuck_dirs_costs_about_one_budget() {
+        let stuck = StuckDirs::new("purge-budget", 3);
+        if !stuck.is_enforced() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        remove_context_dirs_in(&stuck.base, &HashSet::new());
+        let elapsed = started.elapsed();
+        // Three dirs sharing one budget take about one budget; allow twice
+        // that. A budget per dir would take three times as long.
+        assert_eq!(
+            elapsed.saturating_sub(REMOVE_RETRY_BUDGET * 2),
+            Duration::ZERO
+        );
+        assert!(stuck.dirs.iter().all(|d| d.exists()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_still_removes_free_dirs_after_the_budget_is_spent() {
+        let stuck = StuckDirs::new("purge-free", 3);
+        if !stuck.is_enforced() {
+            return;
+        }
+        let free: Vec<PathBuf> = (0..6)
+            .map(|i| {
+                let dir = stuck.base.join(workspace_key(&format!("/free-{i}")));
+                std::fs::create_dir_all(dir.join("buffers")).unwrap();
+                dir
+            })
+            .collect();
+        remove_context_dirs_in(&stuck.base, &HashSet::new());
+        assert_eq!(free.iter().filter(|d| d.exists()).count(), 0);
+        assert_eq!(stuck.dirs.iter().filter(|d| d.exists()).count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(session)]
+    fn release_window_of_stuck_dirs_costs_about_one_budget() {
+        let stuck: Vec<DeniedDir> = (0..3)
+            .map(|i| DeniedDir::new(&format!("release-budget-{i}")))
+            .collect();
+        if std::fs::remove_dir_all(&stuck[0].dir).is_ok() {
+            return; // permissions are not enforced (running as root)
+        }
+        let label = format!("w-stuck-{}", std::process::id());
+        for d in &stuck {
+            written_dirs()
+                .entry(label.clone())
+                .or_default()
+                .insert(workspace_key(&d.root));
+        }
+        let started = std::time::Instant::now();
+        release_window(&label);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            elapsed.saturating_sub(REMOVE_RETRY_BUDGET * 2),
+            Duration::ZERO
+        );
+        assert_eq!(stuck.iter().filter(|d| d.dir.exists()).count(), 3);
+    }
+
+    /// A wait that lasts three times as long as asked, like a pause that runs
+    /// late because the machine is busy.
+    fn late_wait(d: Duration) {
+        std::thread::sleep(d * 3);
+    }
+
+    fn always_denied(_: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ))
+    }
+
+    #[test]
+    fn retries_stop_at_the_deadline_when_pauses_run_late() {
+        let dir = std::env::temp_dir().join(format!("sd-ctx-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut budget = REMOVE_RETRY_BUDGET;
+        let started = std::time::Instant::now();
+        let result = remove_context_dir_with(&dir, &mut always_denied, &mut late_wait, &mut budget);
+        let elapsed = started.elapsed();
+        let still_there = dir.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        // Pauses that take three times as long still end near one budget.
+        // Counting only the pauses asked for waits about three budgets.
+        assert_eq!(
+            elapsed.saturating_sub(REMOVE_RETRY_BUDGET * 2),
+            Duration::ZERO
+        );
+        assert!(still_there);
     }
 }

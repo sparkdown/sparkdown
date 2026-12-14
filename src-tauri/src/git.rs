@@ -242,34 +242,7 @@ fn local_exec_neutralisers_within(
             }
             return Err(format!("{scope} config enumeration failed: exit {code:?}"));
         }
-        // `-z`: one NUL-terminated name per key, read byte for byte. A name
-        // that is not UTF-8 can't be written back as an override that git
-        // matches (a lossy decode would name another driver), so it is an
-        // error and the git call does not run.
-        let mut filters = BTreeSet::new();
-        let mut diffs = BTreeSet::new();
-        for record in stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-            let line = std::str::from_utf8(record).map_err(|_| {
-                format!("{scope} config has a filter or diff name that is not UTF-8")
-            })?;
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("filter.") {
-                if let Some((name, sub)) = rest.rsplit_once('.') {
-                    if !name.is_empty()
-                        && matches!(sub, "clean" | "smudge" | "process" | "required")
-                    {
-                        filters.insert(name.to_string());
-                    }
-                }
-            } else if let Some(rest) = line.strip_prefix("diff.") {
-                if let Some((name, sub)) = rest.rsplit_once('.') {
-                    if !name.is_empty() && matches!(sub, "command" | "textconv") {
-                        diffs.insert(name.to_string());
-                    }
-                }
-            }
-        }
-        Ok((filters, diffs))
+        driver_names_from_listing(&stdout, scope)
     }
 
     let (mut filters, mut diffs) = collect_names(root, "--local", timeout)?;
@@ -277,6 +250,49 @@ fn local_exec_neutralisers_within(
     filters.extend(wf);
     diffs.extend(wd);
 
+    Ok(driver_neutraliser_pairs(&filters, &diffs))
+}
+
+/// The `filter.<x>` and `diff.<x>` driver names in the output of
+/// `git config -z --name-only --get-regexp '^(filter|diff)\.'`. `-z`: one
+/// NUL-terminated name per key, read byte for byte. A name that is not UTF-8
+/// can't be written back as an override that git matches (a lossy decode
+/// would name another driver), so it is an error and the git call does not
+/// run.
+pub(crate) fn driver_names_from_listing(
+    stdout: &[u8],
+    scope: &str,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let mut filters = BTreeSet::new();
+    let mut diffs = BTreeSet::new();
+    for record in stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let line = std::str::from_utf8(record)
+            .map_err(|_| format!("{scope} config has a filter or diff name that is not UTF-8"))?;
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("filter.") {
+            if let Some((name, sub)) = rest.rsplit_once('.') {
+                if !name.is_empty() && matches!(sub, "clean" | "smudge" | "process" | "required") {
+                    filters.insert(name.to_string());
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("diff.") {
+            if let Some((name, sub)) = rest.rsplit_once('.') {
+                if !name.is_empty() && matches!(sub, "command" | "textconv") {
+                    diffs.insert(name.to_string());
+                }
+            }
+        }
+    }
+    Ok((filters, diffs))
+}
+
+/// Overrides that turn off the named drivers: the command keys blanked and
+/// `filter.<x>.required=false`, so a path that still names a turned-off filter
+/// doesn't make the git call fail.
+pub(crate) fn driver_neutraliser_pairs(
+    filters: &BTreeSet<String>,
+    diffs: &BTreeSet<String>,
+) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     for f in filters {
         pairs.push((format!("filter.{f}.clean"), String::new()));
@@ -288,7 +304,7 @@ fn local_exec_neutralisers_within(
         pairs.push((format!("diff.{d}.command"), String::new()));
         pairs.push((format!("diff.{d}.textconv"), String::new()));
     }
-    Ok(pairs)
+    pairs
 }
 
 /// Whether a repository-local (or worktree, or included) config key names a
@@ -373,6 +389,29 @@ pub(crate) fn repo_config_key_runs_commands(key: &str) -> bool {
             if !name.is_empty() && sub == "command" {
                 return true;
             }
+        }
+    }
+    // git-lfs runs these: `lfs.extension.<x>.clean` / `.smudge` over file content,
+    // `lfs.customtransfer.<x>.path` as a transfer program, and
+    // `lfs.standalonetransferagent` (also per URL, `lfs.<url>.standalonetransferagent`)
+    // picks which of those programs runs.
+    if k.starts_with("lfs.") && k.ends_with(".standalonetransferagent") {
+        return true;
+    }
+    if let Some((name, sub)) = k
+        .strip_prefix("lfs.extension.")
+        .and_then(|rest| rest.rsplit_once('.'))
+    {
+        if !name.is_empty() && matches!(sub, "clean" | "smudge") {
+            return true;
+        }
+    }
+    if let Some((name, sub)) = k
+        .strip_prefix("lfs.customtransfer.")
+        .and_then(|rest| rest.rsplit_once('.'))
+    {
+        if !name.is_empty() && sub == "path" {
+            return true;
         }
     }
     false
@@ -2365,6 +2404,11 @@ mod tests {
             "gpg.ssh.defaultKeyCommand",
             "uploadpack.packObjectsHook",
             "trailer.sign.command",
+            "lfs.standalonetransferagent",
+            "lfs.https://example.com/repo.git.standalonetransferagent",
+            "lfs.extension.x.clean",
+            "lfs.extension.x.smudge",
+            "lfs.customtransfer.x.path",
         ] {
             assert!(
                 repo_config_key_runs_commands(key),
@@ -2384,6 +2428,10 @@ mod tests {
             "merge.demo.name",
             "gpg.format",
             "trailer.sign.key",
+            "lfs.url",
+            "lfs.extension.x.priority",
+            "lfs.customtransfer.x.args",
+            "lfs.customtransfer.x.concurrent",
         ] {
             assert!(
                 !repo_config_key_runs_commands(key),

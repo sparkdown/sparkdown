@@ -624,9 +624,11 @@ mod tests {
     }
     use std::fs;
 
-    fn test_tree(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(name);
-        let _ = fs::remove_dir_all(&dir);
+    // Each call gets its own folder. The guard removes it when it goes out of
+    // scope, so a test keeps the guard for as long as it uses the path.
+    fn test_tree(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let guard = tempfile::Builder::new().prefix(name).tempdir().unwrap();
+        let dir = guard.path().to_path_buf();
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::create_dir_all(dir.join("frontend/src")).unwrap();
         fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
@@ -641,7 +643,7 @@ mod tests {
         fs::write(dir.join("src/main.rs"), "").unwrap();
         fs::write(dir.join("node_modules/pkg/index.js"), "").unwrap();
         fs::write(dir.join("target/debug/sparkdown"), "").unwrap();
-        dir
+        (guard, dir)
     }
 
     #[test]
@@ -675,7 +677,7 @@ mod tests {
 
     #[test]
     fn collect_watch_dirs_skips_ignored_trees() {
-        let dir = test_tree("sparkdown_test_watch_dirs");
+        let (_dir_guard, dir) = test_tree("sparkdown_test_watch_dirs");
         let watched = collect_watch_dirs(&dir, &Ignorer::new(&dir));
         let as_str: Vec<String> = watched
             .iter()
@@ -704,24 +706,21 @@ mod tests {
             .any(|p| p == "build" || p.starts_with("build/")));
         assert!(!as_str.iter().any(|p| p.contains("__pycache__")));
         assert!(!as_str.iter().any(|p| p.contains(".turbo")));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn collect_watch_dirs_still_watches_an_ignored_name_used_as_root() {
         // Open Folder on `target/` itself should watch that root, just not
         // nested ignored names.
-        let parent = std::env::temp_dir().join("sparkdown_test_watch_root_parent");
+        let parent_guard = tempfile::tempdir().unwrap();
+        let parent = parent_guard.path().to_path_buf();
         let dir = parent.join("target");
-        let _ = fs::remove_dir_all(&parent);
         fs::create_dir_all(dir.join("debug")).unwrap();
         fs::create_dir_all(dir.join("node_modules")).unwrap();
         let watched = collect_watch_dirs(&dir, &Ignorer::new(&dir));
         assert!(watched.contains(&dir));
         assert!(watched.iter().any(|p| p.ends_with("debug")));
         assert!(!watched.iter().any(|p| p.ends_with("node_modules")));
-        let _ = fs::remove_dir_all(&parent);
     }
 
     #[cfg(unix)]
@@ -729,18 +728,16 @@ mod tests {
     fn is_real_dir_rejects_symlink() {
         use std::os::unix::fs::symlink;
 
-        let parent = std::env::temp_dir().join("sparkdown_test_watcher_symlink");
+        let parent_guard = tempfile::tempdir().unwrap();
+        let parent = parent_guard.path().to_path_buf();
         let real = parent.join("real");
         let link = parent.join("link");
-        let _ = fs::remove_dir_all(&parent);
         fs::create_dir_all(&real).unwrap();
         symlink(&real, &link).unwrap();
 
         assert!(is_real_dir(&real));
         assert!(!is_real_dir(&link));
         assert!(collect_unwatched_dirs(&link, &HashSet::new(), &Ignorer::new(&parent)).is_empty());
-
-        let _ = fs::remove_dir_all(&parent);
     }
 
     #[test]
@@ -775,7 +772,7 @@ mod tests {
 
     #[test]
     fn collect_unwatched_dirs_skips_paths_already_watched() {
-        let dir = test_tree("sparkdown_test_unwatched_watch_dirs");
+        let (_dir_guard, dir) = test_tree("sparkdown_test_unwatched_watch_dirs");
         let child = dir.join("src");
         let mut watched = HashSet::new();
 
@@ -787,15 +784,13 @@ mod tests {
         let extra = collect_unwatched_dirs(&dir, &watched, &Ignorer::new(&dir));
         assert!(!extra.contains(&child));
         assert!(extra.contains(&dir));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn gitignored_dirs_get_no_watch_and_their_events_are_dropped() {
         use notify::event::{CreateKind, DataChange};
 
-        let dir = test_tree("sparkdown_test_watch_gitignore");
+        let (_dir_guard, dir) = test_tree("sparkdown_test_watch_gitignore");
         fs::write(dir.join(".gitignore"), "out/\n*.log\n").unwrap();
         fs::create_dir_all(dir.join("out/deep")).unwrap();
         fs::create_dir_all(dir.join("src/gen")).unwrap();
@@ -863,7 +858,6 @@ mod tests {
             &ign,
         );
         assert_eq!(new_dirs, vec![dir.join("src/gen")]);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -911,7 +905,7 @@ mod tests {
         // rm -rf docs && mkdir docs: the Remove event arrives after docs/
         // already exists again. It must still prune so the recreated docs/
         // is queued for a fresh watch.
-        let dir = test_tree("sparkdown_test_watch_recreate");
+        let (_dir_guard, dir) = test_tree("sparkdown_test_watch_recreate");
         let docs = dir.join("src");
         let watched = Mutex::new(
             collect_watch_dirs(&dir, &Ignorer::new(&dir))
@@ -925,7 +919,6 @@ mod tests {
         assert_eq!(changes[0].kind, "remove");
         assert!(new_dirs.contains(&docs));
         assert!(!lock(&watched).contains(&docs));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -960,13 +953,12 @@ mod tests {
 
     #[test]
     fn stop_during_scan_is_not_undone() {
-        let dir = test_tree("sparkdown_test_watch_stop_race");
+        let (_dir_guard, dir) = test_tree("sparkdown_test_watch_stop_race");
         let state = WatcherState::default();
         start_session(&state, dir.clone(), |_| {});
         stop_session(&state);
         std::thread::sleep(Duration::from_millis(500));
         assert!(lock(&state.watcher).is_none());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Runs `f` on a helper thread and fails if it does not finish in time.
@@ -985,7 +977,8 @@ mod tests {
     fn subfolder_created_before_its_parent_is_watched_gets_a_watch() {
         // `mkdir -p docs/new` where `new` appears after `docs` was listed but
         // before `docs` had its own watch: no event ever names `new`.
-        let dir = fs::canonicalize(test_tree("sparkdown_test_watch_late_subdir")).unwrap();
+        let (_dir_guard, dir) = test_tree("sparkdown_test_watch_late_subdir");
+        let dir = fs::canonicalize(&dir).unwrap();
         let ign = Ignorer::new(&dir);
         let (tx, rx) = mpsc::channel::<notify::Event>();
         let mut watcher = notify::recommended_watcher(move |r: notify::Result<notify::Event>| {
@@ -1033,12 +1026,11 @@ mod tests {
             }
         }
         drop(watcher);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn nested_dir_created_under_watched_root_does_not_hang() {
-        let dir = test_tree("sparkdown_test_watch_nested_mkdir");
+        let (_dir_guard, dir) = test_tree("sparkdown_test_watch_nested_mkdir");
         let dir = fs::canonicalize(&dir).unwrap();
         let state = Arc::new(WatcherState::default());
         let (tx, rx) = mpsc::channel::<Vec<FsChange>>();
@@ -1085,6 +1077,5 @@ mod tests {
             stop_session(&state_for_stop)
         });
         assert!(lock(&state.watcher).is_none());
-        let _ = fs::remove_dir_all(&dir);
     }
 }
