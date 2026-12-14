@@ -521,7 +521,7 @@ TEST_FN_RE = re.compile(r"#\[\s*test\s*\]" + ATTRS + r"(?:pub\s+)?(?:async\s+)?f
 # every other #[cfg(...)] from starting a match (the scan stops at a #, so an unclosed one can't
 # run on to the end of the file); cfg_requires_test() then reads the condition.
 CFG_TEST_MOD_RE = re.compile(
-    r"#\[\s*cfg\s*\((?=[^\]#]*\btest\b)([^\]#]*)\)\s*\]" + ATTRS + r"(?:pub\s+)?mod\s+\w+\s*\{")
+    r"#\[\s*cfg\s*\((?=[^\]#]*\btest\b)([^\]#]*)\)\s*\]" + ATTRS + r"(?:pub(?:\s*\([\w:\s]*\)\s*|\s+))?mod\s+\w+\s*\{")
 CFG_TOKEN_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*|[(),=]|"[^"]*"')
 
 

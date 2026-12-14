@@ -246,13 +246,20 @@ class RustTestModChangeTest(unittest.TestCase):
     module under a cfg that needs test (the rule of rust_tests). The code outside the modules must be unchanged."""
 
     @staticmethod
-    def src(cond="test", prod="1", body="assert_eq!(f(), 1);", extra=""):
-        return ("fn f() -> i32 { %s }\n\n#[cfg(%s)]\nmod tests {\n    use super::*;%s\n\n    #[test]\n"
-                "    fn a() { %s }\n}\n" % (prod, cond, extra, body))
+    def src(cond="test", prod="1", body="assert_eq!(f(), 1);", extra="", vis=""):
+        return ("fn f() -> i32 { %s }\n\n#[cfg(%s)]\n%smod tests {\n    use super::*;%s\n\n    #[test]\n"
+                "    fn a() { %s }\n}\n" % (prod, cond, vis, extra, body))
 
     def test_a_change_inside_a_test_module_counts(self):
         for cond in ("test", "all(test, unix)", "all(unix, any(test, test))"):
             self.assertTrue(cft.rust_changes_only_in_test_mods(self.src(cond), self.src(cond, body="assert_eq!(f(), 2);")), cond)
+
+    def test_restricted_visibility_test_modules_count(self):
+        for vis in ("pub ", "pub(crate) ", "pub(super) ", "pub(self) ", "pub(in crate::foo::bar) ", "pub ( crate ) ", "pub(crate)"):
+            old = self.src("all(test, unix)", vis=vis)
+            new = self.src("all(test, unix)", body="assert_eq!(f(), 2);", vis=vis)
+            self.assertTrue(cft.rust_changes_only_in_test_mods(old, new), vis)
+            self.assertFalse(cft.rust_changes_only_in_test_mods(old, self.src("all(test, unix)", prod="2", vis=vis)), vis)
 
     def test_an_added_or_removed_use_line_inside_a_test_module_counts(self):
         plain, with_use = self.src(), self.src(extra="\n    use std::fs;")
@@ -301,7 +308,7 @@ class RustTestModChangeTest(unittest.TestCase):
 
     def test_it_stays_fast_on_many_modules(self):
         import time
-        for unit in ("#[cfg(test)]\nmod t {\n}\n", "#[cfg(test)]\nmod t {\n", "#[cfg(all(test, "):
+        for unit in ("#[cfg(test)]\nmod t {\n}\n", "#[cfg(test)]\nmod t {\n", "#[cfg(all(test, ", "#[cfg(test)]\npub(crate "):
             src = unit * 20000
             t0 = time.monotonic()
             cft.rust_changes_only_in_test_mods(src, src + "x\n")
