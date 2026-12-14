@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +21,10 @@ const FOLD_CASE: bool = cfg!(any(target_os = "macos", windows));
 
 /// The ignore file read in every folder.
 pub const IGNORE_FILE: &str = ".gitignore";
+
+/// Largest ignore file that is read. A larger file, and anything that is not
+/// a regular file (a device, a FIFO), counts as having no rules.
+const MAX_IGNORE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug)]
 struct Pattern {
@@ -301,9 +306,38 @@ impl IgnoreFile {
         })
     }
 
+    /// A `.gitignore` in the tree. A link is not followed (git doesn't
+    /// follow one either since 2.32), so the rules come only from a regular
+    /// file of at most MAX_IGNORE_BYTES.
     fn load(base: &Path, file: &Path) -> Option<Arc<IgnoreFile>> {
-        let text = fs::read_to_string(file).ok()?;
-        Self::parse(base, &text)
+        let meta = fs::symlink_metadata(file).ok()?;
+        Self::load_regular(base, file, &meta)
+    }
+
+    /// `.git/info/exclude`: git follows a link here, so this does too, but
+    /// the file it reaches must still be a regular file of at most
+    /// MAX_IGNORE_BYTES.
+    fn load_followed(base: &Path, file: &Path) -> Option<Arc<IgnoreFile>> {
+        let meta = fs::metadata(file).ok()?;
+        Self::load_regular(base, file, &meta)
+    }
+
+    fn load_regular(base: &Path, file: &Path, meta: &fs::Metadata) -> Option<Arc<IgnoreFile>> {
+        if !meta.file_type().is_file() || meta.len() > MAX_IGNORE_BYTES {
+            return None;
+        }
+        // The read is capped as well, in case the file grew after the check.
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        fs::File::open(file)
+            .ok()?
+            .take(MAX_IGNORE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_IGNORE_BYTES {
+            return None;
+        }
+        let text = std::str::from_utf8(&bytes).ok()?;
+        Self::parse(base, text)
     }
 
     /// `Some(true)` ignored, `Some(false)` re-included, `None` no line matched.
@@ -372,7 +406,7 @@ fn repo_top(dir: &Path) -> Option<&Path> {
 pub fn root_rules(root: &Path) -> Rules {
     let mut rules = Rules::default();
     if let Some(top) = repo_top(root) {
-        if let Some(f) = IgnoreFile::load(top, &top.join(".git/info/exclude")) {
+        if let Some(f) = IgnoreFile::load_followed(top, &top.join(".git/info/exclude")) {
             rules.0.push(f);
         }
         let mut above: Vec<&Path> = root
@@ -627,5 +661,68 @@ mod tests {
         // A missing path matches as a file or a folder.
         assert!(ign.is_ignored_on_disk(&root.join("drafts")));
         let _ = fs::remove_dir_all(&top);
+    }
+
+    /// The size limit in the loader, written out here so the tests build
+    /// without it.
+    const LIMIT: usize = 1024 * 1024;
+
+    #[test]
+    fn gitignore_over_the_size_limit_has_no_rules() {
+        let root = tree("oversize");
+        let big = format!("*.log\n{}", "#".repeat(LIMIT + 1));
+        write(&root, ".gitignore", &big);
+        let ign = Ignorer::new(&root);
+        assert!(!ign.is_ignored(&root.join("a.log"), false));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gitignore_at_the_size_limit_still_applies() {
+        let root = tree("at_limit");
+        let mut text = String::from("*.log\n");
+        text.push_str(&"#".repeat(LIMIT - text.len()));
+        assert_eq!(text.len(), LIMIT);
+        write(&root, ".gitignore", &text);
+        let ign = Ignorer::new(&root);
+        assert!(ign.is_ignored(&root.join("a.log"), false));
+        assert!(!ign.is_ignored(&root.join("a.md"), false));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitignore_that_is_a_link_has_no_rules() {
+        use std::os::unix::fs::symlink;
+        let root = tree("link");
+        let target = root.join("rules.txt");
+        fs::write(&target, "*.log\n").unwrap();
+        symlink(&target, root.join(".gitignore")).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        symlink(&target, root.join("sub/.gitignore")).unwrap();
+        let ign = Ignorer::new(&root);
+        assert!(!ign.is_ignored(&root.join("a.log"), false));
+        assert!(!ign.is_ignored(&root.join("sub/b.log"), false));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn info_exclude_may_be_a_link_within_the_size_limit() {
+        use std::os::unix::fs::symlink;
+        let root = tree("exclude_link");
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        let small = root.join("exclude-small.txt");
+        fs::write(&small, "*.log\n").unwrap();
+        symlink(&small, root.join(".git/info/exclude")).unwrap();
+        let ign = Ignorer::new(&root);
+        assert!(ign.is_ignored(&root.join("a.log"), false));
+        let big = root.join("exclude-big.txt");
+        fs::write(&big, format!("*.log\n{}", "#".repeat(LIMIT + 1))).unwrap();
+        fs::remove_file(root.join(".git/info/exclude")).unwrap();
+        symlink(&big, root.join(".git/info/exclude")).unwrap();
+        let ign = Ignorer::new(&root);
+        assert!(!ign.is_ignored(&root.join("a.log"), false));
+        let _ = fs::remove_dir_all(&root);
     }
 }

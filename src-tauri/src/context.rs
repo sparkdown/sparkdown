@@ -110,11 +110,52 @@ fn is_context_key(name: &str) -> bool {
     name.len() == 16 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Whether context dirs may be listed and removed under `base`: it must be a
+/// real directory (not a link, junction or other reparse point) owned by the
+/// current user. Only reads metadata: unlike [`ensure_owned_dir`], it never
+/// creates `base` or changes its permissions, since the purge runs at startup,
+/// at exit and when the pref is switched off. `false` (nothing is removed)
+/// when `base` is missing, is a link, or belongs to another user.
+fn base_can_be_purged(base: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(base) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    base_owner_is_current_user(base, &meta)
+}
+
+#[cfg(unix)]
+fn base_owner_is_current_user(_base: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == current_euid()
+}
+
+#[cfg(windows)]
+fn base_owner_is_current_user(base: &Path, meta: &std::fs::Metadata) -> bool {
+    if windows_acl::is_reparse_point(meta) {
+        return false;
+    }
+    windows_acl::require_owner_is_current_user(base).is_ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn base_owner_is_current_user(_base: &Path, _meta: &std::fs::Metadata) -> bool {
+    // Other platforms: symlink_metadata already turned down a link.
+    true
+}
+
 /// Remove every context dir under `base` whose name is not in `keep`.
 /// Only real directories with a key-shaped name are removed; a link is
 /// left alone, so nothing outside `base` is touched. Errors are ignored.
 /// All dirs share one retry budget (see [`remove_context_dirs`]).
 fn remove_context_dirs_in(base: &Path, keep: &HashSet<String>) {
+    // A link at `base` itself would make `read_dir` and `remove_dir_all`
+    // below work in the folder it points to.
+    if !base_can_be_purged(base) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(base) else {
         return;
     };
@@ -161,10 +202,14 @@ pub fn release_window(label: &str) {
     // that is on its way out.
     crate::remote::forget_published(label);
     let Some(base) = context_root() else { return };
-    let dirs: Vec<PathBuf> = release_keys(&mut written_dirs(), label)
-        .into_iter()
-        .map(|key| base.join(key))
-        .collect();
+    let freed = release_keys(&mut written_dirs(), label);
+    // As in `remove_context_dirs_in`: `base.join(key)` would go through a link
+    // at `base`. The window's entry is already dropped; only the removal on
+    // disk is skipped.
+    if !base_can_be_purged(&base) {
+        return;
+    }
+    let dirs: Vec<PathBuf> = freed.into_iter().map(|key| base.join(key)).collect();
     let _ = remove_context_dirs(&dirs);
 }
 
@@ -439,9 +484,15 @@ fn agent_context_clear_impl(root: String) -> Result<(), String> {
     for keys in written_dirs().values_mut() {
         keys.remove(&key);
     }
-    let Some(dir) = context_dir_for(&root) else {
+    let Some(base) = context_root() else {
         return Ok(()); // Nothing to clear if no context dir is available.
     };
+    // As in `remove_context_dirs_in`: nothing is removed through a link at
+    // `base`. The entry above is already dropped.
+    if !base_can_be_purged(&base) {
+        return Ok(());
+    }
+    let dir = base.join(&key);
     match remove_context_dir(&dir) {
         Ok(()) => Ok(()),
         Err(e) => Err(format!("context clear: {e}")),
@@ -1129,6 +1180,38 @@ mod tests {
         assert!(std::fs::symlink_metadata(inner.join(&key)).is_ok());
         assert!(outside.join("keep.md").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A link at the context root: the purge removes nothing in the folder
+    /// the link points to, and leaves the link itself.
+    #[cfg(unix)]
+    #[test]
+    fn purge_leaves_the_target_of_a_link_at_the_context_root() {
+        let scratch = tempfile::tempdir().unwrap();
+        let target = scratch.path().join("elsewhere");
+        let hex = "0123456789abcdef";
+        assert!(is_context_key(hex));
+        std::fs::create_dir_all(target.join(hex)).unwrap();
+        std::fs::write(target.join(hex).join("file.txt"), "keep me").unwrap();
+        let base = scratch.path().join("sparkdown");
+        std::os::unix::fs::symlink(&target, &base).unwrap();
+        remove_context_dirs_in(&base, &HashSet::new());
+        assert!(target.join(hex).join("file.txt").exists());
+        assert!(std::fs::symlink_metadata(&base).is_ok());
+    }
+
+    /// A real context root owned by this user: key-named dirs are removed as
+    /// before.
+    #[test]
+    fn purge_removes_key_dirs_under_a_real_context_root() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("sparkdown");
+        let key = workspace_key("/valid");
+        std::fs::create_dir_all(base.join(&key).join("buffers")).unwrap();
+        std::fs::write(base.join(&key).join("buffers").join("x.md"), "t").unwrap();
+        remove_context_dirs_in(&base, &HashSet::new());
+        assert!(!base.join(&key).exists());
+        assert!(base.exists());
     }
 
     #[test]
