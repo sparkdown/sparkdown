@@ -422,7 +422,41 @@ def match_brace(masked, open_idx):
 
 ATTRS = r"(?:\s*#\[[^\]]*\])*\s*"
 TEST_FN_RE = re.compile(r"#\[\s*test\s*\]" + ATTRS + r"(?:pub\s+)?(?:async\s+)?fn\s+(\w+)")
-CFG_TEST_MOD_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]" + ATTRS + r"(?:pub\s+)?mod\s+\w+\s*\{")
+# A module marked #[cfg(...)] whose condition mentions the word "test". The lookahead keeps
+# every other #[cfg(...)] from starting a match (the scan stops at a #, so an unclosed one can't
+# run on to the end of the file); cfg_includes_test() then reads the condition.
+CFG_TEST_MOD_RE = re.compile(
+    r"#\[\s*cfg\s*\((?=[^\]#]*\btest\b)([^\]#]*)\)\s*\]" + ATTRS + r"(?:pub\s+)?mod\s+\w+\s*\{")
+CFG_TOKEN_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*|[(),=]|"[^"]*"')
+
+
+def cfg_includes_test(cond):
+    """Whether a cfg condition (the text inside cfg( ... )) holds in a test build because of the
+    word test: test itself, or all(...) / any(...) with test as one of its terms, at any depth.
+    not(...), other names (testing) and values (feature = "test") do not count."""
+    tokens = CFG_TOKEN_RE.findall(cond)
+    stack = []      # [name, includes test] for each open all( / any( / not( / other(
+    result = False
+    for i, tok in enumerate(tokens):
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+        if tok == ")":
+            if not stack:
+                break
+            name, found = stack.pop()
+            truth = found and name in ("all", "any")
+        elif tok[0].isalpha() or tok[0] == "_":
+            if nxt == "(":
+                stack.append([tok, False])
+                continue
+            truth = tok == "test" and nxt != "="
+        else:
+            continue
+        if stack:
+            if stack[-1][0] in ("all", "any"):
+                stack[-1][1] = stack[-1][1] or truth
+        else:
+            result = result or truth
+    return result
 
 
 def rust_tests(src):
@@ -434,6 +468,8 @@ def rust_tests(src):
         return src.count("\n", 0, a) + 1, src.count("\n", 0, b) + 1
 
     for m in CFG_TEST_MOD_RE.finditer(masked):
+        if not cfg_includes_test(m.group(1)):
+            continue
         end = match_brace(masked, m.end() - 1)
         if end > 0:
             regions.append(lines(m.start(), end))

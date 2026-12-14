@@ -162,6 +162,49 @@ class RustTest(unittest.TestCase):
         self.assertEqual(RUST_NEW.splitlines()[first - 1], "#[cfg(test)]")
         self.assertEqual(last, len(RUST_NEW.splitlines()))
 
+    def test_cfg_conditions_that_include_test_open_a_test_region(self):
+        for cond in ("test", " test ", "all(test, unix)", "all(unix, test)", "all(unix, not(windows), test)",
+                     "any(test, feature = \"x\")", "all(any(test, windows), unix)", "all(test)"):
+            src = "#[cfg(%s)]\nmod t {\n    #[test]\n    fn inner() { assert!(true); }\n}\n" % cond
+            _, regions = cft.rust_tests(src)
+            self.assertEqual(len(regions), 2, cond)
+            src = "pub fn f() {}\n#[cfg(%s)]\n#[allow(dead_code)]\npub mod t {\n    fn helper() {}\n}\n" % cond
+            _, regions = cft.rust_tests(src)
+            self.assertEqual(regions, [(2, 6)], cond)
+
+    def test_cfg_conditions_without_the_test_word_do_not(self):
+        for cond in ("not(test)", "all(testing, unix)", "all(unix, not(test))", "any(not(test), unix)",
+                     "all(feature = \"test\", unix)", "feature = \"test\"", "test = \"x\"", "unix",
+                     "all(unix, windows)", "all(my_test, unix)", "all(test_support, unix)", "all(unix, test_ok)"):
+            src = "#[cfg(%s)]\nmod t {\n    fn helper() {}\n}\n" % cond
+            _, regions = cft.rust_tests(src)
+            self.assertEqual(regions, [], cond)
+
+    def test_tests_in_a_unix_only_test_module_are_found(self):
+        src = textwrap.dedent('''\
+            fn f() {}
+
+            #[cfg(all(test, unix))]
+            mod exec_tests {
+                #[test]
+                fn a() { assert_eq!(1, 1); }
+            }
+            ''')
+        fns, regions = cft.rust_tests(src)
+        self.assertEqual(list(fns), ["a"])
+        self.assertIn((3, 7), regions)
+
+    def test_cfg_matching_stays_fast_on_long_inputs(self):
+        import time
+        for unit in ("#[cfg(all(test, ", "#[cfg(any(", "#[cfg(", "#[cfg(all(unix, ", "#[cfg(all(not(test), "):
+            src = unit * 20000
+            t0 = time.monotonic()
+            cft.rust_tests(src)
+            self.assertLess(time.monotonic() - t0, 5, unit)
+        t0 = time.monotonic()
+        self.assertFalse(cft.cfg_includes_test("all(" * 50000 + "test" + ")" * 50000 + "(" * 10) is False)
+        self.assertLess(time.monotonic() - t0, 5)
+
     def test_raw_strings_chars_and_lifetimes(self):
         src = 'fn f<\'a>(x: &\'a str) -> char { let _ = r#"}{"#; \'}\' }\n#[test]\nfn t() { let _ = "}"; }\n'
         fns, _ = cft.rust_tests(src)
