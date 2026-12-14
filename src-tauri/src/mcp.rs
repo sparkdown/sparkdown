@@ -5667,7 +5667,10 @@ mod tests {
             let path = c["path"].as_str().unwrap();
             let full = read_diff(&snap, path, true).unwrap();
             let reading = read_diff(&snap, path, false).unwrap();
-            assert!(full.contains("+++") || full.is_empty(), "{full}");
+            assert!(
+                full.contains("+++") || full.contains("Binary files") || full.is_empty(),
+                "{full}"
+            );
             assert!(
                 reading.len() <= full.len() + 120,
                 "reading diff is not longer than full"

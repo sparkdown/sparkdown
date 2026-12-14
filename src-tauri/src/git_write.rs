@@ -196,9 +196,10 @@ fn user_git(
     user_git_inner(root, extra, args, timeout, false)
 }
 
-/// Same as [`user_git`] but additionally blanks every repo-local
+/// Same as [`user_git`] but additionally blanks every
 /// `filter.<x>.{clean,smudge,process}` and `diff.<x>.{command,textconv}`
-/// driver through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`, so a repository's
+/// driver (from the repository's config and from the user's own) through
+/// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`, so a repository's
 /// own `.git/config` + `.gitattributes` don't make this invocation run a
 /// command the user did not ask for. Used by the read / planning calls on
 /// the write path (status, ls-files, rev-parse), which includes the
@@ -216,13 +217,9 @@ fn user_git_sandboxed(
     user_git_inner(root, extra, args, timeout, true)
 }
 
-fn user_git_inner(
-    root: &Path,
-    extra: ExtraEnv,
-    args: &[&str],
-    timeout: Duration,
-    sandbox_local_drivers: bool,
-) -> Result<Output, GitActionError> {
+/// The user's `git --no-pager` in `root`, with the environment every write-path
+/// call uses and `extra` on top.
+fn user_git_command(root: &Path, extra: ExtraEnv) -> std::process::Command {
     let mut cmd = crate::proc::command(crate::git::git_bin());
     cmd.current_dir(root)
         .env("PATH", crate::context::login_shell_path())
@@ -231,14 +228,65 @@ fn user_git_inner(
         .env("SSH_ASKPASS_REQUIRE", "never")
         .env("LC_ALL", "C")
         .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .arg("--no-pager")
-        .args(args);
+        .arg("--no-pager");
     for (k, v) in extra {
         cmd.env(k, v);
     }
+    cmd
+}
+
+/// Overrides that turn off every `filter.<x>` and `diff.<x>` driver the call
+/// would see from any config file it reads: system, global (for example the
+/// `filter.lfs` that `git lfs install` writes), repository and worktree. The
+/// listing runs with the same environment as the call itself, so it reads the
+/// same files. A listing that fails or doesn't finish is an error.
+fn user_driver_neutralisers(root: &Path, extra: ExtraEnv) -> Result<Vec<(String, String)>, String> {
+    let mut cmd = user_git_command(root, extra);
+    cmd.args([
+        "config",
+        "-z",
+        "--includes",
+        "--name-only",
+        "--get-regexp",
+        r"^(filter|diff)\.",
+    ]);
+    match crate::mcp::run_command_bytes_with_timeout(cmd, root, Duration::from_secs(20), None)? {
+        crate::mcp::RawOutcome::Exited {
+            code: Some(0),
+            stdout,
+            ..
+        } => {
+            let (filters, diffs) = crate::git::driver_names_from_listing(&stdout, "user")?;
+            Ok(crate::git::driver_neutraliser_pairs(&filters, &diffs))
+        }
+        // Exit 1 with no output: no driver is configured.
+        crate::mcp::RawOutcome::Exited {
+            code: Some(1),
+            stdout,
+            ..
+        } if stdout.is_empty() => Ok(Vec::new()),
+        crate::mcp::RawOutcome::Exited { code, stderr, .. } => Err(format!(
+            "config enumeration failed: exit {code:?}: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        )),
+        crate::mcp::RawOutcome::TimedOut => {
+            Err("config enumeration did not finish within 20 s".to_string())
+        }
+    }
+}
+
+fn user_git_inner(
+    root: &Path,
+    extra: ExtraEnv,
+    args: &[&str],
+    timeout: Duration,
+    sandbox_local_drivers: bool,
+) -> Result<Output, GitActionError> {
+    let mut cmd = user_git_command(root, extra);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args(args);
     if sandbox_local_drivers {
         // No transport for read / planning queries, as on the read path
         // in `git.rs` (`git_command_with`):
@@ -256,13 +304,23 @@ fn user_git_inner(
         // read path in git.rs and `fetch_impl` already use). Must come
         // after `extra` so the caller cannot accidentally overwrite
         // `GIT_CONFIG_COUNT` with its own count and let the drivers back in.
-        let neutralisers = crate::git::local_exec_neutralisers(root).map_err(|e| {
+        let read_error = |e: String| {
             GitActionError::new(
                 GitErrorKind::Other,
                 "Couldn't read this repository's Git settings.",
                 e,
             )
-        })?;
+        };
+        let mut neutralisers = crate::git::local_exec_neutralisers(root).map_err(read_error)?;
+        // Drivers from the user's own config too, not only the repository's:
+        // a global `filter.lfs` would otherwise still run git-lfs on files the
+        // repository's `.gitattributes` sends through it.
+        let mut seen: BTreeSet<String> = neutralisers.iter().map(|(k, _)| k.clone()).collect();
+        for (key, value) in user_driver_neutralisers(root, extra).map_err(read_error)? {
+            if seen.insert(key.clone()) {
+                neutralisers.push((key, value));
+            }
+        }
         if !neutralisers.is_empty() {
             cmd.env("GIT_CONFIG_COUNT", neutralisers.len().to_string());
             for (i, (key, value)) in neutralisers.iter().enumerate() {
@@ -2764,6 +2822,59 @@ mod tests {
             r.starts_with("file:6:"),
             "regular file fingerprint changed, got {r:?}"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn status_query_turns_off_a_filter_from_the_user_global_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let sb = sandbox();
+        let base = sb.work.parent().unwrap().to_path_buf();
+        let marker = base.join("filter-ran");
+        let script = base.join("fake-lfs.sh");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.to_string_lossy()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        // A file that .gitattributes sends through the "lfs" filter,
+        // committed before any such filter exists.
+        fs::write(sb.work.join(".gitattributes"), "*.md filter=lfs\n").unwrap();
+        sb.git(&sb.work, &["add", ".gitattributes"]);
+        sb.commit_in(&sb.work, "a.md", "hello\n", "add a.md");
+        assert!(!marker.exists());
+        // Now the user's global config defines the filter, the way
+        // git lfs install writes it.
+        let mut global = fs::read_to_string(&sb.global).unwrap();
+        global.push_str(&format!(
+            "[filter \"lfs\"]\n\tclean = '{}' %f\n\tsmudge = cat\n\trequired = true\n",
+            script.to_string_lossy()
+        ));
+        fs::write(&sb.global, global).unwrap();
+        // Rewrite the file with a new mtime, so status has to read it again.
+        std::thread::sleep(Duration::from_millis(1100));
+        fs::write(sb.work.join("a.md"), "hello\n").unwrap();
+        let env = sb.env();
+        let out = run_stdout_raw(
+            &sb.work,
+            &env,
+            &[
+                "status",
+                "--porcelain",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=all",
+            ],
+            Duration::from_secs(30),
+            Action::Discard,
+        )
+        .expect("status runs with the filter turned off");
+        assert!(!marker.exists());
+        assert_eq!(out, "", "nothing changed in the folder");
+        // The user's own git (Commit after it was confirmed) still runs it.
+        sb.git(&sb.work, &["add", "--renormalize", "a.md"]);
+        assert!(marker.exists());
     }
 
     #[test]
