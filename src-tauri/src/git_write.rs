@@ -2827,17 +2827,14 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn status_query_turns_off_a_filter_from_the_user_global_config() {
-        use std::os::unix::fs::PermissionsExt;
         let sb = sandbox();
         let base = sb.work.parent().unwrap().to_path_buf();
         let marker = base.join("filter-ran");
         let script = base.join("fake-lfs.sh");
-        fs::write(
+        crate::user_run::write_exec_script(
             &script,
-            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.to_string_lossy()),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.to_string_lossy()),
+        );
         // A file that .gitattributes sends through the "lfs" filter,
         // committed before any such filter exists.
         fs::write(sb.work.join(".gitattributes"), "*.md filter=lfs\n").unwrap();
