@@ -1716,7 +1716,8 @@ mod tests {
 
     #[test]
     fn check_preview_image_requires_absolute_existing_image_file() {
-        let dir = std::env::temp_dir().join("sparkdown_test_preview_image");
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let img_dir = dir.join("img");
         let doc_dir = dir.join("docs");
         fs::create_dir_all(&img_dir).unwrap();
@@ -1748,22 +1749,18 @@ mod tests {
             check_preview_image(dir_png.to_str().unwrap()).is_err(),
             "directory"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn check_preview_image_refuses_image_named_symlink_to_non_image() {
-        let dir = std::env::temp_dir().join("sparkdown_test_preview_symlink");
-        fs::create_dir_all(&dir).unwrap();
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let secret = dir.join("id_rsa");
         fs::write(&secret, "key").unwrap();
         let link = dir.join("logo.png");
-        let _ = fs::remove_file(&link);
         std::os::unix::fs::symlink(&secret, &link).unwrap();
         assert!(check_preview_image(link.to_str().unwrap()).is_err());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1797,20 +1794,19 @@ mod tests {
 
     #[test]
     fn validate_path_accepts_existing_file() {
-        let dir = std::env::temp_dir().join("sparkdown_test_validate");
-        let _ = fs::create_dir_all(&dir);
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let file = dir.join("test.txt");
         fs::write(&file, "hello").unwrap();
 
         let result = validate_path(file.to_str().unwrap());
         assert!(result.is_ok());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn validate_path_resolves_dotdot() {
-        let dir = std::env::temp_dir().join("sparkdown_test_dotdot");
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let sub = dir.join("sub");
         let _ = fs::create_dir_all(&sub);
         let file = dir.join("target.txt");
@@ -1821,14 +1817,12 @@ mod tests {
         let result = validate_path(dotdot_path.to_str().unwrap());
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), file.canonicalize().unwrap());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn validate_write_path_allows_new_file() {
-        let dir = std::env::temp_dir().join("sparkdown_test_write");
-        let _ = fs::create_dir_all(&dir);
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path().to_path_buf();
 
         let new_file = dir.join("new_file.md");
         let result = validate_write_path(new_file.to_str().unwrap());
@@ -1836,8 +1830,6 @@ mod tests {
         // Should have canonical parent + filename
         let canonical = result.unwrap();
         assert_eq!(canonical.file_name().unwrap(), "new_file.md");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1848,25 +1840,22 @@ mod tests {
 
     #[test]
     fn read_file_reads_normal_small_file() {
-        let dir = std::env::temp_dir();
-        let path = dir.join("sparkdown-test-small.txt");
+        let dir_guard = tempfile::tempdir().unwrap();
+        let path = dir_guard.path().join("sparkdown-test-small.txt");
         std::fs::write(&path, "normal file content").unwrap();
         let res = read_local_file(&path.to_string_lossy());
-        std::fs::remove_file(&path).ok();
         assert!(res.is_ok(), "Expected Ok, got: {:?}", res);
         assert_eq!(res.unwrap().0, "normal file content");
     }
 
     #[test]
     fn read_file_respects_size_limit() {
-        let dir = std::env::temp_dir().join("sparkdown_test_size");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let large = dir.join("large.md");
         let big = vec![b'x'; (MAX_FILE_SIZE + 1) as usize];
         fs::write(&large, &big).unwrap();
         let result = read_local_file(large.to_str().unwrap());
-        let _ = fs::remove_dir_all(&dir);
         assert!(result.is_err());
     }
 
@@ -1953,21 +1942,19 @@ mod tests {
 
     #[test]
     fn list_directory_rejects_file_path() {
-        let dir = std::env::temp_dir().join("sparkdown_test_listdir");
-        let _ = fs::create_dir_all(&dir);
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let file = dir.join("not_a_dir.txt");
         fs::write(&file, "content").unwrap();
 
         let result = list_directory_impl(file.to_str().unwrap(), false);
         assert!(result.is_err());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn list_directory_excludes_hidden_by_default() {
-        let dir = std::env::temp_dir().join("sparkdown_test_hidden");
-        let _ = fs::create_dir_all(&dir);
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path().to_path_buf();
         fs::write(dir.join(".hidden"), "").unwrap();
         fs::write(dir.join("visible.txt"), "").unwrap();
 
@@ -1977,8 +1964,6 @@ mod tests {
 
         let result_with_hidden = list_directory_impl(dir.to_str().unwrap(), true).unwrap();
         assert!(result_with_hidden.iter().any(|e| e.name == ".hidden"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A directory reached through a symlink lists entries in the caller's
@@ -2011,7 +1996,8 @@ mod tests {
 
     #[test]
     fn list_directory_sorts_dirs_first() {
-        let dir = std::env::temp_dir().join("sparkdown_test_sort");
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path().to_path_buf();
         let _ = fs::create_dir_all(dir.join("aaa_dir"));
         fs::write(dir.join("bbb_file.txt"), "").unwrap();
 
@@ -2023,8 +2009,6 @@ mod tests {
         if let (Some(dp), Some(fp)) = (dir_pos, file_pos) {
             assert!(dp < fp, "Directories should sort before files");
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

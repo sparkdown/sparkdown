@@ -1508,7 +1508,7 @@ done
 /// "nothing here". Any other failure keeps git's own status and message.
 fn driver_enumeration_command(root: &str, scope: &str) -> String {
     let script = format!(
-        "{REPO_PROBE}LC_ALL=C LANG=C git -C \"$1\" config {scope} --includes --name-only --get-regexp '^(filter|diff)\\.'\n\
+        "{REPO_PROBE}LC_ALL=C LANG=C git -C \"$1\" config {scope} -z --includes --name-only --get-regexp '^(filter|diff)\\.'\n\
          rc=$?\n\
          if [ \"$rc\" -eq 128 ] && ! sd_found \"$1\"; then exit 1; fi\n\
          exit \"$rc\"\n"
@@ -1541,7 +1541,14 @@ fn collect_driver_names_with(
             ));
         }
 
-        for line in result.stdout_lossy().lines() {
+        // `-z`: one NUL-terminated name per key, read byte for byte. A name
+        // that is not UTF-8 can't be written back as an override that git
+        // matches (a lossy decode would name another driver), so it is an
+        // error and no git call runs.
+        for record in result.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let line = std::str::from_utf8(record).map_err(|_| {
+                format!("{scope} config has a filter or diff name that is not UTF-8")
+            })?;
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("filter.") {
                 if let Some((name, sub)) = rest.rsplit_once('.') {
@@ -2108,6 +2115,31 @@ mod exec_tests {
             collect_driver_names_with(dir.to_str().unwrap(), local_exec).unwrap();
         assert_eq!(filters.into_iter().collect::<Vec<_>>(), ["demo"]);
         assert_eq!(diffs.into_iter().collect::<Vec<_>>(), ["viewer"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A driver whose subsection name is not valid UTF-8 cannot be written
+    /// back as a `GIT_CONFIG_KEY_n` override that git would match (git
+    /// compares subsection bytes exactly; a lossy U+FFFD decode would name
+    /// a different driver). Enumeration must fail closed so no git command
+    /// runs with a repo filter still active.
+    #[cfg(unix)]
+    #[test]
+    fn driver_names_non_utf8_name_fails_closed() {
+        use std::io::Write;
+        let dir = scratch_dir("nonutf8");
+        git_in(&dir, &["init", "-q"]);
+        let cfg_path = dir.join(".git/config");
+        let mut cfg = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&cfg_path)
+            .unwrap();
+        // `[filter "\xff"]\n\tclean = cat\n` written with a raw 0xFF byte.
+        cfg.write_all(b"[filter \"\xff\"]\n\tclean = cat\n")
+            .unwrap();
+        drop(cfg);
+        let result = collect_driver_names_with(dir.to_str().unwrap(), local_exec);
+        assert_eq!(result.map_err(|e| e.contains("not UTF-8")), Err(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
