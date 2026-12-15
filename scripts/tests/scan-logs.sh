@@ -12,6 +12,8 @@
 #  - an archive that is empty on every try fails, in any run state
 #  - an archive that is empty at first and has the logs on a retry is scanned
 #  - a key header in a job that passed in an earlier attempt is found
+#  - a real empty zip (22 bytes) is retried like a 0-byte file; it is skipped only when the
+#    attempt is completed and none of its jobs got a runner or ran a step
 # Run: bash scripts/tests/scan-logs.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -38,11 +40,18 @@ PY
 mkdir -p "$T/bin"
 cat > "$T/bin/gh" <<'GH'
 #!/bin/bash
-# gh api PATH [--jq EXPR]. Every call is appended to $FAKE_DIR/calls.
+# gh api [--paginate] PATH [--jq EXPR]. Every call's path is appended to $FAKE_DIR/calls.
 #  .../runs/N/attempts/K/logs -> the next zip of FAKE_ZIPS_K (the last one repeats)
 #  .../runs/N/logs            -> the same, for the latest attempt FAKE_LATEST
+#  .../runs/N/attempts/K/jobs -> $FAKE_DIR/jobsK (exit 1 when absent)
+#  .../runs/N/attempts/K      -> $FAKE_DIR/attemptK through jq (exit 1 when absent)
 #  .../runs/N --jq .run_attempt -> FAKE_LATEST ("fail" exits 1)
-echo "$2" >> "$FAKE_DIR/calls"
+path=""; expr=""
+while [ $# -gt 0 ]; do
+  case "$1" in repos/*) path=$1 ;; --jq) shift; expr=$1 ;; esac
+  shift
+done
+echo "$path" >> "$FAKE_DIR/calls"
 serve() {
   local var="FAKE_ZIPS_$1"
   read -r -a zips <<< "${!var:-}"
@@ -51,8 +60,10 @@ serve() {
   [ "$k" -ge "${#zips[@]}" ] && k=$((${#zips[@]} - 1))
   cat "$FAKE_DIR/${zips[$k]}"
 }
-case "$2" in
-  */attempts/*/logs) k=${2%/logs}; serve "${k##*/}" ;;
+case "$path" in
+  */attempts/*/logs) k=${path%/logs}; serve "${k##*/}" ;;
+  */attempts/*/jobs*) k=${path%/jobs*}; f="$FAKE_DIR/jobs${k##*/}"; [ -f "$f" ] || exit 1; cat "$f" ;;
+  */attempts/*) f="$FAKE_DIR/attempt${path##*/}"; [ -f "$f" ] || exit 1; jq -r "$expr" "$f" ;;
   */logs) serve "$FAKE_LATEST" ;;
   *) [ "$FAKE_LATEST" = fail ] && exit 1; echo "$FAKE_LATEST" ;;
 esac
@@ -60,8 +71,9 @@ GH
 printf '#!/bin/bash\nexit 0\n' > "$T/bin/sleep"
 chmod +x "$T/bin/gh" "$T/bin/sleep"
 : > "$T/empty"
+printf '<?xml version="1.0"?><Error><Code>BlobNotFound</Code></Error>' > "$T/notzip"
 python3 - "$T" <<'PY'
-import sys, zipfile
+import os, sys, zipfile
 t = sys.argv[1]
 def make(name, files):
     with zipfile.ZipFile(f"{t}/{name}", "w") as z:
@@ -73,6 +85,22 @@ bad = ok + "2026-12-14T21:07:11Z -----BEGIN " + "PRIVATE KEY-----\n"
 make("full", {"build/1_Run tests.txt": ok, "lint/1_Run lint.txt": ok})
 make("leak", {"build/1_Run tests.txt": ok, "lint/1_Run lint.txt": bad})
 make("rerun", {"e2e/1_Run e2e.txt": ok})
+make("empty22", {})          # a real empty zip: what GitHub serves when an attempt wrote no logs
+assert os.path.getsize(f"{t}/empty22") == 22, os.path.getsize(f"{t}/empty22")
+import json
+old, new = "2026-12-15T20:55:16Z", "2026-12-15T21:10:28Z"
+def job(name, started, runner, steps):
+    return {"name": name, "started_at": started, "runner_id": runner, "steps": [{"name": "s"}] * steps}
+kept = [job("linux", old, 1000010445, 11), job("windows", old, 1000010455, 12)]
+def jobs(*own): return json.dumps({"jobs": kept + list(own)})
+json.dump({"status": "completed", "run_started_at": "2026-12-15T21:10:25Z"}, open(f"{t}/attempt2", "w"))
+open(f"{t}/jobs2-never", "w").write(jobs(job("macos", new, 0, 0)))                 # cancelled before a runner took it
+open(f"{t}/jobs2-steps", "w").write(jobs(job("macos", new, 1000010468, 8)))        # a job ran steps
+open(f"{t}/jobs2-runner", "w").write(jobs(job("macos", new, 1000010468, 0)))       # a runner took it, no steps listed
+open(f"{t}/jobs2-oldonly", "w").write(jobs())                                      # nothing created in this attempt
+open(f"{t}/jobs2-nostart", "w").write(jobs(job("macos", None, 0, 3)))              # no start time, has steps
+open(f"{t}/jobs2-mixed", "w").write(jobs(job("macos", new, 0, 0), job("e2e", new, 1000010470, 5)))
+json.dump({"status": "in_progress", "run_started_at": "2026-12-15T21:10:25Z"}, open(f"{t}/attempt2-running", "w"))
 PY
 
 # $1 name, $2 attempt that started the scan ("" for a manual run),
@@ -118,6 +146,39 @@ unset FAKE_ZIPS_5
 expect "no archive for the attempt: fails" 5 5 fail "::error::could not download the logs of run 49398962000 attempt 5" "/attempts/5/logs"
 # A trigger attempt that is not a number fails.
 expect "trigger attempt not a number: fails" "x" 5 fail "::error::could not tell which attempts" ""
+
+# An attempt whose only job was cancelled before a runner took it has a real
+# empty zip (22 bytes). unzip -Z1 prints "Empty zipfile." for it, so a line count
+# of its output makes the archive look non-empty. The retries must still run, and
+# the attempt is skipped only when no job of it ever got a runner or ran a step.
+cp "$T/attempt2" "$T/attempt2-completed"
+export FAKE_ZIPS_2="empty22"
+three="/attempts/2/logs /attempts/2/logs /attempts/2/logs"
+cp "$T/jobs2-never" "$T/jobs2"
+expect "empty zip, no job of the attempt ran: retries, then nothing to scan" 2 2 0 "attempt 2 of run 49398962000 started no job" "$three /attempts/2 /attempts/2/jobs?per_page=100"
+cp "$T/jobs2-steps" "$T/jobs2"
+expect "empty zip, a job ran steps: fails" 2 2 fail "::error::the logs of run 49398962000 attempt 2 are empty" "$three /attempts/2 /attempts/2/jobs?per_page=100"
+cp "$T/jobs2-runner" "$T/jobs2"
+expect "empty zip, a job got a runner: fails" 2 2 fail "::error::the logs of run 49398962000 attempt 2 are empty" "$three /attempts/2 /attempts/2/jobs?per_page=100"
+cp "$T/jobs2-nostart" "$T/jobs2"
+expect "empty zip, a job with no start time and steps: fails" 2 2 fail "::error::the logs of run 49398962000 attempt 2 are empty" "$three /attempts/2 /attempts/2/jobs?per_page=100"
+cp "$T/jobs2-mixed" "$T/jobs2"
+expect "empty zip, one job never ran and another did: fails" 2 2 fail "::error::the logs of run 49398962000 attempt 2 are empty" "$three /attempts/2 /attempts/2/jobs?per_page=100"
+cp "$T/jobs2-oldonly" "$T/jobs2"
+expect "empty zip, no job belongs to the attempt: fails" 2 2 fail "::error::the logs of run 49398962000 attempt 2 are empty" "$three /attempts/2 /attempts/2/jobs?per_page=100"
+rm -f "$T/jobs2"
+expect "empty zip, jobs not readable: fails" 2 2 fail "::error::the logs of run 49398962000 attempt 2 are empty" "$three /attempts/2 /attempts/2/jobs?per_page=100"
+cp "$T/jobs2-never" "$T/jobs2"; cp "$T/attempt2-running" "$T/attempt2"
+expect "empty zip, attempt still running: fails" 2 2 fail "::error::the logs of run 49398962000 attempt 2 are empty" "$three /attempts/2"
+cp "$T/attempt2-completed" "$T/attempt2"
+export FAKE_ZIPS_2="notzip"
+expect "not a zip, no job ran: fails" 2 2 fail "::error::the logs of run 49398962000 attempt 2 are empty" "$three"
+export FAKE_ZIPS_2="empty"
+expect "0-byte file, no job ran: fails" 2 2 fail "::error::the logs of run 49398962000 attempt 2 are empty" "$three"
+export FAKE_ZIPS_2="empty22"
+export FAKE_ZIPS_1="full" FAKE_ZIPS_3="leak"
+cp "$T/jobs2-never" "$T/jobs2"
+expect "manual run: empty attempt 2 is skipped, a leak in attempt 3 is found" "" 3 fail "possible signing secret" " /attempts/1/logs $three /attempts/2 /attempts/2/jobs?per_page=100 /attempts/3/logs"
 
 # Manual run: every attempt from 1 to the latest, oldest first.
 export FAKE_ZIPS_1="leak" FAKE_ZIPS_2="rerun" FAKE_ZIPS_3="rerun"

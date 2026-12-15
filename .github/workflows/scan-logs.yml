@@ -71,7 +71,24 @@ jobs:
           if ! [[ "$first" =~ ^[1-9][0-9]*$ && "$last" =~ ^[0-9]+$ ]]; then
             echo "::error::could not tell which attempts of run $RUN_ID to scan"; exit 1
           fi
-          has_files() { [ "$(unzip -Z1 "$zip" 2>/dev/null | wc -l)" -gt 0 ]; }
+          # Entries in the zip: a number, or "bad" when it is not a zip. An empty zip
+          # is 22 bytes and "unzip -Z1" prints "Empty zipfile." for it, so count with python.
+          zip_entries() { python3 -c 'import sys, zipfile; print(len(zipfile.ZipFile(sys.argv[1]).namelist()))' "$zip" 2>/dev/null || echo bad; }
+          has_files() { local n; n=$(zip_entries); [ "$n" != bad ] && [ "$n" -gt 0 ]; }
+          # True only when attempt $1 is completed and no job of that attempt ever
+          # got a runner or ran a step: then it wrote no log and there is nothing to
+          # scan. Jobs kept from an earlier attempt have an older started_at and are
+          # scanned with that attempt. A job with no start time counts as started.
+          nothing_ran() {
+            local info status since jobs
+            info=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$1" --jq '"\(.status) \(.run_started_at)"') || return 1
+            read -r status since <<< "$info"
+            [ "$status" = completed ] && [ -n "$since" ] || return 1
+            jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$1/jobs?per_page=100") || return 1
+            printf '%s' "$jobs" | jq -s -e --arg since "$since" '
+              [.[].jobs[] | select(.started_at == null or .started_at >= $since)] as $own
+              | ($own | length) > 0 and ($own | all((.runner_id // 0) == 0 and ((.steps // []) | length) == 0))' > /dev/null
+          }
           mkdir -p "$RUNNER_TEMP/run-logs"
           for attempt in $(seq "$first" "$last"); do
             zip="$RUNNER_TEMP/run-logs-$attempt.zip"
@@ -83,6 +100,10 @@ jobs:
               if [ "$try" -lt 3 ]; then sleep 10; fi
             done
             if ! has_files; then
+              if [ "$(zip_entries)" = 0 ] && nothing_ran "$attempt"; then
+                echo "::notice::attempt $attempt of run $RUN_ID started no job (none got a runner), so there are no logs to scan"
+                continue
+              fi
               echo "::error::the logs of run $RUN_ID attempt $attempt are empty"; exit 1
             fi
             unzip -q "$zip" -d "$RUNNER_TEMP/run-logs/attempt-$attempt"
