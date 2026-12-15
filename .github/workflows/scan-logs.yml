@@ -8,11 +8,15 @@ name: Scan CI logs for signing secrets
 #
 # By hand: Actions -> this workflow -> Run workflow, with a run id.
 #
-# When the rerun workflow (ci-rerun-capacity.yml) starts a new attempt of the
-# run right after an attempt completes, the run's logs download is empty while
-# the new attempt runs. Then this scan exits 0 with a notice, because that
-# attempt's completion starts a scan of its own. A completed run whose logs are
-# missing still fails. scripts/tests/scan-logs.sh tests this.
+# The scan reads the logs of the attempt that started it
+# (actions/runs/ID/attempts/N/logs), not the run-level logs, which hold only
+# the latest attempt. When the rerun workflow (ci-rerun-capacity.yml) re-runs
+# only the failed jobs of an attempt, the next attempt's archive holds just
+# those jobs; the jobs that passed earlier are only in the earlier attempt's
+# archive. A manual run has no attempt number, so it scans every attempt from
+# 1 to the run's current attempt. An archive that is still empty after the
+# retries fails the scan, whatever state the run is in.
+# scripts/tests/scan-logs.sh tests this.
 on:
   workflow_run:
     workflows:
@@ -58,30 +62,31 @@ jobs:
           if ! [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
             echo "::error::run id must be a number"; exit 1
           fi
-          zip="$RUNNER_TEMP/run-logs.zip"
-          has_files() { [ "$(unzip -Z1 "$zip" 2>/dev/null | wc -l)" -gt 0 ]; }
-          for try in 1 2 3; do
-            if ! gh api "repos/$REPO/actions/runs/$RUN_ID/logs" > "$zip"; then
-              echo "::error::could not download the logs of run $RUN_ID"; exit 1
-            fi
-            if has_files; then break; fi
-            if [ "$try" -lt 3 ]; then sleep 10; fi
-          done
-          if ! has_files; then
-            # Empty: a new attempt may be running (see the top of this file).
-            state=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '"\(.status) \(.run_attempt)"') || state=""
-            read -r status attempt <<< "$state" || true
-            if ! [[ "$status" =~ ^[a-z_]+$ && "$attempt" =~ ^[0-9]+$ ]]; then
-              echo "::error::the logs of run $RUN_ID are empty and its state could not be read"; exit 1
-            fi
-            if [ "$status" != "completed" ] || { [[ "$TRIGGER_ATTEMPT" =~ ^[0-9]+$ ]] && [ "$attempt" -gt "$TRIGGER_ATTEMPT" ]; }; then
-              echo "::notice::run $RUN_ID has no logs to download: attempt $attempt is $status (this scan was started by attempt ${TRIGGER_ATTEMPT:-none}); the completion of attempt $attempt will be scanned"
-              exit 0
-            fi
-            echo "::error::the logs of run $RUN_ID (attempt $attempt, $status) are empty"; exit 1
+          if [ -n "$TRIGGER_ATTEMPT" ]; then
+            first="$TRIGGER_ATTEMPT"; last="$TRIGGER_ATTEMPT"
+          else
+            first=1
+            last=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .run_attempt) || last=""
           fi
+          if ! [[ "$first" =~ ^[1-9][0-9]*$ && "$last" =~ ^[0-9]+$ ]]; then
+            echo "::error::could not tell which attempts of run $RUN_ID to scan"; exit 1
+          fi
+          has_files() { [ "$(unzip -Z1 "$zip" 2>/dev/null | wc -l)" -gt 0 ]; }
           mkdir -p "$RUNNER_TEMP/run-logs"
-          unzip -q "$zip" -d "$RUNNER_TEMP/run-logs"
-          echo "scanning $(find "$RUNNER_TEMP/run-logs" -type f | wc -l) log files of run $RUN_ID"
+          for attempt in $(seq "$first" "$last"); do
+            zip="$RUNNER_TEMP/run-logs-$attempt.zip"
+            for try in 1 2 3; do
+              if ! gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$attempt/logs" > "$zip"; then
+                echo "::error::could not download the logs of run $RUN_ID attempt $attempt"; exit 1
+              fi
+              if has_files; then break; fi
+              if [ "$try" -lt 3 ]; then sleep 10; fi
+            done
+            if ! has_files; then
+              echo "::error::the logs of run $RUN_ID attempt $attempt are empty"; exit 1
+            fi
+            unzip -q "$zip" -d "$RUNNER_TEMP/run-logs/attempt-$attempt"
+          done
+          echo "scanning $(find "$RUNNER_TEMP/run-logs" -type f | wc -l) log files of run $RUN_ID (attempts $first to $last)"
           python3 scripts/scan-secrets.py "$RUNNER_TEMP/run-logs"
           echo "no signing secret found in the logs of run $RUN_ID"
