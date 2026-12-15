@@ -7,6 +7,16 @@ name: Scan CI logs for signing secrets
 # its own log, so this runs as a separate workflow once the run is done.
 #
 # By hand: Actions -> this workflow -> Run workflow, with a run id.
+#
+# The scan reads the logs of the attempt that started it
+# (actions/runs/ID/attempts/N/logs), not the run-level logs, which hold only
+# the latest attempt. When the rerun workflow (ci-rerun-capacity.yml) re-runs
+# only the failed jobs of an attempt, the next attempt's archive holds just
+# those jobs; the jobs that passed earlier are only in the earlier attempt's
+# archive. A manual run has no attempt number, so it scans every attempt from
+# 1 to the run's current attempt. An archive that is still empty after the
+# retries fails the scan, whatever state the run is in.
+# scripts/tests/scan-logs.sh tests this.
 on:
   workflow_run:
     workflows:
@@ -46,17 +56,37 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          TRIGGER_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
           set -euo pipefail
           if ! [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
             echo "::error::run id must be a number"; exit 1
           fi
-          zip="$RUNNER_TEMP/run-logs.zip"
-          if ! gh api "repos/$REPO/actions/runs/$RUN_ID/logs" > "$zip"; then
-            echo "::error::could not download the logs of run $RUN_ID"; exit 1
+          if [ -n "$TRIGGER_ATTEMPT" ]; then
+            first="$TRIGGER_ATTEMPT"; last="$TRIGGER_ATTEMPT"
+          else
+            first=1
+            last=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .run_attempt) || last=""
           fi
+          if ! [[ "$first" =~ ^[1-9][0-9]*$ && "$last" =~ ^[0-9]+$ ]]; then
+            echo "::error::could not tell which attempts of run $RUN_ID to scan"; exit 1
+          fi
+          has_files() { [ "$(unzip -Z1 "$zip" 2>/dev/null | wc -l)" -gt 0 ]; }
           mkdir -p "$RUNNER_TEMP/run-logs"
-          unzip -q "$zip" -d "$RUNNER_TEMP/run-logs"
-          echo "scanning $(find "$RUNNER_TEMP/run-logs" -type f | wc -l) log files of run $RUN_ID"
+          for attempt in $(seq "$first" "$last"); do
+            zip="$RUNNER_TEMP/run-logs-$attempt.zip"
+            for try in 1 2 3; do
+              if ! gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$attempt/logs" > "$zip"; then
+                echo "::error::could not download the logs of run $RUN_ID attempt $attempt"; exit 1
+              fi
+              if has_files; then break; fi
+              if [ "$try" -lt 3 ]; then sleep 10; fi
+            done
+            if ! has_files; then
+              echo "::error::the logs of run $RUN_ID attempt $attempt are empty"; exit 1
+            fi
+            unzip -q "$zip" -d "$RUNNER_TEMP/run-logs/attempt-$attempt"
+          done
+          echo "scanning $(find "$RUNNER_TEMP/run-logs" -type f | wc -l) log files of run $RUN_ID (attempts $first to $last)"
           python3 scripts/scan-secrets.py "$RUNNER_TEMP/run-logs"
           echo "no signing secret found in the logs of run $RUN_ID"
