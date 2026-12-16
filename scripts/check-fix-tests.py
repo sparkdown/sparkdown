@@ -35,6 +35,7 @@ vitest runs with --maxWorkers=2, and every test run is started with nice -n 19.
 """
 import argparse
 import atexit
+import bisect
 import collections
 import contextlib
 import json
@@ -354,9 +355,11 @@ def gate_support_reason(path):
     return None
 
 
-def test_only_blockers(changes):
+def test_only_blockers(changes, rust_ok=None):
     """[(path, why)] for every changed path that keeps a commit from being test-only. Empty (and changes not
-    empty) means every changed path is a test file that the gate does not itself depend on."""
+    empty) means every changed path is a test file that the gate does not itself depend on. rust_ok(path), when
+    given, says whether a modified .rs file changes only lines inside test-only cfg modules (see
+    rust_changes_only_in_test_mods); such a file counts as a test file."""
     out = []
     for c in changes:
         if c.special or has_control_chars(c.path):
@@ -366,8 +369,16 @@ def test_only_blockers(changes):
             if why:
                 out.append((c.path, why))
             elif not TEST_ONLY_FILE_RE.fullmatch(c.path):
+                if rust_ok is not None and c.status == "M" and c.path.endswith(".rs") and rust_ok(c.path):
+                    continue
                 out.append((c.path, "not a test file"))
     return out
+
+
+def rust_test_mod_paths(changes, rust_ok):
+    """The modified .rs files outside the test directories that test_only_blockers accepts for rust_ok."""
+    return [c.path for c in changes if c.status == "M" and c.path.endswith(".rs") and not TEST_ONLY_FILE_RE.fullmatch(c.path)
+            and not c.special and not has_control_chars(c.path) and not gate_support_reason(c.path) and rust_ok(c.path)]
 
 
 # main's head before the path rule of this change (#284) came in. A commit at or before it is judged by the rule that
@@ -573,6 +584,60 @@ def rust_tests(src):
 
 def in_regions(line, regions):
     return any(a <= line <= b for a, b in regions)
+
+
+def brace_pairs(masked):
+    """{open index: close index} for every matched { in the masked source, in one pass."""
+    pairs, stack = {}, []
+    for k, ch in enumerate(masked):
+        if ch == "{":
+            stack.append(k)
+        elif ch == "}" and stack:
+            pairs[stack.pop()] = k
+    return pairs
+
+
+def rust_test_mod_lines(src):
+    """One bool per line (split on \\n): whether the line sits in a test-only cfg module (the attribute line
+    through the closing brace), found by the rule of rust_tests: CFG_TEST_MOD_RE and cfg_requires_test. A module
+    that shares a line with other code, or whose braces don't match, is left out. Linear in the source."""
+    masked = rust_mask(src)
+    pairs = brace_pairs(masked)
+    starts = [0] + [i + 1 for i, ch in enumerate(masked) if ch == "\n"]
+    flags = [0] * (len(starts) + 1)
+    for m in CFG_TEST_MOD_RE.finditer(masked):
+        end = pairs.get(m.end() - 1)
+        if end is None or not cfg_requires_test(m.group(1)):
+            continue
+        first, last = bisect.bisect_right(starts, m.start()) - 1, bisect.bisect_right(starts, end) - 1
+        before = masked[starts[first]:m.start()]
+        after = masked[end + 1:starts[last + 1] - 1 if last + 1 < len(starts) else len(masked)]
+        if before.strip() or after.strip():
+            continue
+        flags[first] += 1
+        flags[last + 1] -= 1
+    out, depth = [], 0
+    for i in range(len(starts)):
+        depth += flags[i]
+        out.append(depth > 0)
+    return out
+
+
+def rust_changes_only_in_test_mods(old, new):
+    """True when old and new differ only on lines inside test-only cfg modules: with those lines taken out, the two
+    texts are the same. So every changed line (every hunk of a diff) is test code, and the code outside the test
+    modules, including each module's place, is untouched. A hunk that moves a module boundary, or adds, removes or
+    changes the cfg line so that a module starts or stops being test-only, changes the outside text and fails."""
+    if old is None or new is None or old == new:
+        return False
+
+    def outside(src):
+        return [line for line, inside in zip(src.split("\n"), rust_test_mod_lines(src)) if not inside]
+    return outside(old) == outside(new)
+
+
+def rust_file_changes_only_in_test_mods(repo, parent, sha, path):
+    return rust_changes_only_in_test_mods(show(repo, parent, path), show(repo, sha, path))
 
 
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
@@ -1119,7 +1184,9 @@ def test_only_exempt(runner, unit, say):
     suite passes on the commit. Return True when exempt; otherwise say why and return False."""
     if not unit.changes:
         return False
-    blockers = test_only_blockers(unit.changes)
+    def rust_ok(path):
+        return rust_file_changes_only_in_test_mods(runner.repo, unit.parent, unit.sha, path)
+    blockers = test_only_blockers(unit.changes, rust_ok)
     if blockers:
         say("   test-only exemption refused: " + "; ".join(f"{p} is {w}" for p, w in blockers[:5])
             + (" ..." if len(blockers) > 5 else "") + "; the normal rule applies")
@@ -1129,6 +1196,10 @@ def test_only_exempt(runner, unit, say):
         say("   test-only exemption refused: the commit deletes test files (" + ", ".join(deleted[:5])
             + (" ..." if len(deleted) > 5 else "") + "); the normal rule applies")
         return False
+    in_mods = rust_test_mod_paths(unit.changes, rust_ok)
+    if in_mods:
+        say("   test-only: these .rs files change only inside test-only cfg modules: " + ", ".join(in_mods[:5])
+            + (" ..." if len(in_mods) > 5 else ""))
     say("   test-only: running the full suite on the commit")
     try:
         runner.checkout(unit.sha)
@@ -1164,7 +1235,8 @@ def exemption_candidate(repo, unit):
         return False
     if REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit):
         return True
-    return not FIX_SUBJECT_RE.match(subject) and bool(unit.changes) and not test_only_blockers(unit.changes)
+    return (not FIX_SUBJECT_RE.match(subject) and bool(unit.changes) and not test_only_blockers(
+        unit.changes, lambda path: rust_file_changes_only_in_test_mods(repo, unit.parent, unit.sha, path)))
 
 
 def check_unit(runner, unit, say):
