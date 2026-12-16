@@ -422,6 +422,14 @@ if [ -f "$LOGS/fix-tests.log" ] && grep -q '^TEST-ONLY EXEMPT [0-9a-f]\{40\} ' "
 else
   echo "fix-tests test-only exemptions: none"
 fi
+# Every bump by dependabot[bot] that fix-tests let through because it adds or drops a crate or a package (the suite
+# passed on both sides).
+if [ -f "$LOGS/fix-tests.log" ] && grep -q '^DEPENDABOT EXEMPT [0-9a-f]\{40\} ' "$LOGS/fix-tests.log"; then
+  echo "fix-tests dependabot exemptions:"
+  grep '^DEPENDABOT EXEMPT [0-9a-f]\{40\} ' "$LOGS/fix-tests.log" | sed 's/^/  /'
+else
+  echo "fix-tests dependabot exemptions: none"
+fi
 echo "total: $(( $(date +%s) - START ))s   logs: $LOGS"
 if [ $FAILED -ne 0 ]; then
   [ ${#PENDING[@]} -gt 0 ] && echo "PENDING: ${PENDING[*]}"
