@@ -26,14 +26,52 @@ pub const IGNORE_FILE: &str = ".gitignore";
 /// a regular file (a device, a FIFO), counts as having no rules.
 const MAX_IGNORE_BYTES: u64 = 1024 * 1024;
 
+/// Per-pattern character cap. A longer line is dropped at parse time so that
+/// the matcher's work per path is bounded by the pattern length a well-formed
+/// `.gitignore` would use. Git itself rejects or ignores very long lines;
+/// 4096 characters is more than enough for any realistic rule.
+const MAX_PATTERN_CHARS: usize = 4096;
+
+/// One token inside a parsed glob segment. Brackets are resolved once at
+/// parse time so the matcher never re-scans them on backtrack.
+#[derive(Debug, Clone)]
+enum Tok {
+    /// A literal character.
+    Lit(char),
+    /// A character escaped with `\`. Like the original matcher, it is
+    /// compared exactly, without case folding.
+    Escaped(char),
+    /// `?`: any single character inside the segment.
+    AnyOne,
+    /// `*`: any sequence of characters inside the segment.
+    Star,
+    /// A closed `[...]` class, pre-parsed into ranges. `negated` is true for
+    /// `[!...]` or `[^...]`.
+    Class {
+        ranges: Vec<(char, char)>,
+        negated: bool,
+    },
+    /// An unclosed `[`: git treats this as a literal `[`.
+    LitBracket,
+}
+
 #[derive(Debug)]
 struct Pattern {
-    /// A pattern without a `/` matches the last path segment only.
-    basename: Option<Vec<char>>,
-    /// Glob segments; `**` stands for any number of folders.
-    segments: Vec<Vec<char>>,
+    /// A pattern without a `/` matches the last path segment only. The
+    /// segment is pre-compiled into a token stream.
+    basename: Option<Vec<Tok>>,
+    /// Glob segments; `**` is represented by [`Seg::DoubleStar`].
+    segments: Vec<Seg>,
     negated: bool,
     dir_only: bool,
+}
+
+/// Pre-compiled glob segment, or the `**` marker that stands for any number
+/// of folders.
+#[derive(Debug)]
+enum Seg {
+    DoubleStar,
+    Toks(Vec<Tok>),
 }
 
 fn trim_trailing_spaces(line: &str) -> &str {
@@ -54,6 +92,11 @@ impl Pattern {
         if line.is_empty() || line.starts_with('#') {
             return None;
         }
+        // Drop very long lines, counted in characters, so the work one
+        // pattern does per path stays bounded.
+        if line.chars().count() > MAX_PATTERN_CHARS {
+            return None;
+        }
         let mut s = trim_trailing_spaces(line);
         let negated = match s.strip_prefix('!') {
             Some(rest) => {
@@ -71,7 +114,10 @@ impl Pattern {
         };
         let anchored = s.contains('/');
         let s = s.strip_prefix('/').unwrap_or(s);
-        let mut segments: Vec<Vec<char>> = s
+        // Pre-compile each segment into a token stream. Brackets are resolved
+        // here once, so the matcher never re-scans an unclosed `[` on
+        // backtrack.
+        let mut raw_segments: Vec<Vec<char>> = s
             .split('/')
             .filter(|seg| !seg.is_empty())
             .map(|seg| seg.chars().collect())
@@ -79,21 +125,30 @@ impl Pattern {
         // Collapse consecutive `**` segments: `**/**` is the same as `**`,
         // and keeping each copy would cost `match_segments` an extra split
         // dimension for no change in meaning.
-        segments.dedup_by(|a, b| is_double_star(a) && is_double_star(b));
-        if segments.is_empty() {
+        raw_segments.dedup_by(|a, b| is_double_star(a) && is_double_star(b));
+        if raw_segments.is_empty() {
             return None;
         }
-        if !anchored && segments.len() == 1 {
+        if !anchored && raw_segments.len() == 1 {
             // The common case (`*.log`, `out/`): only the name can match.
+            let name_chars = raw_segments.pop().unwrap();
             return Some(Pattern {
-                basename: segments.pop(),
-                segments,
+                basename: Some(compile_tokens(&name_chars)),
+                segments: Vec::new(),
                 negated,
                 dir_only,
             });
         }
+        let mut segments: Vec<Seg> = Vec::with_capacity(raw_segments.len() + 1);
         if !anchored {
-            segments.insert(0, vec!['*', '*']);
+            segments.push(Seg::DoubleStar);
+        }
+        for seg in &raw_segments {
+            if is_double_star(seg) {
+                segments.push(Seg::DoubleStar);
+            } else {
+                segments.push(Seg::Toks(compile_tokens(seg)));
+            }
         }
         Some(Pattern {
             basename: None,
@@ -108,7 +163,7 @@ impl Pattern {
             return false;
         }
         match &self.basename {
-            Some(name) => rel.last().is_some_and(|last| glob(name, last)),
+            Some(name) => rel.last().is_some_and(|last| glob_tokens(name, last)),
             None => match_segments(&self.segments, rel),
         }
     }
@@ -118,7 +173,87 @@ fn is_double_star(seg: &[char]) -> bool {
     seg == ['*', '*']
 }
 
-fn match_segments(pat: &[Vec<char>], path: &[Vec<char>]) -> bool {
+/// Pre-compile one segment's character stream into [`Tok`]s. A `[` that
+/// doesn't close anywhere later in the segment becomes [`Tok::LitBracket`],
+/// matching git's "unclosed bracket is a literal `[`" rule without ever
+/// re-scanning the bracket at match time.
+fn compile_tokens(chars: &[char]) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                out.push(Tok::Star);
+                i += 1;
+            }
+            '?' => {
+                out.push(Tok::AnyOne);
+                i += 1;
+            }
+            '\\' if i + 1 < chars.len() => {
+                out.push(Tok::Escaped(chars[i + 1]));
+                i += 2;
+            }
+            '[' => match parse_class(chars, i) {
+                Some((ranges, negated, end)) => {
+                    out.push(Tok::Class { ranges, negated });
+                    i = end;
+                }
+                None => {
+                    out.push(Tok::LitBracket);
+                    i += 1;
+                }
+            },
+            c => {
+                out.push(Tok::Lit(c));
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Parse a `[...]` character class that starts at `p[start]`. Returns the
+/// pre-parsed `(ranges, negated, index-after-])` or `None` if the class does
+/// not close before the end of the segment.
+fn parse_class(p: &[char], start: usize) -> Option<(Vec<(char, char)>, bool, usize)> {
+    let mut i = start + 1;
+    let negated = matches!(p.get(i), Some('!') | Some('^'));
+    if negated {
+        i += 1;
+    }
+    let mut ranges: Vec<(char, char)> = Vec::new();
+    let mut first = true;
+    while i < p.len() {
+        if p[i] == ']' && !first {
+            return Some((ranges, negated, i + 1));
+        }
+        first = false;
+        let mut lo = p[i];
+        if lo == '\\' && i + 1 < p.len() {
+            i += 1;
+            lo = p[i];
+        }
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            let hi = p[i + 2];
+            ranges.push((lo, hi));
+            i += 3;
+        } else {
+            ranges.push((lo, lo));
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Whether `c` is in the pre-parsed class (`(ranges, negated)`).
+fn class_contains(ranges: &[(char, char)], negated: bool, c: char) -> bool {
+    let hit = |x: char| ranges.iter().any(|&(lo, hi)| lo <= x && x <= hi);
+    let matched = hit(c) || (FOLD_CASE && c.to_lowercase().chain(c.to_uppercase()).any(hit));
+    matched != negated
+}
+
+fn match_segments(pat: &[Seg], path: &[Vec<char>]) -> bool {
     // Iterative matcher with memoization on (pattern-index, path-index).
     // Each state is explored at most once, so matching is O(|pat|*|path|)
     // whatever mix of `**` segments a `.gitignore` line holds.
@@ -144,7 +279,7 @@ fn match_segments(pat: &[Vec<char>], path: &[Vec<char>]) -> bool {
             continue;
         }
         let first = &pat[pi];
-        if is_double_star(first) {
+        if matches!(first, Seg::DoubleStar) {
             if pi + 1 == plen {
                 // A trailing `**` matches any non-empty remaining path.
                 memo[idx] = if si < slen { 2 } else { 1 };
@@ -193,7 +328,11 @@ fn match_segments(pat: &[Vec<char>], path: &[Vec<char>]) -> bool {
             stack.pop();
             continue;
         }
-        if !glob(first, &path[si]) {
+        let toks = match first {
+            Seg::Toks(t) => t.as_slice(),
+            Seg::DoubleStar => unreachable!("handled above"),
+        };
+        if !glob_tokens(toks, &path[si]) {
             memo[idx] = 1;
             stack.pop();
             continue;
@@ -213,63 +352,34 @@ fn same_char(a: char, b: char) -> bool {
     a == b || (FOLD_CASE && a.to_lowercase().eq(b.to_lowercase()))
 }
 
-/// `[...]` at `p[start]`: `Some((matched, index after ']'))`, or `None` when
-/// the bracket is not closed (then it is a literal `[`).
-fn class(p: &[char], start: usize, c: char) -> Option<(bool, usize)> {
-    let mut i = start + 1;
-    let negate = matches!(p.get(i), Some('!') | Some('^'));
-    if negate {
-        i += 1;
-    }
-    let mut matched = false;
-    let mut first = true;
-    while i < p.len() {
-        if p[i] == ']' && !first {
-            return Some((matched != negate, i + 1));
-        }
-        first = false;
-        let mut lo = p[i];
-        if lo == '\\' && i + 1 < p.len() {
-            i += 1;
-            lo = p[i];
-        }
-        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
-            let hi = p[i + 2];
-            let in_range = |x: char| lo <= x && x <= hi;
-            if in_range(c) || (FOLD_CASE && c.to_lowercase().chain(c.to_uppercase()).any(in_range))
-            {
-                matched = true;
-            }
-            i += 3;
-        } else {
-            if same_char(lo, c) {
-                matched = true;
-            }
-            i += 1;
-        }
-    }
-    None
-}
-
 /// Glob match within one path segment (`*` and `?` never cross a `/`).
-fn glob(p: &[char], s: &[char]) -> bool {
+///
+/// Patterns are pre-compiled into [`Tok`]s by [`compile_tokens`], so each
+/// step in the backtracking loop is O(1) plus the class check, which is
+/// O(|class ranges|). Unclosed brackets become a single [`Tok::LitBracket`]
+/// at parse time; backtracking over them is O(1) per step, which is the
+/// property this function exists to preserve.
+fn glob_tokens(p: &[Tok], s: &[char]) -> bool {
     let (mut pi, mut si) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while si < s.len() {
-        let step = match p.get(pi) {
-            Some('*') => {
+        let step: Option<usize> = match p.get(pi) {
+            Some(Tok::Star) => {
                 star = Some((pi, si));
                 pi += 1;
                 continue;
             }
-            Some('?') => Some(pi + 1),
-            Some('[') => match class(p, pi, s[si]) {
-                Some((true, next)) => Some(next),
-                Some((false, _)) => None,
-                None => (s[si] == '[').then_some(pi + 1),
-            },
-            Some('\\') if pi + 1 < p.len() => (p[pi + 1] == s[si]).then_some(pi + 2),
-            Some(&c) => same_char(c, s[si]).then_some(pi + 1),
+            Some(Tok::AnyOne) => Some(pi + 1),
+            Some(Tok::Class { ranges, negated }) => {
+                if class_contains(ranges, *negated, s[si]) {
+                    Some(pi + 1)
+                } else {
+                    None
+                }
+            }
+            Some(Tok::LitBracket) => (s[si] == '[').then_some(pi + 1),
+            Some(Tok::Lit(c)) => same_char(*c, s[si]).then_some(pi + 1),
+            Some(Tok::Escaped(c)) => (*c == s[si]).then_some(pi + 1),
             None => None,
         };
         match (step, star) {
@@ -285,7 +395,7 @@ fn glob(p: &[char], s: &[char]) -> bool {
             (None, None) => return false,
         }
     }
-    p[pi..].iter().all(|&c| c == '*')
+    p[pi..].iter().all(|t| matches!(t, Tok::Star))
 }
 
 /// The patterns of one ignore file, relative to `base` (its folder).
@@ -513,20 +623,12 @@ mod tests {
 
     #[test]
     fn glob_segments() {
-        assert!(glob(
-            &"*.log".chars().collect::<Vec<_>>(),
-            &"a.log".chars().collect::<Vec<_>>()
-        ));
-        assert!(!glob(
-            &"*.log".chars().collect::<Vec<_>>(),
-            &"a.txt".chars().collect::<Vec<_>>()
-        ));
         let g = |p: &str, s: &str| {
-            glob(
-                &p.chars().collect::<Vec<_>>(),
-                &s.chars().collect::<Vec<_>>(),
-            )
+            let toks = compile_tokens(&p.chars().collect::<Vec<_>>());
+            glob_tokens(&toks, &s.chars().collect::<Vec<_>>())
         };
+        assert!(g("*.log", "a.log"));
+        assert!(!g("*.log", "a.txt"));
         assert!(g("a?c", "abc"));
         assert!(!g("a?c", "ac"));
         assert!(g("[a-c]x", "bx"));
@@ -538,6 +640,51 @@ mod tests {
         assert!(!g("a*b*c", "aXXbYY"));
         assert!(g("[unclosed", "[unclosed"));
         assert!(g("ção*", "ção.md"));
+    }
+
+    #[test]
+    fn unclosed_bracket_is_literal_bracket() {
+        // An unclosed `[` must behave as a literal `[`, as git does and as
+        // the original matcher did: the pattern `foo[bar` matches
+        // `foo[bar` and does not match `foobar`.
+        assert!(pat_matches("foo[bar", "foo[bar", false));
+        assert!(!pat_matches("foo[bar", "foobar", false));
+    }
+
+    #[test]
+    fn unclosed_bracket_pattern_is_linear() {
+        // The pattern `*[` + N non-`]` chars is a basename pattern whose
+        // bracket never closes, tested against a name of length L with no
+        // `[`. Before, each `*` backtrack scanned the rest of the bracket
+        // again. Now the answer should arrive quickly for large N and L.
+        let n = 3000; // comfortably under MAX_PATTERN_CHARS
+        let l = 200;
+        let pattern: String = std::iter::once('*')
+            .chain(std::iter::once('['))
+            .chain(std::iter::repeat('a').take(n))
+            .collect();
+        let name: String = std::iter::repeat('x').take(l).collect();
+        let p = Pattern::parse(&pattern).expect("pattern");
+        let segs: Vec<Vec<char>> = vec![name.chars().collect()];
+        let start = std::time::Instant::now();
+        // The name has no `[`, so no match: the point of the test is that
+        // the answer arrives quickly, not what the answer is.
+        assert!(!p.matches(&segs, false));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "unclosed-bracket matcher took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn overlong_pattern_line_is_dropped() {
+        // Lines longer than MAX_PATTERN_CHARS are dropped at parse time.
+        let long: String = std::iter::repeat('a').take(MAX_PATTERN_CHARS + 1).collect();
+        assert!(Pattern::parse(&long).is_none());
+        // A line at the cap is still kept.
+        let at_cap: String = std::iter::repeat('a').take(MAX_PATTERN_CHARS).collect();
+        assert!(Pattern::parse(&at_cap).is_some());
     }
 
     #[test]
