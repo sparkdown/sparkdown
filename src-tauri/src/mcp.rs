@@ -3036,12 +3036,56 @@ impl Conn {
         };
         match route {
             Ok(label) => {
-                let _scope = crate::windows::enter(&label);
+                let _scope = enter_connection_window(&label, self.fixed.is_some());
                 dispatch(app, state, msg)
             }
             Err(e) => dispatch_unrouted(app, state, msg, &e),
         }
     }
+}
+
+// Thread-local marker: the current dispatch runs on a connection pinned to
+// a single window (a per-window MCP socket reverse-forwarded to an SSH
+// host, [`Conn::for_window`]). While set, `sparkdown_list_windows` lists
+// only the current window.
+thread_local! {
+    static PINNED_TO_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII guard: sets [`PINNED_TO_WINDOW`] to true for the lifetime of the
+/// returned value, restoring the previous value on drop.
+struct PinnedGuard {
+    prev: bool,
+}
+
+impl Drop for PinnedGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        PINNED_TO_WINDOW.with(|p| p.set(prev));
+    }
+}
+
+fn enter_pinned() -> PinnedGuard {
+    let prev = PINNED_TO_WINDOW.with(|p| p.replace(true));
+    PinnedGuard { prev }
+}
+
+fn is_pinned_to_window() -> bool {
+    PINNED_TO_WINDOW.with(|p| p.get())
+}
+
+/// Scope of one routed dispatch: the window `label`, plus the per-window
+/// marker when the connection is pinned to one window (`fixed`).
+fn enter_connection_window(label: &str, fixed: bool) -> ConnectionScope {
+    ConnectionScope {
+        _scope: crate::windows::enter(label),
+        _pin: fixed.then(enter_pinned),
+    }
+}
+
+struct ConnectionScope {
+    _scope: crate::windows::ScopeGuard,
+    _pin: Option<PinnedGuard>,
 }
 
 /// Whether a request on a connection with no window is answered with the
@@ -3070,10 +3114,16 @@ fn dispatch_unrouted(
 }
 
 /// The windows an agent can reach (the `sparkdown_list_windows` tool).
+///
+/// On a per-window (remote-forwarded) connection the result is limited to
+/// the connection's own window. On every other connection it lists all windows.
 fn list_windows_result() -> Value {
+    let pinned = is_pinned_to_window();
+    let only = pinned.then(crate::windows::current_label);
     let rows: Vec<Value> = crate::windows::registry()
         .summaries()
         .into_iter()
+        .filter(|w| only.as_deref().is_none_or(|l| l == w.label))
         .map(|w| {
             json!({
                 "window": w.label,
@@ -4419,6 +4469,89 @@ mod tests {
         assert!(err);
         assert!(text.contains("switched off"), "{text}");
         assert!(!text.contains("windows"), "{text}");
+    }
+
+    /// On a per-window (remote-forwarded) MCP socket, `sparkdown_list_windows`
+    /// lists only the connection's window. Pinning the
+    /// dispatch to a window (as a connection with `fixed` set does) filters the result
+    /// to only that window; without pinning the full list is returned.
+    #[test]
+    fn list_windows_pins_to_the_connection_window_on_fixed_sockets() {
+        let base = std::env::temp_dir().join(format!("sd-list-pin-{}", std::process::id()));
+        let a = base.join("alpha");
+        let b = base.join("beta");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let la = format!("w-pin-a-{}", std::process::id());
+        let lb = format!("w-pin-b-{}", std::process::id());
+        {
+            let mut reg = crate::windows::registry();
+            reg.register(&la);
+            reg.register(&lb);
+            let ida = crate::windows::local_folder_id(a.to_str().unwrap()).unwrap();
+            let idb = crate::windows::local_folder_id(b.to_str().unwrap()).unwrap();
+            reg.set_folder(&la, Some(ida), Some(a.to_string_lossy().to_string()))
+                .unwrap();
+            reg.set_folder(&lb, Some(idb), Some(b.to_string_lossy().to_string()))
+                .unwrap();
+        }
+        // Unpinned (a local agent): both windows and their folders are returned.
+        let r = list_windows_result();
+        let v: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        let labels: Vec<&str> = v["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["window"].as_str().unwrap())
+            .collect();
+        assert!(labels.contains(&la.as_str()) && labels.contains(&lb.as_str()));
+        // Pinned to `la`, as on the per-window socket for `la`. Only `la`
+        // appears.
+        let r = {
+            let _scope = crate::windows::enter(&la);
+            let _pin = enter_pinned();
+            list_windows_result()
+        };
+        let v: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        let rows = v["windows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "pinned list has other windows: {v}");
+        assert_eq!(rows[0]["window"], la);
+        assert_eq!(rows[0]["folder"], a.to_string_lossy().to_string());
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains(&b.to_string_lossy().to_string()));
+        assert!(!text.contains(lb.as_str()));
+        // Through the scope `Conn::handle` enters for a routed dispatch.
+        // A connection with a fixed window (`fixed` set) lists only `la`;
+        // a connection without one lists both windows.
+        let labels_of = |r: &Value| -> Vec<String> {
+            let v: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+            v["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| w["window"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let fixed_labels = labels_of(&{
+            let _scope = enter_connection_window(&la, true);
+            list_windows_result()
+        });
+        assert_eq!(fixed_labels, vec![la.clone()], "{fixed_labels:?}");
+        let open_labels = labels_of(&{
+            let _scope = enter_connection_window(&la, false);
+            list_windows_result()
+        });
+        assert!(
+            open_labels.contains(&la) && open_labels.contains(&lb),
+            "{open_labels:?}"
+        );
+        // The marker ends with the scope.
+        assert!(!is_pinned_to_window());
+        // Cleanup so other tests do not see these windows.
+        let mut reg = crate::windows::registry();
+        reg.unregister(&la);
+        reg.unregister(&lb);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
