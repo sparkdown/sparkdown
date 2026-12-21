@@ -73,7 +73,10 @@ fn pending() -> &'static Mutex<HashMap<String, PendingScan>> {
     P.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Key types SparkDown will write to known_hosts.
+/// Key types SparkDown will write to known_hosts, in the order the
+/// first-connect scan prefers them. ed25519 comes first because the
+/// confirmation dialog's verification hint (`ssh-keygen -lf
+/// /etc/ssh/ssh_host_ed25519_key.pub`) prints the ed25519 fingerprint.
 const KEY_TYPES: &[&str] = &[
     "ssh-ed25519",
     "ecdsa-sha2-nistp256",
@@ -334,6 +337,17 @@ pub(crate) fn fingerprint(blob: &[u8]) -> String {
         "SHA256:{}",
         base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
     )
+}
+
+/// The one scanned key a first connect shows and later writes: the key of
+/// the earliest type in [`KEY_TYPES`] that the scan returned, if any.
+fn preferred_key(keys: Vec<(String, String, String)>) -> Vec<(String, String, String)> {
+    for kt in KEY_TYPES {
+        if let Some(k) = keys.iter().find(|(t, _, _)| t == kt) {
+            return vec![k.clone()];
+        }
+    }
+    Vec::new()
 }
 
 /// Parse `ssh-keyscan` stdout into (key type, base64 blob, fingerprint),
@@ -647,7 +661,12 @@ fn scan_resolved(
         .stderr(Stdio::null())
         .output()
         .map_err(|e| format!("failed to run ssh-keyscan: {e}"))?;
-    let keys = parse_keyscan(&String::from_utf8_lossy(&out.stdout));
+    // Keep one key: the first type in KEY_TYPES order that the host
+    // returned. The dialog then lists exactly the key that is written,
+    // and when the host has an ed25519 key, that is the one the dialog's
+    // hint lets the user compare. ssh can learn the host's other key
+    // types later on its own.
+    let keys = preferred_key(parse_keyscan(&String::from_utf8_lossy(&out.stdout)));
     if keys.is_empty() {
         return Err(format!(
             "Could not read any host key from {}:{}.",
@@ -900,6 +919,51 @@ mod tests {
             keys[0].2,
             "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
         );
+    }
+
+    fn rsa_line(host: &str) -> String {
+        // A minimal ssh-rsa blob: the algorithm name, then zero-length e and n.
+        let mut blob: Vec<u8> = Vec::new();
+        blob.extend_from_slice(&7u32.to_be_bytes());
+        blob.extend_from_slice(b"ssh-rsa");
+        blob.extend_from_slice(&0u32.to_be_bytes());
+        blob.extend_from_slice(&0u32.to_be_bytes());
+        format!(
+            "{host} ssh-rsa {}",
+            base64::engine::general_purpose::STANDARD.encode(&blob)
+        )
+    }
+
+    #[test]
+    fn first_connect_keeps_only_the_ed25519_key_when_the_host_offers_more() {
+        let out = format!(
+            "# host.example:22 SSH-2.0-OpenSSH
+{}
+{ED_LINE}
+",
+            rsa_line("host.example")
+        );
+        let scanned = parse_keyscan(&out);
+        assert_eq!(scanned.len(), 2, "{scanned:?}");
+        let kept = preferred_key(scanned);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].0, "ssh-ed25519");
+        assert_eq!(
+            kept[0].2,
+            "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+        );
+    }
+
+    #[test]
+    fn first_connect_keeps_the_rsa_key_when_the_host_has_no_ed25519_key() {
+        let kept = preferred_key(parse_keyscan(&format!(
+            "{}
+",
+            rsa_line("host")
+        )));
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].0, "ssh-rsa");
+        assert!(preferred_key(Vec::new()).is_empty());
     }
 
     #[test]
