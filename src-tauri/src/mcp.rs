@@ -3035,10 +3035,7 @@ impl Conn {
             }
         };
         match route {
-            Ok(label) => {
-                let _scope = crate::windows::enter(&label);
-                dispatch(app, state, msg)
-            }
+            Ok(label) => dispatch_in_window(app, state, msg, &label, self.fixed.is_some()),
             Err(e) => dispatch_unrouted(app, state, msg, &e),
         }
     }
@@ -3067,6 +3064,25 @@ fn dispatch_unrouted(
     }
     let _scope = crate::windows::enter("");
     dispatch(app, state, msg)
+}
+
+/// Dispatch `msg` as the window `label`. `fixed` is true when the
+/// connection is pinned to that one window (a per-window socket).
+fn dispatch_in_window(
+    app: &AppHandle,
+    state: &Arc<McpState>,
+    msg: &Value,
+    label: &str,
+    fixed: bool,
+) -> Option<Value> {
+    let _scope = enter_connection_window(label, fixed);
+    dispatch(app, state, msg)
+}
+
+/// Scope of one routed dispatch: the window `label`. `fixed` is true when
+/// the connection is pinned to that one window.
+fn enter_connection_window(label: &str, _fixed: bool) -> crate::windows::ScopeGuard {
+    crate::windows::enter(label)
 }
 
 /// The windows an agent can reach (the `sparkdown_list_windows` tool).
