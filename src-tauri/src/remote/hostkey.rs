@@ -73,7 +73,10 @@ fn pending() -> &'static Mutex<HashMap<String, PendingScan>> {
     P.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Key types SparkDown will write to known_hosts.
+/// Key types SparkDown will write to known_hosts, in the order the
+/// first-connect scan prefers them. ed25519 comes first because the
+/// confirmation dialog's verification hint (`ssh-keygen -lf
+/// /etc/ssh/ssh_host_ed25519_key.pub`) prints the ed25519 fingerprint.
 const KEY_TYPES: &[&str] = &[
     "ssh-ed25519",
     "ecdsa-sha2-nistp256",
@@ -334,6 +337,17 @@ pub(crate) fn fingerprint(blob: &[u8]) -> String {
         "SHA256:{}",
         base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
     )
+}
+
+/// The one scanned key a first connect shows and later writes: the key of
+/// the earliest type in [`KEY_TYPES`] that the scan returned, if any.
+fn preferred_key(keys: Vec<(String, String, String)>) -> Vec<(String, String, String)> {
+    for kt in KEY_TYPES {
+        if let Some(k) = keys.iter().find(|(t, _, _)| t == kt) {
+            return vec![k.clone()];
+        }
+    }
+    Vec::new()
 }
 
 /// Parse `ssh-keyscan` stdout into (key type, base64 blob, fingerprint),
@@ -647,7 +661,12 @@ fn scan_resolved(
         .stderr(Stdio::null())
         .output()
         .map_err(|e| format!("failed to run ssh-keyscan: {e}"))?;
-    let keys = parse_keyscan(&String::from_utf8_lossy(&out.stdout));
+    // Keep one key: the first type in KEY_TYPES order that the host
+    // returned. The dialog then lists exactly the key that is written,
+    // and when the host has an ed25519 key, that is the one the dialog's
+    // hint lets the user compare. ssh can learn the host's other key
+    // types later on its own.
+    let keys = preferred_key(parse_keyscan(&String::from_utf8_lossy(&out.stdout)));
     if keys.is_empty() {
         return Err(format!(
             "Could not read any host key from {}:{}.",
@@ -900,6 +919,89 @@ mod tests {
             keys[0].2,
             "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
         );
+    }
+
+    fn rsa_line(host: &str) -> String {
+        let mut blob: Vec<u8> = Vec::new();
+        blob.extend_from_slice(&7u32.to_be_bytes());
+        blob.extend_from_slice(b"ssh-rsa");
+        blob.extend_from_slice(&0u32.to_be_bytes());
+        blob.extend_from_slice(&0u32.to_be_bytes());
+        format!(
+            "{host} ssh-rsa {}",
+            base64::engine::general_purpose::STANDARD.encode(&blob)
+        )
+    }
+
+    /// A stand-in `ssh-keyscan` on `PATH` that prints `lines`, so
+    /// `scan_resolved` can run without a network.
+    #[cfg(unix)]
+    fn scan_with_fake_keyscan(
+        tag: &str,
+        lines: &str,
+    ) -> (tempfile::TempDir, Result<HostKeyScan, String>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("ssh-keyscan");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh
+cat <<'EOF'
+{lines}EOF
+"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let kh = dir.path().join("known_hosts");
+        std::fs::write(&kh, "").unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin];
+        paths.extend(std::env::split_paths(&old_path));
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        // Puts the original PATH back even if the scan panics.
+        struct RestorePath(Option<std::ffi::OsString>);
+        impl Drop for RestorePath {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(p) => std::env::set_var("PATH", p),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+        let _restore = RestorePath(Some(old_path));
+        let r = resolved_with(kh.to_str().unwrap(), &format!("{tag}.example"));
+        let result = scan_resolved("ssh-keygen", tag, &r, dir.path());
+        (dir, result)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(hostkey_path)]
+    fn first_connect_keeps_only_the_ed25519_key_when_the_host_offers_more() {
+        let rsa = rsa_line("multi.example");
+        let (_dir, scan) = scan_with_fake_keyscan("multi", &format!("{rsa}\n{ED_LINE}\n"));
+        let scan = scan.unwrap();
+        let types: Vec<&str> = scan.keys.iter().map(|k| k.key_type.as_str()).collect();
+        assert_eq!(types, vec!["ssh-ed25519"], "{types:?}");
+        assert_eq!(
+            scan.keys[0].fingerprint,
+            "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(hostkey_path)]
+    fn first_connect_keeps_the_rsa_key_when_the_host_has_no_ed25519_key() {
+        let rsa = rsa_line("rsaonly.example");
+        let (_dir, scan) = scan_with_fake_keyscan("rsaonly", &format!("{rsa}\n"));
+        let scan = scan.unwrap();
+        let types: Vec<&str> = scan.keys.iter().map(|k| k.key_type.as_str()).collect();
+        assert_eq!(types, vec!["ssh-rsa"], "{types:?}");
     }
 
     #[test]
