@@ -2015,15 +2015,22 @@ impl BusyProbe {
         }
         #[cfg(windows)]
         {
-            // Toolhelp keeps th32ParentProcessID after the real parent exits,
-            // and Windows reuses PIDs. A process whose recorded parent pid
-            // matches the shell is only a real child when it was created at
-            // or after the shell (GetProcessTimes). Only open candidates.
-            let parent_created = process_creation_time(shell);
-            let procs: Vec<_> = windows_process_table()
+            // SystemProcessInformation keeps InheritedFromUniqueProcessId
+            // after the real parent exits, and Windows reuses PIDs. A process
+            // whose recorded parent pid matches the shell is only a real
+            // child when it was created at or after the shell. CreateTime
+            // comes from the same snapshot (no OpenProcess), so a job under
+            // another account is not missed when limited query would fail.
+            let Some(table) = windows_process_table() else {
+                return JobState::Unknown("couldn't check for a running program".into());
+            };
+            let parent_created = table
+                .iter()
+                .find(|(pid, _, _, _)| *pid == shell)
+                .and_then(|(_, _, _, created)| *created);
+            let procs: Vec<_> = table
                 .into_iter()
-                .filter(|(pid, ppid, _)| *ppid == shell && *pid != shell)
-                .map(|(pid, ppid, name)| (pid, ppid, name, process_creation_time(pid)))
+                .filter(|(pid, ppid, _, _)| *ppid == shell && *pid != shell)
                 .collect();
             match shell_child(shell, parent_created, &procs) {
                 ShellChild::Busy(n) => JobState::Busy(n),
@@ -2396,8 +2403,8 @@ pub(crate) enum ShellChild {
 /// True when both creation times are known and the child is not older than
 /// the parent. A real child cannot have been created before its parent; an
 /// older "child" with a matching parent pid is a reused pid. Missing times
-/// do not count as a real child: protected system processes often refuse
-/// `OpenProcess`, and treating them as busy would flag idle shells.
+/// do not count as a real child (the Windows table supplies CreateTime from
+/// `NtQuerySystemInformation`, so None is only for incomplete callers).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_real_child(parent_created: Option<u64>, child_created: Option<u64>) -> bool {
     match (parent_created, child_created) {
@@ -2440,69 +2447,101 @@ pub(crate) fn shell_child(
     }
 }
 
-/// Creation time of `pid` as a FILETIME u64, or None when the process
-/// cannot be opened or GetProcessTimes fails (protected system processes).
+/// Every process as (pid, parent pid, exe name, creation FILETIME u64).
+/// `NtQuerySystemInformation(SystemProcessInformation)` returns CreateTime
+/// and the recorded parent pid without opening each process, so a child
+/// under another account is still aged. None when the query fails.
 #[cfg(windows)]
-fn process_creation_time(pid: u32) -> Option<u64> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+fn windows_process_table() -> Option<Vec<(u32, u32, String, Option<u64>)>> {
+    use windows_sys::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessInformation,
     };
-    // SAFETY: OpenProcess returns NULL on failure; GetProcessTimes writes
-    // four FILETIMEs; the handle is closed exactly once below.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return None;
-        }
-        let mut creation = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut exit = creation;
-        let mut kernel = creation;
-        let mut user = creation;
-        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
-        CloseHandle(handle);
-        if ok == 0 {
-            return None;
-        }
-        Some(((creation.dwHighDateTime as u64) << 32) | u64::from(creation.dwLowDateTime))
-    }
-}
+    use windows_sys::Win32::Foundation::{STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING};
 
-/// Every process as (pid, parent pid, exe name), from a Toolhelp32 snapshot.
-#[cfg(windows)]
-fn windows_process_table() -> Vec<(u32, u32, String)> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-    let mut out = Vec::new();
-    // SAFETY: plain Win32 calls; the entry struct is zeroed with its size
-    // set as the API requires, and the snapshot handle is closed below.
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE {
-            return out;
-        }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut ok = Process32FirstW(snap, &mut entry) != 0;
-        while ok {
-            let len = entry
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            out.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
-            ok = Process32NextW(snap, &mut entry) != 0;
-        }
-        CloseHandle(snap);
+    // Vista+ SYSTEM_PROCESS_INFORMATION. windows-sys exposes CreateTime and
+    // InheritedFromUniqueProcessId only as Reserved* blobs; this named layout
+    // matches that size (Reserved1 is 48 bytes through KernelTime) and the
+    // Process Hacker / ReactOS field order used by the kernel.
+    #[repr(C)]
+    struct SystemProcessInfo {
+        next_entry_offset: u32,
+        number_of_threads: u32,
+        working_set_private_size: i64,
+        hard_fault_count: u32,
+        number_of_threads_high_watermark: u32,
+        cycle_time: u64,
+        create_time: i64,
+        user_time: i64,
+        kernel_time: i64,
+        image_name: UNICODE_STRING,
+        base_priority: i32,
+        unique_process_id: *mut core::ffi::c_void,
+        inherited_from_unique_process_id: *mut core::ffi::c_void,
     }
-    out
+
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let mut return_length = 0u32;
+        // SAFETY: writable buffer of return_length capacity; length and out
+        // pointer are valid for the call. STATUS_INFO_LENGTH_MISMATCH means
+        // grow and retry; any other failure aborts.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemProcessInformation,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut return_length,
+            )
+        };
+        if status >= 0 {
+            break;
+        }
+        if status != STATUS_INFO_LENGTH_MISMATCH {
+            return None;
+        }
+        let next = (return_length as usize)
+            .saturating_mul(2)
+            .max(buf.len().saturating_mul(2));
+        if next <= buf.len() {
+            return None;
+        }
+        buf.resize(next, 0);
+    }
+
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let entry_size = std::mem::size_of::<SystemProcessInfo>();
+    loop {
+        if offset.saturating_add(entry_size) > buf.len() {
+            break;
+        }
+        // SAFETY: successful SystemProcessInformation fill; each entry is at
+        // least entry_size before its thread array; ImageName.Buffer points
+        // into the same buffer for Length bytes; we advance only by
+        // NextEntryOffset.
+        let entry = unsafe { &*(buf.as_ptr().add(offset).cast::<SystemProcessInfo>()) };
+        let pid = entry.unique_process_id as usize as u32;
+        let ppid = entry.inherited_from_unique_process_id as usize as u32;
+        let created = Some(entry.create_time as u64);
+        let name = unsafe {
+            let us = &entry.image_name;
+            if us.Buffer.is_null() || us.Length == 0 {
+                String::new()
+            } else {
+                let nchars = (us.Length as usize) / 2;
+                String::from_utf16_lossy(std::slice::from_raw_parts(us.Buffer, nchars))
+            }
+        };
+        out.push((pid, ppid, name, created));
+        if entry.next_entry_offset == 0 {
+            break;
+        }
+        offset = offset.saturating_add(entry.next_entry_offset as usize);
+        if offset >= buf.len() {
+            break;
+        }
+    }
+    Some(out)
 }
 
 /// Close terminal `id`: drop its pty (which kills the shell) and forget it.

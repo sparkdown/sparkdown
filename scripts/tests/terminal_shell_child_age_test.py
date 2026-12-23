@@ -5,13 +5,16 @@ The Quit / Close Folder busy probe on Windows used to treat any Toolhelp
 process whose th32ParentProcessID equalled the shell pid as a running job.
 Windows keeps that parent pid after the real parent exits and reuses pids, so
 an older system process can look like the shell's child. The fix compares
-creation times (GetProcessTimes) and ignores candidates that are older than
-the shell, or whose times cannot be read.
+creation times from NtQuerySystemInformation(SystemProcessInformation) and
+ignores candidates that are older than the shell.
 
 This script holds the pure decision table (so the rule is checked on every
 OS) and asserts that src-tauri/src/terminal.rs implements it. On the parent
 of the fix, first_child_name matched on parent pid alone, so the source
 assertions fail there and pass with the fix (see docs/fix-tests.md).
+Rust unit tests cover the same rule on the fix commit, but they do not
+compile on the parent, and check-fix-tests requires a test that runs and
+fails an assertion there — so this script stays.
 
 Run: python3 scripts/tests/terminal_shell_child_age_test.py
 """
@@ -87,8 +90,8 @@ class ShellChildAge(unittest.TestCase):
         for needle in (
             "fn is_real_child",
             "fn shell_child",
-            "GetProcessTimes",
-            "process_creation_time",
+            "NtQuerySystemInformation",
+            "SystemProcessInformation",
         ):
             if needle not in src:
                 self.fail(
