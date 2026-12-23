@@ -22,7 +22,7 @@ the What's new page on sparkdown.dev are made from that section by
 
 ### Fixed
 
-- **Quit and Close Folder on Windows:** an idle terminal could bring up a prompt that named a system process (for example after a process id was reused). SparkDown now counts only processes that were started by that shell, by comparing creation times, and ignores candidates whose times cannot be read.
+- **Quit and Close Folder on Windows:** an idle terminal could bring up a prompt that named a system process (for example after a process id was reused). SparkDown now counts only processes that were started by that shell, by comparing creation times, and ignores candidates whose times cannot be read (#321).
 
 ## [0.4.9] — 2026-12-08
 
