@@ -12,6 +12,18 @@ the What's new page on sparkdown.dev are made from that section by
 `scripts/release-notes.py`. Dates are the release date in America/Chicago
 (Central Time).
 
+## [0.4.10] — unreleased
+
+### Highlights
+
+- **Quit and Close Folder on Windows** no longer treat an idle terminal as still running when a leftover system process still lists the shell's process id as its parent.
+- Closing a folder or quitting asks only when the shell has really started a program.
+- A system process whose creation time cannot be read no longer makes an idle shell look busy.
+
+### Fixed
+
+- **Quit and Close Folder on Windows:** an idle terminal could bring up a prompt that named a system process (for example after a process id was reused). SparkDown now counts only processes that were started by that shell, by comparing creation times, and ignores candidates whose times cannot be read.
+
 ## [0.4.9] — 2026-12-08
 
 ### Highlights

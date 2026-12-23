@@ -2015,10 +2015,22 @@ impl BusyProbe {
         }
         #[cfg(windows)]
         {
-            let procs = windows_process_table();
-            match first_child_name(shell, &procs) {
-                Some(n) => JobState::Busy(n),
-                None => JobState::Idle,
+            // Toolhelp keeps th32ParentProcessID after the real parent exits,
+            // and Windows reuses PIDs. A process whose recorded parent pid
+            // matches the shell is only a real child when it was created at
+            // or after the shell (GetProcessTimes). Only open candidates.
+            let parent_created = process_creation_time(shell);
+            let procs: Vec<_> = windows_process_table()
+                .into_iter()
+                .filter(|(pid, ppid, _)| *ppid == shell && *pid != shell)
+                .map(|(pid, ppid, name)| (pid, ppid, name, process_creation_time(pid)))
+                .collect();
+            match shell_child(shell, parent_created, &procs) {
+                ShellChild::Busy(n) => JobState::Busy(n),
+                ShellChild::Idle => JobState::Idle,
+                ShellChild::Unchecked => {
+                    JobState::Unknown("couldn't check for a running program".into())
+                }
             }
         }
     }
@@ -2370,20 +2382,93 @@ fn process_name(pid: u32) -> Option<String> {
     }
 }
 
-/// The first child of `parent` in a process table of (pid, parent pid,
-/// exe name), without its `.exe`. Pure, so it is unit-tested everywhere.
+/// Outcome of looking for a real child of a Windows shell in a process table.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn first_child_name(parent: u32, procs: &[(u32, u32, String)]) -> Option<String> {
-    procs
-        .iter()
-        .find(|(pid, ppid, _)| *ppid == parent && *pid != parent)
-        .map(|(_, _, name)| {
-            let lower = name.to_ascii_lowercase();
-            match lower.strip_suffix(".exe") {
-                Some(_) => name[..name.len() - 4].to_string(),
-                None => name.clone(),
-            }
-        })
+pub(crate) enum ShellChild {
+    Idle,
+    Busy(String),
+    /// Parent-pid matches exist but the shell's creation time could not be
+    /// read, so a real child cannot be told from a reused pid.
+    Unchecked,
+}
+
+/// True when both creation times are known and the child is not older than
+/// the parent. A real child cannot have been created before its parent; an
+/// older "child" with a matching parent pid is a reused pid. Missing times
+/// do not count as a real child: protected system processes often refuse
+/// `OpenProcess`, and treating them as busy would flag idle shells.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_real_child(parent_created: Option<u64>, child_created: Option<u64>) -> bool {
+    match (parent_created, child_created) {
+        (Some(p), Some(c)) => c >= p,
+        _ => false,
+    }
+}
+
+fn strip_exe_suffix(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    match lower.strip_suffix(".exe") {
+        Some(_) => name[..name.len() - 4].to_string(),
+        None => name.to_string(),
+    }
+}
+
+/// The first real child of `parent` in a process table of (pid, parent pid,
+/// exe name, creation time), without its `.exe`. Pure, so it is unit-tested
+/// everywhere. See [`is_real_child`] for the creation-time rule.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn shell_child(
+    parent: u32,
+    parent_created: Option<u64>,
+    procs: &[(u32, u32, String, Option<u64>)],
+) -> ShellChild {
+    let mut saw_match = false;
+    for (pid, ppid, name, created) in procs {
+        if *ppid != parent || *pid == parent {
+            continue;
+        }
+        saw_match = true;
+        if is_real_child(parent_created, *created) {
+            return ShellChild::Busy(strip_exe_suffix(name));
+        }
+    }
+    if saw_match && parent_created.is_none() {
+        ShellChild::Unchecked
+    } else {
+        ShellChild::Idle
+    }
+}
+
+/// Creation time of `pid` as a FILETIME u64, or None when the process
+/// cannot be opened or GetProcessTimes fails (protected system processes).
+#[cfg(windows)]
+fn process_creation_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: OpenProcess returns NULL on failure; GetProcessTimes writes
+    // four FILETIMEs; the handle is closed exactly once below.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = creation;
+        let mut kernel = creation;
+        let mut user = creation;
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        Some(((creation.dwHighDateTime as u64) << 32) | u64::from(creation.dwLowDateTime))
+    }
 }
 
 /// Every process as (pid, parent pid, exe name), from a Toolhelp32 snapshot.
@@ -3106,22 +3191,72 @@ mod tests {
     }
 
     #[test]
-    fn first_child_name_finds_the_shells_child() {
-        use super::first_child_name;
+    fn is_real_child_needs_both_times_and_rejects_older() {
+        use super::is_real_child;
+        assert!(is_real_child(Some(1000), Some(1000)));
+        assert!(is_real_child(Some(1000), Some(1100)));
+        assert!(!is_real_child(Some(1000), Some(50)));
+        assert!(!is_real_child(Some(1000), None));
+        assert!(!is_real_child(None, Some(1100)));
+        assert!(!is_real_child(None, None));
+    }
+
+    #[test]
+    fn shell_child_finds_a_younger_child() {
+        use super::{shell_child, ShellChild};
         let procs = vec![
-            (4, 0, "System".to_string()),
-            (10, 4, "pwsh.exe".to_string()),
-            (11, 1, "conhost.exe".to_string()),
-            (12, 10, "node.EXE".to_string()),
+            (4, 0, "System".to_string(), Some(1)),
+            (10, 4, "pwsh.exe".to_string(), Some(100)),
+            (11, 1, "conhost.exe".to_string(), Some(90)),
+            (12, 10, "node.EXE".to_string(), Some(110)),
         ];
-        assert_eq!(first_child_name(10, &procs).as_deref(), Some("node"));
-        assert_eq!(first_child_name(12, &procs), None);
+        assert_eq!(
+            shell_child(10, Some(100), &procs),
+            ShellChild::Busy("node".into())
+        );
+        assert_eq!(shell_child(12, Some(110), &procs), ShellChild::Idle);
         // Idle shell: no children.
         let idle = vec![
-            (10, 4, "pwsh.exe".to_string()),
-            (11, 1, "conhost.exe".to_string()),
+            (10, 4, "pwsh.exe".to_string(), Some(100)),
+            (11, 1, "conhost.exe".to_string(), Some(90)),
         ];
-        assert_eq!(first_child_name(10, &idle), None);
+        assert_eq!(shell_child(10, Some(100), &idle), ShellChild::Idle);
+    }
+
+    /// A process whose Toolhelp parent pid matches the shell but that was
+    /// created earlier is a reused pid, not a real child. Without the age
+    /// check, Quit / Close Folder would name that older process.
+    #[test]
+    fn shell_child_ignores_an_older_process_with_a_reused_parent_pid() {
+        use super::{shell_child, ShellChild};
+        let parent_created = Some(1_000u64);
+        let procs = vec![
+            (10, 4, "pwsh.exe".to_string(), Some(1_000)),
+            // Older than the shell: recorded ppid survived the real parent.
+            (692, 10, "oldsys.exe".to_string(), Some(50)),
+        ];
+        assert_eq!(shell_child(10, parent_created, &procs), ShellChild::Idle);
+        // A real child started after the shell is still reported.
+        let with_node = vec![
+            (10, 4, "pwsh.exe".to_string(), Some(1_000)),
+            (692, 10, "oldsys.exe".to_string(), Some(50)),
+            (12, 10, "node.EXE".to_string(), Some(1_100)),
+        ];
+        assert_eq!(
+            shell_child(10, parent_created, &with_node),
+            ShellChild::Busy("node".into())
+        );
+        // Unreadable child times (protected process): not busy.
+        let unread_child = vec![
+            (10, 4, "pwsh.exe".to_string(), Some(1_000)),
+            (692, 10, "oldsys.exe".to_string(), None),
+        ];
+        assert_eq!(
+            shell_child(10, parent_created, &unread_child),
+            ShellChild::Idle
+        );
+        // Unreadable parent time with a ppid match: do not silently idle.
+        assert_eq!(shell_child(10, None, &unread_child), ShellChild::Unchecked);
     }
 
     /// #104: every pane of the session is checked.
