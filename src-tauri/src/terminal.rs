@@ -1798,7 +1798,7 @@ pub fn terminal_resize(
 /// - Local tmux: the pty child is the tmux client, so ask tmux for the
 ///   active pane's shell (`pane_pid`) and compare its tty's foreground
 ///   process group with the shell's own (#48). Never by name.
-/// - Windows (ConPTY): whether the shell has child processes (Toolhelp32).
+/// - Windows (ConPTY): whether the shell has child processes (process snapshot).
 /// - Remote (ssh): the remote shell is not visible from here: None.
 #[tauri::command]
 pub async fn terminal_busy(
@@ -2402,9 +2402,12 @@ pub(crate) enum ShellChild {
 
 /// True when both creation times are known and the child is not older than
 /// the parent. A real child cannot have been created before its parent; an
-/// older "child" with a matching parent pid is a reused pid. Missing times
-/// do not count as a real child (the Windows table supplies CreateTime from
-/// `NtQuerySystemInformation`, so None is only for incomplete callers).
+/// older "child" with a matching parent pid is a reused pid. Times are
+/// Windows FILETIME wall-clock values. If the system clock steps backward
+/// between the shell starting and a job starting, that job can look older
+/// than the shell and be treated as idle, so Quit would not ask. Missing
+/// times do not count as a real child (the Windows table supplies CreateTime
+/// from `NtQuerySystemInformation`, so None is only for incomplete callers).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_real_child(parent_created: Option<u64>, child_created: Option<u64>) -> bool {
     match (parent_created, child_created) {
@@ -2479,17 +2482,23 @@ fn windows_process_table() -> Option<Vec<(u32, u32, String, Option<u64>)>> {
         inherited_from_unique_process_id: *mut core::ffi::c_void,
     }
 
-    let mut buf = vec![0u8; 256 * 1024];
+    // SystemProcessInfo is 8-aligned; a Vec<u64> keeps that alignment, and
+    // the query length is still passed in bytes.
+    let mut buf = vec![0u64; (256 * 1024) / 8];
     loop {
         let mut return_length = 0u32;
-        // SAFETY: writable buffer of return_length capacity; length and out
-        // pointer are valid for the call. STATUS_INFO_LENGTH_MISMATCH means
-        // grow and retry; any other failure aborts.
+        let byte_len = buf.len().saturating_mul(std::mem::size_of::<u64>());
+        let Ok(query_len) = u32::try_from(byte_len) else {
+            return None;
+        };
+        // SAFETY: writable 8-aligned buffer of query_len bytes; length and
+        // out pointer are valid for the call. STATUS_INFO_LENGTH_MISMATCH
+        // means grow and retry; any other failure aborts.
         let status = unsafe {
             NtQuerySystemInformation(
                 SystemProcessInformation,
                 buf.as_mut_ptr().cast(),
-                buf.len() as u32,
+                query_len,
                 &mut return_length,
             )
         };
@@ -2499,27 +2508,34 @@ fn windows_process_table() -> Option<Vec<(u32, u32, String, Option<u64>)>> {
         if status != STATUS_INFO_LENGTH_MISMATCH {
             return None;
         }
-        let next = (return_length as usize)
+        let next_bytes = (return_length as usize)
             .saturating_mul(2)
-            .max(buf.len().saturating_mul(2));
-        if next <= buf.len() {
+            .max(byte_len.saturating_mul(2));
+        if next_bytes <= byte_len {
             return None;
         }
-        buf.resize(next, 0);
+        buf.resize(next_bytes.div_ceil(std::mem::size_of::<u64>()), 0);
     }
 
     let mut out = Vec::new();
     let mut offset = 0usize;
     let entry_size = std::mem::size_of::<SystemProcessInfo>();
+    let entry_align = std::mem::align_of::<SystemProcessInfo>();
+    let byte_len = buf.len().saturating_mul(std::mem::size_of::<u64>());
+    let bytes = buf.as_ptr().cast::<u8>();
     loop {
-        if offset.saturating_add(entry_size) > buf.len() {
+        if offset.saturating_add(entry_size) > byte_len {
             break;
         }
-        // SAFETY: successful SystemProcessInformation fill; each entry is at
-        // least entry_size before its thread array; ImageName.Buffer points
-        // into the same buffer for Length bytes; we advance only by
-        // NextEntryOffset.
-        let entry = unsafe { &*(buf.as_ptr().add(offset).cast::<SystemProcessInfo>()) };
+        if offset % entry_align != 0 {
+            return None;
+        }
+        // SAFETY: successful SystemProcessInformation fill; the Vec<u64>
+        // backing is 8-aligned and offset is a multiple of that alignment;
+        // each entry is at least entry_size before its thread array;
+        // ImageName.Buffer points into the same buffer for Length bytes;
+        // we advance only by NextEntryOffset.
+        let entry = unsafe { &*bytes.add(offset).cast::<SystemProcessInfo>() };
         let pid = entry.unique_process_id as usize as u32;
         let ppid = entry.inherited_from_unique_process_id as usize as u32;
         let created = Some(entry.create_time as u64);
@@ -2537,7 +2553,7 @@ fn windows_process_table() -> Option<Vec<(u32, u32, String, Option<u64>)>> {
             break;
         }
         offset = offset.saturating_add(entry.next_entry_offset as usize);
-        if offset >= buf.len() {
+        if offset >= byte_len {
             break;
         }
     }
@@ -3262,7 +3278,7 @@ mod tests {
         assert_eq!(shell_child(10, Some(100), &idle), ShellChild::Idle);
     }
 
-    /// A process whose Toolhelp parent pid matches the shell but that was
+    /// A process whose recorded parent pid matches the shell but that was
     /// created earlier is a reused pid, not a real child. Without the age
     /// check, Quit / Close Folder would name that older process.
     #[test]

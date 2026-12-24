@@ -92,6 +92,7 @@ class ShellChildAge(unittest.TestCase):
             "fn shell_child",
             "NtQuerySystemInformation",
             "SystemProcessInformation",
+            "vec![0u64;",
         ):
             if needle not in src:
                 self.fail(
