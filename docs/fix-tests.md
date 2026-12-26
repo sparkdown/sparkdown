@@ -96,6 +96,41 @@ documentation). Every exemption is listed at the end of the run as
 `REFACTOR EXEMPT <sha> <subject> -- ...`, and the release gate's summary repeats
 the lines under "fix-tests refactor exemptions".
 
+### Bumps by dependabot[bot]
+
+A dependency bump by dependabot[bot] often changes a lockfile by more than a move: a crate or a package is added or
+dropped, or a second version of one comes in (the rule above refuses that). Such a commit is exempt on its own terms,
+with the same suite run as a refactor, when **all** hold:
+
+1. the commit's **author email** is exactly `49699333+dependabot[bot]@users.noreply.github.com` (no case folding,
+   no trimming; the author name and the committer are not read, and a lookalike address does not match). A pull
+   request, which is checked as one change, qualifies only when it has at least one commit and **every** commit in it
+   (merges aside) has that author email;
+2. every changed path is a **modified** file named `Cargo.toml`, `Cargo.lock`, `package.json` or `package-lock.json` (in any
+   directory). A path that is added, deleted, a symlink or a submodule, or any other file, refuses the exemption;
+3. a manifest (`Cargo.toml`, `package.json`) differs from its parent only in the version requirement of a
+   dependency that exists on both sides: in `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, their
+   `[target.<cfg>.*]` forms and `[workspace.dependencies]` of `Cargo.toml`, and in `dependencies`, `devDependencies`, `peerDependencies`, `optionalDependencies` of
+   `package.json`. A value counts as a version only when it is a semver range as in the section above (no `||`); a git
+   URL, a path, an alias or a dist-tag must stay as it is. A dependency added or removed, a feature, a script, a build
+   script, the package version or name, `[features]`, `[profile]`, and any other key must stay as it is. A manifest
+   that cannot be read refuses the exemption;
+4. a lockfile (`Cargo.lock`, `package-lock.json`) may change in any way, as long as it is a modified file that parses
+   on both sides (TOML, JSON).
+
+A commit that is also a dependency bump under the section above is handled there (`REFACTOR EXEMPT`), whoever its author is.
+The new path is for the rest. It runs the same full suite on the parent and on the commit (the npm install of
+a changed `package-lock.json` included), refuses on a changed test file, a removed test or a failing suite, and then the
+normal rule applies. It does not apply to a commit with a `Fixes-Test` trailer, one named with `--commit`, or one from
+before the path rule. The output calls it `dependabot bump`, counts it as `N dependabot-exempt` in the result line and lists it
+at the end as `DEPENDABOT EXEMPT <sha> <subject> -- ...`.
+
+The author email is text in the commit: anyone who can push can write it, and the check does not read signatures.
+What the exemption accepts is therefore limited by the file and manifest rules above and by the suite, not by who
+wrote the commit. A commit whose lockfile change adds a package is judged only by the suite, so a review of a bump
+that adds or changes packages still matters. The release gate's summary repeats the `DEPENDABOT EXEMPT` lines under
+"fix-tests dependabot exemptions" (or says `none`).
+
 ### The test-only exemption
 
 A commit that changes **only test files** needs no test that fails on its
@@ -106,6 +141,8 @@ parent: there is nothing it could fail on. It is exempt when **both** hold:
    `frontend/` (vitest), or a `.rs` file under `src-tauri/tests/` (cargo test). A test file the
    suite does not run (for example `worker/src/*.test.ts`, `e2e/`, or a `*_test.py` outside
    `scripts/tests/`) is an ordinary change and needs a test that fails on its parent;
+   a modified `.rs` file elsewhere (for example `src-tauri/src/git_write.rs`) counts too when **every
+   changed line in it is inside a test-only module** (see "Rust test modules" below);
    and none of them is something the gate itself uses (next list);
 2. the full suite (the one the refactor exemption runs) passes on the commit;
 3. no test was removed (the same list comparison as the refactor exemption, parent against
@@ -136,6 +173,31 @@ release gate's summary repeats the lines under "fix-tests test-only
 exemptions" (or says `none`), next to the refactor exemptions. Both kinds of line are
 printed at the end of every run, also when the run fails, so the gate summary lists them
 whatever the result.
+
+### Rust test modules
+
+A modified `.rs` file counts as a test file when every changed line is inside a module under
+`#[cfg(...)]` whose condition needs `test`: the same rule that decides which Rust tests a fix
+commit may bring onto its parent (`cfg(test)`, `all(test, ...)`, `any(...)` only when every term
+needs `test`; `any(test, unix)`, `not(test)`, `feature = "test"` and `testing` don't count). The
+lines a module owns run from its `#[cfg]` line to its closing brace, so an added or removed `use`
+inside the module counts. The file is compared with the same file on the parent after taking those
+modules out of both; the two must be identical. So:
+
+- a changed line outside a test module, in the same file, takes the file back to the normal rule
+  (one hunk inside and one outside is not test-only);
+- a change that adds, removes or edits the `#[cfg]` line so that a module starts or stops needing
+  `test`, or that moves a brace so a module grows or shrinks, changes what is outside and is not
+  test-only;
+- a `fix:` commit is never exempt, as before: a commit that fixes code still needs a test that
+  fails on its parent;
+- a new file, a deleted file, a symlink, and the helper paths above are not covered (a new `.rs`
+  file with a test module needs a test, or goes in `src-tauri/tests/`).
+
+Known limits: a `#[test]` fn outside a test module does not count; a module that shares a line with
+other code, whose braces don't match, or that a macro writes is not found, so a file with one goes
+by the normal rule; `#[path]`, `include!` and a `mod x;` whose body is in another file are not
+followed. The scan is one pass over each side of the file (linear).
 
 ### Replacing the suite
 

@@ -241,6 +241,84 @@ class RustTest(unittest.TestCase):
         self.assertEqual(names, ["new_test", "old_test"])
 
 
+class RustTestModChangeTest(unittest.TestCase):
+    """rust_changes_only_in_test_mods: a modified .rs file counts as test code when every changed line is inside a
+    module under a cfg that needs test (the rule of rust_tests). The code outside the modules must be unchanged."""
+
+    @staticmethod
+    def src(cond="test", prod="1", body="assert_eq!(f(), 1);", extra=""):
+        return ("fn f() -> i32 { %s }\n\n#[cfg(%s)]\nmod tests {\n    use super::*;%s\n\n    #[test]\n"
+                "    fn a() { %s }\n}\n" % (prod, cond, extra, body))
+
+    def test_a_change_inside_a_test_module_counts(self):
+        for cond in ("test", "all(test, unix)", "all(unix, any(test, test))"):
+            self.assertTrue(cft.rust_changes_only_in_test_mods(self.src(cond), self.src(cond, body="assert_eq!(f(), 2);")), cond)
+
+    def test_an_added_or_removed_use_line_inside_a_test_module_counts(self):
+        plain, with_use = self.src(), self.src(extra="\n    use std::fs;")
+        self.assertTrue(cft.rust_changes_only_in_test_mods(plain, with_use))
+        self.assertTrue(cft.rust_changes_only_in_test_mods(with_use, plain))
+
+    def test_a_change_outside_the_module_does_not_count(self):
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), self.src(prod="2")))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), self.src() + "fn g() {}\n"))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), "use std::fs;\n" + self.src()))
+
+    def test_a_hunk_inside_and_a_hunk_outside_do_not_count(self):
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), self.src(prod="2", body="assert_eq!(f(), 2);")))
+
+    def test_modules_that_also_build_outside_tests_do_not_count(self):
+        for cond in ("any(test, unix)", "not(test)", "feature = \"test\"", "all(testing, unix)", "unix"):
+            self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(cond), self.src(cond, body="assert_eq!(f(), 2);")), cond)
+
+    def test_changing_the_cfg_of_a_module_does_not_count(self):
+        old = self.src()
+        for cond in ("not(test)", "any(test, unix)", "unix"):
+            self.assertFalse(cft.rust_changes_only_in_test_mods(old, self.src(cond)), cond)
+            self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(cond), old), cond)
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("#[cfg(test)]\n", "")))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old.replace("#[cfg(test)]\n", ""), old))
+        self.assertTrue(cft.rust_changes_only_in_test_mods(old, self.src("all(test, unix)")))
+
+    def test_moving_a_brace_so_the_module_swallows_code_does_not_count(self):
+        old = self.src() + "fn g() -> i32 { 3 }\n"
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("}\nfn g", "\nfn g", 1).replace("1); }", "1); }\n}", 1)))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("fn a() { assert_eq!(f(), 1); }\n}\n", "fn a() { assert_eq!(f(), 1); }\n")))
+
+    def test_a_module_that_shares_its_line_with_code_is_not_test_code(self):
+        old = "fn f() {} #[cfg(test)] mod t { fn a() {} }\n"
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("fn a() {}", "fn b() {}")))
+
+    def test_braces_in_strings_and_comments_do_not_move_the_module(self):
+        old = self.src(body='let _ = "}{"; // }\n        assert_eq!(f(), 1);')
+        self.assertTrue(cft.rust_changes_only_in_test_mods(old, old.replace("f(), 1", "f(), 2")))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("1 }", "2 }")))
+
+    def test_files_that_are_new_deleted_or_unchanged_do_not_count(self):
+        self.assertFalse(cft.rust_changes_only_in_test_mods(None, self.src()))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), None))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), self.src()))
+
+    def test_it_stays_fast_on_many_modules(self):
+        import time
+        for unit in ("#[cfg(test)]\nmod t {\n}\n", "#[cfg(test)]\nmod t {\n", "#[cfg(all(test, "):
+            src = unit * 20000
+            t0 = time.monotonic()
+            cft.rust_changes_only_in_test_mods(src, src + "x\n")
+            self.assertLess(time.monotonic() - t0, 5, unit)
+
+    def test_the_blocker_list_takes_a_module_only_change_as_a_test_file(self):
+        changes = [cft.Change("src-tauri/src/git_write.rs"), cft.Change("src-tauri/src/other.rs")]
+        got = dict(cft.test_only_blockers(changes, lambda path: path.endswith("git_write.rs")))
+        self.assertEqual(got, {"src-tauri/src/other.rs": "not a test file"})
+        self.assertEqual(dict(cft.test_only_blockers(changes)), {c.path: "not a test file" for c in changes})
+        added = [cft.Change("src-tauri/src/new.rs", "A"), cft.Change("src-tauri/src/gone.rs", "D"),
+                 cft.Change("src-tauri/src/helpers/x.rs"), cft.Change("src-tauri/src/mod.rs")]
+        got = dict(cft.test_only_blockers(added, lambda path: True))
+        self.assertEqual(sorted(got), sorted(c.path for c in added))
+        self.assertEqual(got["src-tauri/src/helpers/x.rs"], "a fixture or helper")
+
+
 class VerdictTest(unittest.TestCase):
     def report(self, failed=0, passed=1, suites=0, results=None):
         return {"numFailedTests": failed, "numPassedTests": passed, "numTotalTests": failed + passed,
@@ -902,6 +980,92 @@ class TestOnlyExemptionTest(unittest.TestCase):
         code, out = self.run_range()
         self.assertEqual(code, 0, out)
         self.assertNotIn("TEST-ONLY", out)
+
+    LIB = "src-tauri/src/lib.rs"
+
+    @staticmethod
+    def rs(cond="test", prod="a + b", body="assert_eq!(add(1, 2), 3);", extra=""):
+        return ("pub fn add(a: i32, b: i32) -> i32 { %s }\n\n#[cfg(%s)]\nmod tests {\n    use super::*;%s\n\n"
+                "    #[test]\n    fn adds() { %s }\n}\n" % (prod, cond, extra, body))
+
+    def rs_commit(self, text, message="test: more cases for add", extra_files=None, base_text=None, path=None):
+        path = path or self.LIB
+        self.r.write(path, base_text if base_text is not None else self.rs())
+        self.r.write("scripts/tests/t_keep.sh", "exit 0\n")
+        base = self.r.commit("base with a Rust file")
+        self.r.write(path, text)
+        for p, t in (extra_files or {}).items():
+            self.r.write(p, t)
+        self.r.commit(message)
+        return self.r.check("--range", f"{base}..HEAD")
+
+    def assert_rs_exempt(self, text, **kw):
+        code, out = self.rs_commit(text, **kw)
+        self.assertEqual(code, 0, out)
+        self.assertIn("test-only: these .rs files change only inside test-only cfg modules: " + kw.get("path", self.LIB), out)
+        self.assertIn("TEST-ONLY EXEMPT: no failing test required", out)
+        self.assertIn("1 test-only-exempt", out)
+
+    def assert_rs_refused(self, text, **kw):
+        code, out = self.rs_commit(text, **kw)
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: " + kw.get("path", self.LIB) + " is not a test file", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+        self.assertNotIn("test-only-exempt", out)
+
+    def test_a_change_only_inside_a_cfg_test_module_is_test_only(self):
+        self.assert_rs_exempt(self.rs(body="assert_eq!(add(2, 2), 4);"))
+
+    def test_a_change_only_inside_a_cfg_all_test_module_is_test_only(self):
+        self.assert_rs_exempt(self.rs("all(test, unix)", body="assert_eq!(add(2, 2), 4);"),
+                              base_text=self.rs("all(test, unix)"))
+
+    def test_an_added_use_line_inside_the_test_module_is_test_only(self):
+        self.assert_rs_exempt(self.rs(extra="\n    use std::fs;"))
+
+    def test_a_removed_use_line_inside_the_test_module_is_test_only(self):
+        self.assert_rs_exempt(self.rs(), base_text=self.rs(extra="\n    use std::fs;"))
+
+    def test_a_change_outside_the_test_module_goes_by_the_normal_rule(self):
+        self.assert_rs_refused(self.rs(prod="b + a"))
+
+    def test_one_hunk_inside_and_one_outside_go_by_the_normal_rule(self):
+        self.assert_rs_refused(self.rs(prod="b + a", body="assert_eq!(add(2, 2), 4);"))
+
+    def test_a_module_under_cfg_any_test_is_not_test_code(self):
+        self.assert_rs_refused(self.rs("any(test, unix)", body="assert_eq!(add(2, 2), 4);"), base_text=self.rs("any(test, unix)"))
+
+    def test_a_module_under_cfg_not_test_is_not_test_code(self):
+        self.assert_rs_refused(self.rs("not(test)", body="assert_eq!(add(2, 2), 4);"), base_text=self.rs("not(test)"))
+
+    def test_changing_the_cfg_of_the_module_goes_by_the_normal_rule(self):
+        self.assert_rs_refused(self.rs("not(test)"))
+
+    def test_a_test_module_change_and_a_source_file_go_by_the_normal_rule(self):
+        code, out = self.rs_commit(self.rs(body="assert_eq!(add(2, 2), 4);"),
+                                   extra_files={"scripts/lib.sh": 'add() { echo $(( $1 + $2 )); } # tidy\n'})
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: scripts/lib.sh is not a test file", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+
+    def test_a_helper_module_file_goes_by_the_normal_rule(self):
+        code, out = self.rs_commit(self.rs(body="assert_eq!(add(2, 2), 4);"), path="src-tauri/src/helpers/lib.rs")
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: src-tauri/src/helpers/lib.rs is a fixture or helper", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+
+    def test_a_fix_commit_that_changes_only_a_test_module_is_not_exempt(self):
+        code, out = self.rs_commit(self.rs(body="assert_eq!(add(2, 2), 4);"), message="fix: more cases for add")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("TEST-ONLY", out)
+
+    def test_a_new_rust_file_is_not_a_test_file(self):
+        self.r.write("src-tauri/src/more.rs", self.rs())
+        self.r.commit("test: a file with a test module")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: src-tauri/src/more.rs is not a test file", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
 
 
 class PushRangeTest(unittest.TestCase):
@@ -2676,6 +2840,396 @@ class VitestRepoTest(unittest.TestCase):
         code, out = self.r.check("--range", f"{self.base}..HEAD")
         self.assertEqual(code, 1, out)
         self.assertIn("already pass on the parent", out)
+
+
+class DependabotBumpTest(unittest.TestCase):
+    """A commit by dependabot[bot] that changes only dependency versions in a manifest and/or a lockfile (Cargo.toml,
+    Cargo.lock, package.json, package-lock.json), whatever the lockfile change is, gets the full suite on both sides
+    and is listed as DEPENDABOT EXEMPT. Anything else, or another author, keeps the normal rule."""
+
+    BOT = "49699333+dependabot[bot]@users.noreply.github.com"
+    PKG = DependencyBumpTest.PKG
+    TOML = DependencyBumpTest.TOML
+    NPM_A = DependencyBumpTest.NPM_A
+    NPM_B = DependencyBumpTest.NPM_B
+    CARGO_A = DependencyBumpTest.CARGO_A
+    CARGO_B = DependencyBumpTest.CARGO_B
+    CRATES = 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+    SUITE = "exit 0"
+    # A lockfile change that is more than a move: a crate is added and another one dropped (cargo_lock_bump_ok refuses it).
+    CARGO_ADD = CARGO_B.replace('dependencies = ["serde"]', 'dependencies = ["serde", "extra"]') + (
+        '\n[[package]]\nname = "extra"\nversion = "1.0.0"\n' + CRATES + 'checksum = "ccc"\n')
+    CARGO_WITH_GONE = CARGO_A + '\n[[package]]\nname = "gone"\nversion = "1.0.0"\n' + CRATES + 'checksum = "ddd"\n'
+    NPM_ADD = json.loads(json.dumps(NPM_B))
+    NPM_ADD["packages"]["node_modules/left-pad"]["dependencies"] = {"new-pkg": "^1.0.0"}
+    NPM_ADD["packages"]["node_modules/new-pkg"] = {"version": "1.0.0", "resolved": "https://registry.npmjs.org/new-pkg/-/new-pkg-1.0.0.tgz", "integrity": "sha512-n"}
+    TOML_BUMP = TOML.replace("1.0.100", "1.0.200")
+    PKG_BUMP = PKG.replace("^1.0.0", "^1.4.0").replace("~1.2.3", "~1.3.0")
+
+    def setUp(self):
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.r.write("pkg/package.json", self.PKG)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_A) + "\n")
+        self.r.write("crate/Cargo.toml", self.TOML)
+        self.r.write("crate/Cargo.lock", self.CARGO_A)
+        self.r.write("crate/src/lib.rs", "pub fn f() {}\n")
+        self.base = self.r.commit("base")
+
+    def commit_as(self, email, message="build(deps): bump the group", name="dependabot[bot]"):
+        env = dict(ENV, GIT_AUTHOR_EMAIL=email, GIT_AUTHOR_NAME=name)
+        subprocess.run(["git", "add", "-A"], cwd=self.r.dir, env=env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", message], cwd=self.r.dir, env=env, check=True, capture_output=True)
+        return self.r.sh("git", "rev-parse", "HEAD")
+
+    def run_range(self, suite=None, *extra):
+        return self.r.check("--range", f"{self.base}..HEAD", "--suite-cmd", suite or self.SUITE, *extra)
+
+    def assert_exempt(self, out, sha, subject="build(deps): bump the group"):
+        self.assertIn("dependabot bump: running the full suite", out)
+        self.assertIn("DEPENDABOT EXEMPT: no test required", out)
+        self.assertIn("1 dependabot-exempt", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+        self.assertEqual(out.splitlines()[-1], f"DEPENDABOT EXEMPT {sha} {subject} -- the suite passes on the parent and on the commit")
+
+    def assert_needs_a_test(self, out, code):
+        self.assertEqual(code, 1, out)
+        self.assertTrue("adds or changes no test" in out or "already pass on the parent" in out, out)
+        self.assertNotIn("DEPENDABOT EXEMPT", out)
+
+    # ---- the author
+
+    def test_author_must_be_exactly_the_dependabot_address(self):
+        self.assertEqual(cft.DEPENDABOT_EMAIL, self.BOT)
+        ok = cft.dependabot_author
+        self.assertTrue(ok((self.BOT,)))
+        self.assertTrue(ok((self.BOT, self.BOT)))
+        self.assertFalse(ok(()))
+        for email in ("t@example.com", "dependabot[bot]@users.noreply.github.com", "49699333+dependabot[bot]@users.noreply.github.com.example.org",
+                      "49699333+Dependabot[bot]@users.noreply.github.com", "49699334+dependabot[bot]@users.noreply.github.com",
+                      "x49699333+dependabot[bot]@users.noreply.github.com", "49699333+dependabot[bot]@users.noreply.github.com ",
+                      "49699333+dependabot[bot]@users.noreply.github.com\n", "support@github.com", ""):
+            with self.subTest(email):
+                self.assertFalse(ok((email,)))
+        self.assertFalse(ok((self.BOT, "t@example.com")))
+
+    def test_the_name_alone_does_not_count_but_the_address_does(self):
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        self.commit_as("t@example.com", name="dependabot[bot]")
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+
+    # ---- cargo: exempt
+
+    def test_a_cargo_bump_that_adds_a_crate_is_exempt(self):
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_a_cargo_bump_that_adds_and_drops_crates_is_exempt(self):
+        self.r.write("crate/Cargo.lock", self.CARGO_WITH_GONE)
+        self.base = self.r.commit("base with a crate")
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_other_dependency_tables_are_exempt(self):
+        for label, old, new in (
+                ("dev-dependencies", 'tempfile = "3.1"', 'tempfile = "3.9"'),
+                ("a table dependency", 'tokio = { version = "1.2", features = ["rt"] }', 'tokio = { version = "1.9", features = ["rt"] }'),
+                ("build-dependencies", "[dev-dependencies]", '[build-dependencies]\ncc = "1.0"\n\n[dev-dependencies]'),
+                ("a target table", None, None)):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                if label == "build-dependencies":
+                    self.r.write("crate/Cargo.toml", self.TOML.replace(old, new))
+                    self.base2 = self.r.commit("add cc")
+                    base = self.base2
+                    self.r.write("crate/Cargo.toml", self.TOML.replace(old, new).replace('cc = "1.0"', 'cc = "1.1"'))
+                elif label == "a target table":
+                    text = self.TOML + "\n[target.'cfg(unix)'.dependencies]\nnix = { version = \"0.28\", default-features = false }\n"
+                    self.r.write("crate/Cargo.toml", text)
+                    base = self.r.commit("add nix")
+                    self.r.write("crate/Cargo.toml", text.replace('"0.28"', '"0.32"'))
+                else:
+                    base = self.base
+                    self.r.write("crate/Cargo.toml", self.TOML.replace(old, new))
+                self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+                sha = self.commit_as(self.BOT)
+                code, out = self.r.check("--range", f"{base}..HEAD", "--suite-cmd", self.SUITE)
+                self.assertEqual(code, 0, out)
+                self.assert_exempt(out, sha)
+
+    def test_a_lockfile_only_cargo_commit_is_exempt(self):
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    # ---- cargo: not exempt
+
+    def test_the_same_cargo_change_by_another_author_needs_a_test(self):
+        for email in ("t@example.com", "dependabot[bot]@users.noreply.github.com", "49699333+Dependabot[bot]@users.noreply.github.com",
+                      "49699333+dependabot[bot]@users.noreply.github.com.example.org"):
+            with self.subTest(email):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+                self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+                self.commit_as(email)
+                code, out = self.run_range()
+                self.assert_needs_a_test(out, code)
+
+    def assert_cargo_change_needs_a_test(self, toml=None, lock=None, extra=None, message="build(deps): bump the group"):
+        self.r.write("crate/Cargo.toml", toml if toml is not None else self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", lock if lock is not None else self.CARGO_ADD)
+        for path, text in (extra or {}).items():
+            self.r.write(path, text)
+        self.commit_as(self.BOT, message)
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+
+    def test_cargo_changes_that_are_more_than_a_version_need_a_test(self):
+        for label, toml in (
+                ("a feature", self.TOML_BUMP.replace('["rt"]', '["rt", "fs"]')),
+                ("a new dependency", self.TOML_BUMP.replace('tempfile = "3.1"', 'tempfile = "3.1"\nextra = "1.0"')),
+                ("a removed dependency", self.TOML_BUMP.replace('tempfile = "3.1"\n', "")),
+                ("the package version", self.TOML_BUMP.replace('version = "0.1.0"', 'version = "0.2.0"')),
+                ("a path source", self.TOML_BUMP.replace('serde = "1.0.200"', 'serde = { path = "../serde" }')),
+                ("a git source", self.TOML_BUMP.replace('serde = "1.0.200"', 'serde = { git = "https://example.com/serde.git" }')),
+                ("a version turned into a table with a feature", self.TOML_BUMP.replace('serde = "1.0.200"', 'serde = { version = "1.0.200", features = ["derive"] }')),
+                ("a features table", self.TOML_BUMP + '\n[features]\ndefault = []\n'),
+                ("a profile", self.TOML_BUMP + '\n[profile.release]\nopt-level = 3\n'),
+                ("the edition", self.TOML_BUMP.replace('edition = "2021"', 'edition = "2024"')),
+                ("a build script", self.TOML_BUMP.replace('edition = "2021"', 'edition = "2021"\nbuild = "build.rs"')),
+                ("an unreadable manifest", "[package\n")):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.assert_cargo_change_needs_a_test(toml=toml)
+
+    def test_a_cargo_change_with_any_other_file_needs_a_test(self):
+        for label, extra in (("a source file", {"crate/src/lib.rs": "pub fn f() { }\n"}),
+                             ("a build script", {"crate/build.rs": "fn main() {}\n"}),
+                             ("a workflow", {".github/workflows/ci.yml": "name: x\n"}),
+                             ("a test file", {"scripts/tests/t.sh": "exit 0\n"}),
+                             ("a markdown file", {"CHANGELOG.md": "# x\n"})):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.assert_cargo_change_needs_a_test(extra=extra)
+
+    def test_a_cargo_file_that_is_added_deleted_or_unreadable_needs_a_test(self):
+        self.r.write("crate2/Cargo.toml", self.TOML)
+        self.assert_cargo_change_needs_a_test(extra={})
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        os.remove(os.path.join(self.r.dir, "crate", "Cargo.lock"))
+        self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.assert_cargo_change_needs_a_test(lock="version = 3\n[[package\n")
+
+    def test_a_trailer_or_a_named_commit_is_not_exempt(self):
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        sha = self.commit_as(self.BOT, "build(deps): bump the group\n\nFixes-Test: whatever")
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        sha = self.commit_as(self.BOT)
+        code, out = self.r.check("--commit", sha, "--suite-cmd", self.SUITE)
+        self.assert_needs_a_test(out, code)
+
+    def test_a_failing_suite_refuses_the_exemption(self):
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        self.commit_as(self.BOT)
+        code, out = self.run_range("exit 1")
+        self.assert_needs_a_test(out, code)
+        self.assertIn("refactor exemption refused: the suite did not pass", out)
+
+    def test_a_test_file_in_the_commit_refuses_the_exemption(self):
+        self.assert_cargo_change_needs_a_test(extra={"scripts/tests/t_new.sh": "exit 0\n"})
+
+    # ---- npm: exempt
+
+    def test_an_npm_bump_that_adds_a_package_is_exempt(self):
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_ADD) + "\n")
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_an_npm_bump_that_rewrites_dependency_lists_is_exempt(self):
+        lock = json.loads(json.dumps(self.NPM_ADD))
+        lock["packages"][""]["dependencies"] = {"left-pad": "^1.4.0", "extra": "^2.0.0"}
+        lock["packages"]["node_modules/left-pad"]["peerDependencies"] = {"other": ">=1"}
+        self.r.write("pkg/package.json", self.PKG_BUMP.replace('"vitest": "~1.3.0"', '"vitest": "~1.3.0", "extra-dev": "^1.0.0"'))
+        self.base_before = self.base
+        # a new name in package.json is refused (see the tests below); here only versions move in the manifest
+        self.r.sh("git", "checkout", "-q", "--", "pkg/package.json")
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(lock) + "\n")
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_a_lockfile_only_npm_commit_is_exempt(self):
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_ADD) + "\n")
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_an_npm_and_a_cargo_bump_together_are_exempt(self):
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_ADD) + "\n")
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_a_dependabot_bump_the_stricter_rule_takes_stays_a_refactor_exempt_bump(self):
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_B) + "\n")
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("dependency bump: running the full suite", out)
+        self.assertIn("1 refactor-exempt", out)
+        self.assertNotIn("DEPENDABOT EXEMPT", out)
+        self.assertEqual(out.splitlines()[-1], f"REFACTOR EXEMPT {sha} build(deps): bump the group -- the suite passes on the parent and on the commit")
+
+    def test_the_same_bump_by_a_person_keeps_the_stricter_rule(self):
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_B) + "\n")
+        self.commit_as("t@example.com", name="t")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        self.assertNotIn("dependabot", out)
+
+    # ---- npm: not exempt
+
+    def assert_npm_change_needs_a_test(self, pkg=None, lock=None, extra=None, email=None, message="build(deps): bump the group"):
+        self.r.write("pkg/package.json", pkg if pkg is not None else self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(lock if lock is not None else self.NPM_ADD) + "\n")
+        for path, text in (extra or {}).items():
+            self.r.write(path, text)
+        self.commit_as(email or self.BOT, message)
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+
+    def test_npm_changes_that_are_more_than_a_version_need_a_test(self):
+        for label, pkg in (
+                ("a script", self.PKG_BUMP.replace('"vitest"}', '"vitest run --coverage"}')),
+                ("a new dependency name", self.PKG_BUMP.replace('"left-pad": "^1.4.0"', '"left-pad": "^1.4.0", "extra": "^1.0.0"')),
+                ("a removed dependency name", self.PKG_BUMP.replace('"left-pad": "^1.4.0"', "")),
+                ("a git source", self.PKG_BUMP.replace('"^1.4.0"', '"git+https://example.com/x.git"')),
+                ("an alias", self.PKG_BUMP.replace('"^1.4.0"', '"npm:other@^1.0.0"')),
+                ("a range with alternatives", self.PKG_BUMP.replace('"^1.4.0"', '"^1.0.0 || >=0"')),
+                ("the package version", self.PKG_BUMP.replace('"version": "1.0.0"', '"version": "1.0.1"')),
+                ("the package name", self.PKG_BUMP.replace('"name": "pkg"', '"name": "other"')),
+                ("a new top-level field", self.PKG_BUMP.replace('"scripts"', '"overrides": {"left-pad": "^1.0.0"}, "scripts"')),
+                ("a section moved", self.PKG_BUMP.replace('"devDependencies": {"vitest": "~1.3.0"}', '"optionalDependencies": {"vitest": "~1.3.0"}')),
+                ("an unreadable manifest", "{")):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.assert_npm_change_needs_a_test(pkg=pkg)
+
+    def test_the_same_npm_change_by_another_author_needs_a_test(self):
+        for email in ("t@example.com", "dependabot[bot]@users.noreply.github.com", "49699333+DEPENDABOT[bot]@users.noreply.github.com",
+                      "49699333+dependabot[bot]@users.noreply.github.com.example.org", "paulovitorjp@users.noreply.github.com"):
+            with self.subTest(email):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.assert_npm_change_needs_a_test(email=email)
+
+    def test_an_npm_change_with_any_other_file_needs_a_test(self):
+        for label, extra in (("a source file", {"pkg/src/index.ts": "export const a = 1;\n"}),
+                             ("a config file", {"pkg/vite.config.ts": "export default {};\n"}),
+                             ("a workflow", {".github/workflows/ci.yml": "name: x\n"}),
+                             ("a script", {"scripts/tool.py": "print(1)\n"}),
+                             ("an npmrc", {"pkg/.npmrc": "ignore-scripts=false\n"})):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.assert_npm_change_needs_a_test(extra=extra)
+
+    def test_an_unreadable_npm_lockfile_needs_a_test(self):
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", "{ not json\n")
+        self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+
+    def test_a_deleted_or_added_npm_file_needs_a_test(self):
+        os.remove(os.path.join(self.r.dir, "pkg", "package-lock.json"))
+        self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.r.write("pkg2/package.json", self.PKG)
+        self.r.write("pkg2/package-lock.json", json.dumps(self.NPM_A) + "\n")
+        self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+
+    # ---- pull requests
+
+    def pull_request(self, *args):
+        return self.r.check("--base-ref", "main", "--head", "HEAD", "--pr-title", "build(deps): bump the group", "--suite-cmd", self.SUITE, *args)
+
+    def test_a_pull_request_of_dependabot_commits_is_exempt_as_a_whole(self):
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        self.commit_as(self.BOT, "build(deps): bump serde")
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_ADD) + "\n")
+        self.commit_as(self.BOT, "build(deps): bump left-pad")
+        code, out = self.pull_request()
+        self.assertEqual(code, 0, out)
+        self.assertIn("3 dependabot-exempt", out)
+        self.assertEqual(out.count("DEPENDABOT EXEMPT: no test required"), 3)
+        self.assertIn("== pull request", out)
+
+    def test_a_pull_request_with_a_commit_by_another_author_is_not_exempt_as_a_whole(self):
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        self.commit_as(self.BOT, "build(deps): bump serde")
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD.replace('"ccc"', '"eee"') + '\n[[package]]\nname = "more"\nversion = "1.0.0"\n' + self.CRATES)
+        self.commit_as("t@example.com", "build(deps): keep a crate", name="t")
+        code, out = self.pull_request()
+        self.assertEqual(code, 1, out)
+        first, _, rest = out.partition("== pull request")
+        self.assertIn("DEPENDABOT EXEMPT: no test required", first)
+        self.assertNotIn("DEPENDABOT EXEMPT: no test required", rest)
+        self.assertIn("adds or changes no test", rest)
+
+    # ---- the pure parts
+
+    def test_manifest_versions_only(self):
+        f = cft.manifest_versions_only
+        self.assertTrue(f("Cargo.toml", self.TOML, self.TOML_BUMP))
+        self.assertTrue(f("package.json", self.PKG, self.PKG_BUMP))
+        self.assertFalse(f("Cargo.toml", self.TOML, self.TOML.replace('version = "0.1.0"', 'version = "0.1.1"')))
+        self.assertFalse(f("package.json", self.PKG, self.PKG.replace('"version": "1.0.0"', '"version": "1.0.1"')))
+        self.assertFalse(f("Cargo.toml", self.TOML, "["))
+        self.assertFalse(f("package.json", self.PKG, "[]"))
+        self.assertFalse(f("package.json", "[]", "[]"))
 
 
 if __name__ == "__main__":
