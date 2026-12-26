@@ -3035,10 +3035,7 @@ impl Conn {
             }
         };
         match route {
-            Ok(label) => {
-                let _scope = crate::windows::enter(&label);
-                dispatch(app, state, msg)
-            }
+            Ok(label) => dispatch_in_window(app, state, msg, &label, self.fixed.is_some()),
             Err(e) => dispatch_unrouted(app, state, msg, &e),
         }
     }
@@ -3069,11 +3066,74 @@ fn dispatch_unrouted(
     dispatch(app, state, msg)
 }
 
+/// Dispatch `msg` as the window `label`. `fixed` is true when the
+/// connection is pinned to that one window (a per-window socket).
+fn dispatch_in_window(
+    app: &AppHandle,
+    state: &Arc<McpState>,
+    msg: &Value,
+    label: &str,
+    fixed: bool,
+) -> Option<Value> {
+    let _scope = enter_connection_window(label, fixed);
+    dispatch(app, state, msg)
+}
+
+// Thread-local marker: the current dispatch runs on a connection pinned to
+// a single window (a per-window MCP socket reverse-forwarded to an SSH
+// host, [`Conn::for_window`]). While set, `sparkdown_list_windows` lists
+// only the current window.
+thread_local! {
+    static PINNED_TO_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII guard: sets [`PINNED_TO_WINDOW`] to true for the lifetime of the
+/// returned value, restoring the previous value on drop.
+struct PinnedGuard {
+    prev: bool,
+}
+
+impl Drop for PinnedGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        PINNED_TO_WINDOW.with(|p| p.set(prev));
+    }
+}
+
+fn enter_pinned() -> PinnedGuard {
+    let prev = PINNED_TO_WINDOW.with(|p| p.replace(true));
+    PinnedGuard { prev }
+}
+
+fn is_pinned_to_window() -> bool {
+    PINNED_TO_WINDOW.with(|p| p.get())
+}
+
+/// Scope of one routed dispatch: the window `label`. `fixed` is true when
+/// the connection is pinned to that one window; the per-window marker is
+/// then set for as long as the scope lives.
+fn enter_connection_window(label: &str, fixed: bool) -> ConnectionScope {
+    ConnectionScope {
+        _scope: crate::windows::enter(label),
+        _pin: fixed.then(enter_pinned),
+    }
+}
+
+struct ConnectionScope {
+    _scope: crate::windows::ScopeGuard,
+    _pin: Option<PinnedGuard>,
+}
+
 /// The windows an agent can reach (the `sparkdown_list_windows` tool).
+///
+/// On a per-window (remote-forwarded) connection the result lists only the
+/// connection's own window. On every other connection it lists all windows.
 fn list_windows_result() -> Value {
+    let only = is_pinned_to_window().then(crate::windows::current_label);
     let rows: Vec<Value> = crate::windows::registry()
         .summaries()
         .into_iter()
+        .filter(|w| only.as_deref().is_none_or(|l| l == w.label))
         .map(|w| {
             json!({
                 "window": w.label,
@@ -4419,6 +4479,51 @@ mod tests {
         assert!(err);
         assert!(text.contains("switched off"), "{text}");
         assert!(!text.contains("windows"), "{text}");
+    }
+
+    #[test]
+    fn list_windows_pins_to_the_connection_window_on_fixed_sockets() {
+        let base = tempfile::tempdir().unwrap();
+        let a = base.path().join("alpha");
+        let b = base.path().join("beta");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let la = format!("w-pin-a-{}", std::process::id());
+        let lb = format!("w-pin-b-{}", std::process::id());
+        {
+            let mut reg = crate::windows::registry();
+            reg.register(&la);
+            reg.register(&lb);
+            let ida = crate::windows::local_folder_id(a.to_str().unwrap()).unwrap();
+            let idb = crate::windows::local_folder_id(b.to_str().unwrap()).unwrap();
+            reg.set_folder(&la, Some(ida), Some(a.to_string_lossy().to_string()))
+                .unwrap();
+            reg.set_folder(&lb, Some(idb), Some(b.to_string_lossy().to_string()))
+                .unwrap();
+        }
+        let labels_of = |r: Value| -> Vec<String> {
+            let v: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+            v["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| w["window"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let list = |fixed: bool| {
+            let _scope = enter_connection_window(&la, fixed);
+            labels_of(list_windows_result())
+        };
+        // A connection without a fixed window lists both windows.
+        let open = list(false);
+        assert!(open.contains(&la) && open.contains(&lb), "{open:?}");
+        // A connection pinned to `la`, as on the per-window socket for
+        // `la`, lists only `la`.
+        assert_eq!(list(true), vec![la.clone()]);
+        // Cleanup so other tests do not see these windows.
+        let mut reg = crate::windows::registry();
+        reg.unregister(&la);
+        reg.unregister(&lb);
     }
 
     #[test]
