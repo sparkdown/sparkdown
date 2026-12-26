@@ -18,6 +18,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -162,6 +163,59 @@ class RustTest(unittest.TestCase):
         self.assertEqual(RUST_NEW.splitlines()[first - 1], "#[cfg(test)]")
         self.assertEqual(last, len(RUST_NEW.splitlines()))
 
+    def test_cfg_conditions_that_need_test_open_a_test_region(self):
+        for cond in ("test", " test ", "all(test, unix)", "all(unix, test)", "all(unix, not(windows), test)",
+                     "all(any(test, test), unix)", "any(test, all(test, unix))", "all(any(test, all(unix, test)), unix)",
+                     "all(test)", "any(test)"):
+            src = "#[cfg(%s)]\nmod t {\n    #[test]\n    fn inner() { assert!(true); }\n}\n" % cond
+            _, regions = cft.rust_tests(src)
+            self.assertEqual(len(regions), 2, cond)
+            src = "pub fn f() {}\n#[cfg(%s)]\n#[allow(dead_code)]\npub mod t {\n    fn helper() {}\n}\n" % cond
+            _, regions = cft.rust_tests(src)
+            self.assertEqual(regions, [(2, 6)], cond)
+
+    def test_cfg_conditions_that_also_build_outside_tests_do_not(self):
+        # any(test, X) builds whenever X holds, so a module under it can hold code that ships
+        for cond in ("any(test, unix)", "any(unix, test)", "any(test, feature = \"x\")", "any(test, not(unix))",
+                     "all(any(test, windows), unix)", "any(all(test, unix), windows)", "any(test, all(unix, windows))"):
+            src = "#[cfg(%s)]\nmod t {\n    fn helper() {}\n}\n" % cond
+            _, regions = cft.rust_tests(src)
+            self.assertEqual(regions, [], cond)
+
+    def test_cfg_conditions_without_the_test_word_do_not(self):
+        for cond in ("not(test)", "all(testing, unix)", "all(unix, not(test))", "any(not(test), unix)",
+                     "all(feature = \"test\", unix)", "feature = \"test\"", "test = \"x\"", "unix",
+                     "all(unix, windows)", "all(my_test, unix)", "all(test_support, unix)", "all(unix, test_ok)",
+                     "all(not(test), test_x)", "any()", "all()"):
+            src = "#[cfg(%s)]\nmod t {\n    fn helper() {}\n}\n" % cond
+            _, regions = cft.rust_tests(src)
+            self.assertEqual(regions, [], cond)
+
+    def test_tests_in_a_unix_only_test_module_are_found(self):
+        src = textwrap.dedent('''\
+            fn f() {}
+
+            #[cfg(all(test, unix))]
+            mod exec_tests {
+                #[test]
+                fn a() { assert_eq!(1, 1); }
+            }
+            ''')
+        fns, regions = cft.rust_tests(src)
+        self.assertEqual(list(fns), ["a"])
+        self.assertIn((3, 7), regions)
+
+    def test_cfg_matching_stays_fast_on_long_inputs(self):
+        import time
+        for unit in ("#[cfg(all(test, ", "#[cfg(any(", "#[cfg(", "#[cfg(all(unix, ", "#[cfg(all(not(test), "):
+            src = unit * 20000
+            t0 = time.monotonic()
+            cft.rust_tests(src)
+            self.assertLess(time.monotonic() - t0, 5, unit)
+        t0 = time.monotonic()
+        self.assertTrue(cft.cfg_requires_test("all(" * 50000 + "test" + ")" * 50000))
+        self.assertLess(time.monotonic() - t0, 5)
+
     def test_raw_strings_chars_and_lifetimes(self):
         src = 'fn f<\'a>(x: &\'a str) -> char { let _ = r#"}{"#; \'}\' }\n#[test]\nfn t() { let _ = "}"; }\n'
         fns, _ = cft.rust_tests(src)
@@ -185,6 +239,84 @@ class RustTest(unittest.TestCase):
         patched, names = cft.rust_overlay(None, RUST_NEW, "")
         self.assertEqual(patched, RUST_NEW)
         self.assertEqual(names, ["new_test", "old_test"])
+
+
+class RustTestModChangeTest(unittest.TestCase):
+    """rust_changes_only_in_test_mods: a modified .rs file counts as test code when every changed line is inside a
+    module under a cfg that needs test (the rule of rust_tests). The code outside the modules must be unchanged."""
+
+    @staticmethod
+    def src(cond="test", prod="1", body="assert_eq!(f(), 1);", extra=""):
+        return ("fn f() -> i32 { %s }\n\n#[cfg(%s)]\nmod tests {\n    use super::*;%s\n\n    #[test]\n"
+                "    fn a() { %s }\n}\n" % (prod, cond, extra, body))
+
+    def test_a_change_inside_a_test_module_counts(self):
+        for cond in ("test", "all(test, unix)", "all(unix, any(test, test))"):
+            self.assertTrue(cft.rust_changes_only_in_test_mods(self.src(cond), self.src(cond, body="assert_eq!(f(), 2);")), cond)
+
+    def test_an_added_or_removed_use_line_inside_a_test_module_counts(self):
+        plain, with_use = self.src(), self.src(extra="\n    use std::fs;")
+        self.assertTrue(cft.rust_changes_only_in_test_mods(plain, with_use))
+        self.assertTrue(cft.rust_changes_only_in_test_mods(with_use, plain))
+
+    def test_a_change_outside_the_module_does_not_count(self):
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), self.src(prod="2")))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), self.src() + "fn g() {}\n"))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), "use std::fs;\n" + self.src()))
+
+    def test_a_hunk_inside_and_a_hunk_outside_do_not_count(self):
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), self.src(prod="2", body="assert_eq!(f(), 2);")))
+
+    def test_modules_that_also_build_outside_tests_do_not_count(self):
+        for cond in ("any(test, unix)", "not(test)", "feature = \"test\"", "all(testing, unix)", "unix"):
+            self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(cond), self.src(cond, body="assert_eq!(f(), 2);")), cond)
+
+    def test_changing_the_cfg_of_a_module_does_not_count(self):
+        old = self.src()
+        for cond in ("not(test)", "any(test, unix)", "unix"):
+            self.assertFalse(cft.rust_changes_only_in_test_mods(old, self.src(cond)), cond)
+            self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(cond), old), cond)
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("#[cfg(test)]\n", "")))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old.replace("#[cfg(test)]\n", ""), old))
+        self.assertTrue(cft.rust_changes_only_in_test_mods(old, self.src("all(test, unix)")))
+
+    def test_moving_a_brace_so_the_module_swallows_code_does_not_count(self):
+        old = self.src() + "fn g() -> i32 { 3 }\n"
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("}\nfn g", "\nfn g", 1).replace("1); }", "1); }\n}", 1)))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("fn a() { assert_eq!(f(), 1); }\n}\n", "fn a() { assert_eq!(f(), 1); }\n")))
+
+    def test_a_module_that_shares_its_line_with_code_is_not_test_code(self):
+        old = "fn f() {} #[cfg(test)] mod t { fn a() {} }\n"
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("fn a() {}", "fn b() {}")))
+
+    def test_braces_in_strings_and_comments_do_not_move_the_module(self):
+        old = self.src(body='let _ = "}{"; // }\n        assert_eq!(f(), 1);')
+        self.assertTrue(cft.rust_changes_only_in_test_mods(old, old.replace("f(), 1", "f(), 2")))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("1 }", "2 }")))
+
+    def test_files_that_are_new_deleted_or_unchanged_do_not_count(self):
+        self.assertFalse(cft.rust_changes_only_in_test_mods(None, self.src()))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), None))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), self.src()))
+
+    def test_it_stays_fast_on_many_modules(self):
+        import time
+        for unit in ("#[cfg(test)]\nmod t {\n}\n", "#[cfg(test)]\nmod t {\n", "#[cfg(all(test, "):
+            src = unit * 20000
+            t0 = time.monotonic()
+            cft.rust_changes_only_in_test_mods(src, src + "x\n")
+            self.assertLess(time.monotonic() - t0, 5, unit)
+
+    def test_the_blocker_list_takes_a_module_only_change_as_a_test_file(self):
+        changes = [cft.Change("src-tauri/src/git_write.rs"), cft.Change("src-tauri/src/other.rs")]
+        got = dict(cft.test_only_blockers(changes, lambda path: path.endswith("git_write.rs")))
+        self.assertEqual(got, {"src-tauri/src/other.rs": "not a test file"})
+        self.assertEqual(dict(cft.test_only_blockers(changes)), {c.path: "not a test file" for c in changes})
+        added = [cft.Change("src-tauri/src/new.rs", "A"), cft.Change("src-tauri/src/gone.rs", "D"),
+                 cft.Change("src-tauri/src/helpers/x.rs"), cft.Change("src-tauri/src/mod.rs")]
+        got = dict(cft.test_only_blockers(added, lambda path: True))
+        self.assertEqual(sorted(got), sorted(c.path for c in added))
+        self.assertEqual(got["src-tauri/src/helpers/x.rs"], "a fixture or helper")
 
 
 class VerdictTest(unittest.TestCase):
@@ -714,8 +846,12 @@ class TestOnlyPathsTest(unittest.TestCase):
 
     def test_test_files_are_test_only(self):
         for path in ("scripts/tests/t_add.sh", "scripts/tests/other_test.py", "frontend/src/a.test.ts", "frontend/src/ui/a.spec.ts",
-                     "src-tauri/tests/cli_flags.rs", "src-tauri/tests/sub/x.rs", "tools/x_test.py"):
+                     "src-tauri/tests/cli_flags.rs", "src-tauri/tests/sub/x.rs"):
             self.assertEqual(self.blockers(path), {}, path)
+
+    def test_test_files_the_default_suite_does_not_run_are_not_test_only(self):
+        for path in ("worker/src/index.test.ts", "e2e/open-file.spec.ts", "website/a.test.ts", "tools/x_test.py", "scripts/x_test.py"):
+            self.assertEqual(self.blockers(path), {path: "not a test file"}, path)
 
     def test_fixtures_and_helpers_the_gate_uses_are_excluded(self):
         got = self.blockers("scripts/tests/fixtures/gate-pass/run.json", "scripts/tests/fixtures/ci-rerun/a/jobs.json",
@@ -844,6 +980,92 @@ class TestOnlyExemptionTest(unittest.TestCase):
         code, out = self.run_range()
         self.assertEqual(code, 0, out)
         self.assertNotIn("TEST-ONLY", out)
+
+    LIB = "src-tauri/src/lib.rs"
+
+    @staticmethod
+    def rs(cond="test", prod="a + b", body="assert_eq!(add(1, 2), 3);", extra=""):
+        return ("pub fn add(a: i32, b: i32) -> i32 { %s }\n\n#[cfg(%s)]\nmod tests {\n    use super::*;%s\n\n"
+                "    #[test]\n    fn adds() { %s }\n}\n" % (prod, cond, extra, body))
+
+    def rs_commit(self, text, message="test: more cases for add", extra_files=None, base_text=None, path=None):
+        path = path or self.LIB
+        self.r.write(path, base_text if base_text is not None else self.rs())
+        self.r.write("scripts/tests/t_keep.sh", "exit 0\n")
+        base = self.r.commit("base with a Rust file")
+        self.r.write(path, text)
+        for p, t in (extra_files or {}).items():
+            self.r.write(p, t)
+        self.r.commit(message)
+        return self.r.check("--range", f"{base}..HEAD")
+
+    def assert_rs_exempt(self, text, **kw):
+        code, out = self.rs_commit(text, **kw)
+        self.assertEqual(code, 0, out)
+        self.assertIn("test-only: these .rs files change only inside test-only cfg modules: " + kw.get("path", self.LIB), out)
+        self.assertIn("TEST-ONLY EXEMPT: no failing test required", out)
+        self.assertIn("1 test-only-exempt", out)
+
+    def assert_rs_refused(self, text, **kw):
+        code, out = self.rs_commit(text, **kw)
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: " + kw.get("path", self.LIB) + " is not a test file", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+        self.assertNotIn("test-only-exempt", out)
+
+    def test_a_change_only_inside_a_cfg_test_module_is_test_only(self):
+        self.assert_rs_exempt(self.rs(body="assert_eq!(add(2, 2), 4);"))
+
+    def test_a_change_only_inside_a_cfg_all_test_module_is_test_only(self):
+        self.assert_rs_exempt(self.rs("all(test, unix)", body="assert_eq!(add(2, 2), 4);"),
+                              base_text=self.rs("all(test, unix)"))
+
+    def test_an_added_use_line_inside_the_test_module_is_test_only(self):
+        self.assert_rs_exempt(self.rs(extra="\n    use std::fs;"))
+
+    def test_a_removed_use_line_inside_the_test_module_is_test_only(self):
+        self.assert_rs_exempt(self.rs(), base_text=self.rs(extra="\n    use std::fs;"))
+
+    def test_a_change_outside_the_test_module_goes_by_the_normal_rule(self):
+        self.assert_rs_refused(self.rs(prod="b + a"))
+
+    def test_one_hunk_inside_and_one_outside_go_by_the_normal_rule(self):
+        self.assert_rs_refused(self.rs(prod="b + a", body="assert_eq!(add(2, 2), 4);"))
+
+    def test_a_module_under_cfg_any_test_is_not_test_code(self):
+        self.assert_rs_refused(self.rs("any(test, unix)", body="assert_eq!(add(2, 2), 4);"), base_text=self.rs("any(test, unix)"))
+
+    def test_a_module_under_cfg_not_test_is_not_test_code(self):
+        self.assert_rs_refused(self.rs("not(test)", body="assert_eq!(add(2, 2), 4);"), base_text=self.rs("not(test)"))
+
+    def test_changing_the_cfg_of_the_module_goes_by_the_normal_rule(self):
+        self.assert_rs_refused(self.rs("not(test)"))
+
+    def test_a_test_module_change_and_a_source_file_go_by_the_normal_rule(self):
+        code, out = self.rs_commit(self.rs(body="assert_eq!(add(2, 2), 4);"),
+                                   extra_files={"scripts/lib.sh": 'add() { echo $(( $1 + $2 )); } # tidy\n'})
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: scripts/lib.sh is not a test file", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+
+    def test_a_helper_module_file_goes_by_the_normal_rule(self):
+        code, out = self.rs_commit(self.rs(body="assert_eq!(add(2, 2), 4);"), path="src-tauri/src/helpers/lib.rs")
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: src-tauri/src/helpers/lib.rs is a fixture or helper", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+
+    def test_a_fix_commit_that_changes_only_a_test_module_is_not_exempt(self):
+        code, out = self.rs_commit(self.rs(body="assert_eq!(add(2, 2), 4);"), message="fix: more cases for add")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("TEST-ONLY", out)
+
+    def test_a_new_rust_file_is_not_a_test_file(self):
+        self.r.write("src-tauri/src/more.rs", self.rs())
+        self.r.commit("test: a file with a test module")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: src-tauri/src/more.rs is not a test file", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
 
 
 class PushRangeTest(unittest.TestCase):
@@ -1089,6 +1311,866 @@ class DependencyBumpTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         with open(out_file) as f:
             self.assertIn("node_dirs=frontend", f.read())
+
+
+class BumpInstallTest(unittest.TestCase):
+    """A change to an npm lockfile is tested against what the lockfile installs: npm ci in the worktree on the parent
+    and on the commit, not the node_modules of the checkout. npm and npx are small scripts here: npm ci writes
+    node_modules/.installed-from (the checksum of the lockfile it read), and vitest run fails when that does not
+    match the lockfile next to it."""
+
+    FAKE_NPM = """#!/bin/sh
+echo "npm $* in $PWD" >> "$FAKE_LOG"
+[ "$1" = ci ] || exit 2
+[ -f package-lock.json ] || { echo "npm ci: no package-lock.json" >&2; exit 1; }
+if [ -n "$FAKE_NPM_FAILS_ON" ] && grep -q "$FAKE_NPM_FAILS_ON" package-lock.json; then echo "npm ci: cannot install" >&2; exit 1; fi
+rm -rf node_modules
+mkdir node_modules
+[ -z "$FAKE_NPM_PARTIAL" ] || { echo partial > node_modules/leftover; exit 1; }
+cksum < package-lock.json > node_modules/.installed-from
+"""
+    FAKE_NPX = """#!/bin/sh
+echo "npx $* in $PWD" >> "$FAKE_LOG"
+[ "$3" = run ] || exit 0
+[ "$(cat node_modules/.installed-from)" = "$(cksum < package-lock.json)" ] || { echo "node_modules do not match package-lock.json"; exit 1; }
+"""
+    PKG = '{"name": "tiny-frontend", "private": true, "version": "0.0.1", "dependencies": {"left-pad": "^1.0.0"}}\n'
+
+    def setUp(self):
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.bin = tempfile.mkdtemp(prefix="fixtest-unit-bin-")
+        self.addCleanup(shutil.rmtree, self.bin, True)
+        for name, text in (("npm", self.FAKE_NPM), ("npx", self.FAKE_NPX)):
+            path = os.path.join(self.bin, name)
+            with open(path, "w") as f:
+                f.write(text)
+            os.chmod(path, 0o755)
+        self.log = os.path.join(self.r.work, "fake-tools.log")
+        self.r.write(".gitignore", "node_modules\n")
+        self.r.write("scripts/tests/ok.sh", "exit 0\n")
+        self.r.write("frontend/package.json", self.PKG)
+        self.r.write("frontend/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        # The checkout's own node_modules, as an earlier npm ci in it left them: they match the lockfile of the base.
+        self.host = os.path.join(self.r.dir, "frontend", "node_modules")
+        os.makedirs(self.host)
+        with open(os.path.join(self.host, ".installed-from"), "w") as f:
+            f.write(subprocess.run("cksum < frontend/package-lock.json", shell=True, cwd=self.r.dir, capture_output=True, text=True).stdout)
+        self.base = self.r.commit("base")
+
+    def tool_env(self, **extra):
+        return dict({"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_LOG": self.log}, **extra)
+
+    def calls(self, prefix):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as f:
+            return [line.strip() for line in f if line.startswith(prefix)]
+
+    def bump(self, message="chore(deps): bump left-pad", manifest=None):
+        if manifest:
+            self.r.write("frontend/package.json", manifest)
+        else:
+            self.r.write("frontend/package-lock.json", json.dumps(DependencyBumpTest.NPM_B) + "\n")
+        return self.r.commit(message)
+
+    def run_range(self, **env):
+        return self.r.check("--range", f"{self.base}..HEAD", env=self.tool_env(**env))
+
+    def test_a_lockfile_bump_installs_from_its_own_lockfile_on_both_sides(self):
+        sha = self.bump()
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"suite on the parent {self.base[:9]}: PASSED (2 step(s))", out)
+        self.assertIn(f"suite on the commit {sha[:9]}: PASSED (2 step(s))", out)
+        self.assertIn("1 refactor-exempt", out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 2, installs)
+        for line in installs:
+            self.assertTrue(line.endswith(os.path.join("wt", "frontend")), line)
+            self.assertNotIn(self.r.dir, line)
+            self.assertIn("--ignore-scripts", line.split(), line)
+
+    def test_the_install_does_not_run_the_install_scripts_of_the_packages(self):
+        self.bump()
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 2, installs)
+        for line in installs:
+            self.assertEqual(line.split(" in ")[0].split(), ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], line)
+
+    def test_the_checkouts_own_node_modules_are_left_as_they_were(self):
+        self.bump()
+        before = sorted(os.listdir(self.host))
+        with open(os.path.join(self.host, ".installed-from")) as f:
+            marker = f.read()
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(os.listdir(self.host)), before)
+        with open(os.path.join(self.host, ".installed-from")) as f:
+            self.assertEqual(f.read(), marker)
+
+    def test_a_bump_is_refused_when_the_install_fails_on_the_commit(self):
+        self.bump()
+        code, out = self.run_range(FAKE_NPM_FAILS_ON="sha512-bbb")
+        self.assertEqual(code, 1, out)
+        self.assertIn("npm ci failed in frontend for", out)
+        self.assertIn("refactor exemption refused: the suite could not run on the commit", out)
+        self.assertIn("adds or changes no test", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_a_bump_is_refused_when_the_install_fails_on_the_parent(self):
+        self.bump()
+        code, out = self.run_range(FAKE_NPM_FAILS_ON="sha512-aaa")
+        self.assertEqual(code, 1, out)
+        self.assertIn("refactor exemption refused: the suite could not run on the parent", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_every_changed_lockfile_is_installed_not_only_the_one_the_suite_uses(self):
+        self.r.write("worker/package.json", self.PKG)
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        self.base = self.r.commit("worker packages")
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_B) + "\n")
+        self.r.commit("chore(deps): bump left-pad in worker")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 2, installs)
+        for line in installs:
+            self.assertTrue(line.endswith(os.path.join("wt", "worker")), line)
+        code, out = self.run_range(FAKE_NPM_FAILS_ON="sha512-bbb")
+        self.assertEqual(code, 1, out)
+        self.assertIn("npm ci failed in worker for", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+
+    def test_a_lockfile_the_commit_adds_is_installed_on_the_commit_only(self):
+        self.r.write("worker/package.json", self.PKG)
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        self.r.commit("refactor: add the worker packages")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 1, installs)
+        self.assertTrue(installs[0].endswith(os.path.join("wt", "worker")), installs)
+
+    def test_a_lockfile_the_commit_deletes_is_installed_on_the_parent_only(self):
+        self.r.write("worker/package.json", self.PKG)
+        self.r.write("worker/package-lock.json", json.dumps(DependencyBumpTest.NPM_A) + "\n")
+        self.base = self.r.commit("worker packages")
+        self.r.sh("git", "rm", "-q", "worker/package-lock.json")
+        self.r.commit("refactor: drop the worker lockfile")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        installs = self.calls("npm ci")
+        self.assertEqual(len(installs), 1, installs)
+        self.assertTrue(installs[0].endswith(os.path.join("wt", "worker")), installs)
+
+    def test_a_side_without_a_lockfile_links_the_checkouts_node_modules_again(self):
+        parent = self.r.sh("git", "rev-parse", "HEAD")
+        self.r.sh("git", "rm", "-q", "frontend/package-lock.json")
+        child = self.r.commit("refactor: drop the frontend lockfile")
+        with mock.patch.dict(os.environ, self.tool_env()):
+            runner = cft.Runner(self.r.dir, self.r.work, 60)
+            self.addCleanup(runner.close)
+            modules = os.path.join(runner.wt, "frontend", "node_modules")
+            with runner.installing(["frontend"]):
+                runner.checkout(parent)
+                runner.install_all()
+                self.assertTrue(os.path.isdir(modules) and not os.path.islink(modules))
+                runner.checkout(child)
+                runner.install_all()
+                self.assertFalse(os.path.lexists(modules))
+                runner.link_node_modules("frontend")
+            self.assertTrue(os.path.islink(modules))
+            self.assertEqual(os.path.realpath(modules), os.path.realpath(self.host))
+
+    def test_a_custom_suite_installs_nothing(self):
+        self.bump()
+        code, out = self.r.check("--range", f"{self.base}..HEAD", "--suite-cmd", "true", env=self.tool_env(FAKE_NPM_FAILS_ON="sha512"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        self.assertEqual(self.calls("npm"), [])
+
+    def test_a_failed_install_leaves_nothing_for_the_next_commit(self):
+        self.bump()
+        with mock.patch.dict(os.environ, self.tool_env(FAKE_NPM_PARTIAL="1")):
+            runner = cft.Runner(self.r.dir, self.r.work, 60)
+            self.addCleanup(runner.close)
+            runner.checkout(self.r.sh("git", "rev-parse", "HEAD"))
+            with runner.installing(["frontend"]):
+                with self.assertRaises(RuntimeError):
+                    runner.link_node_modules("frontend")
+            modules = os.path.join(runner.wt, "frontend", "node_modules")
+            self.assertFalse(os.path.exists(os.path.join(modules, "leftover")))
+            runner.link_node_modules("frontend")
+            self.assertTrue(os.path.islink(modules))
+            self.assertEqual(os.path.realpath(modules), os.path.realpath(self.host))
+
+    def test_a_manifest_only_bump_keeps_the_checkouts_node_modules(self):
+        self.bump(message="chore(deps): newer range", manifest=self.PKG.replace("^1.0.0", "^1.1.0"))
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        self.assertEqual(self.calls("npm"), [])
+
+    def test_a_refactor_after_a_bump_goes_back_to_the_checkouts_node_modules(self):
+        self.bump()
+        with mock.patch.dict(os.environ, self.tool_env()):
+            runner = cft.Runner(self.r.dir, self.r.work, 60)
+            self.addCleanup(runner.close)
+            runner.checkout(self.r.sh("git", "rev-parse", "HEAD"))
+            with runner.installing(["frontend"]):
+                runner.link_node_modules("frontend")
+            modules = os.path.join(runner.wt, "frontend", "node_modules")
+            self.assertFalse(os.path.islink(modules))
+            self.assertEqual(cft.npm_lock_dirs([cft.Change("frontend/package-lock.json"), cft.Change("a/package-lock.json", "D"),
+                                                cft.Change("frontend/package.json")]), ["a", "frontend"])
+            runner.link_node_modules("frontend")
+            self.assertTrue(os.path.islink(modules))
+            self.assertEqual(os.path.realpath(modules), os.path.realpath(self.host))
+
+
+# Lockfiles that npm install --package-lock-only wrote, kept verbatim so that the tests need no network. They sit in
+# this file, not beside it, because the check runs a changed test file on the parent without the other files of the commit.
+NPM_LOCKS = {
+    "minor-old": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "left-pad": "1.3.0",
+        "ms": "2.0.0"
+      }
+    },
+    "node_modules/left-pad": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==",
+      "deprecated": "use String.prototype.padStart()",
+      "license": "WTFPL"
+    },
+    "node_modules/ms": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.0.0.tgz",
+      "integrity": "sha512-Tpp60P6IUJDTuOq/5Z8cdskzJujfwqfOTkrwIwj7IRISpnkJnT6SyJ4PCPnGMoFjC9ddhal5KVIYtAt97ix05A==",
+      "license": "MIT"
+    }
+  }
+}
+""",
+    "minor-new": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "left-pad": "1.3.0",
+        "ms": "^2.1.0"
+      }
+    },
+    "node_modules/left-pad": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==",
+      "deprecated": "use String.prototype.padStart()",
+      "license": "WTFPL"
+    },
+    "node_modules/ms": {
+      "version": "2.1.3",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+      "license": "MIT"
+    }
+  }
+}
+""",
+    "major-old": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "is-odd": "^2.0.0",
+        "left-pad": "1.3.0"
+      }
+    },
+    "node_modules/is-number": {
+      "version": "4.0.0",
+      "resolved": "https://registry.npmjs.org/is-number/-/is-number-4.0.0.tgz",
+      "integrity": "sha512-rSklcAIlf1OmFdyAqbnWTLVelsQ58uvZ66S/ZyawjWqIviTWCjg2PzVGw8WUA+nNuPTqb4wgA+NszrJ+08LlgQ==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/is-odd": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/is-odd/-/is-odd-2.0.0.tgz",
+      "integrity": "sha512-OTiixgpZAT1M4NHgS5IguFp/Vz2VI3U7Goh4/HA1adtwyLtSBrxYlcSYkhpAE07s4fKEcjrFxyvtQBND4vFQyQ==",
+      "license": "MIT",
+      "dependencies": {
+        "is-number": "^4.0.0"
+      },
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/left-pad": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==",
+      "deprecated": "use String.prototype.padStart()",
+      "license": "WTFPL"
+    }
+  }
+}
+""",
+    "major-new": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "is-odd": "^3.0.1",
+        "left-pad": "1.3.0"
+      }
+    },
+    "node_modules/is-number": {
+      "version": "6.0.0",
+      "resolved": "https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz",
+      "integrity": "sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/is-odd": {
+      "version": "3.0.1",
+      "resolved": "https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz",
+      "integrity": "sha512-CQpnWPrDwmP1+SMHXZhtLtJv90yiyVfluGsX5iNCVkrhQtU3TQHsUWPG9wkdk9Lgd5yNpAg9jQEo90CBaXgWMA==",
+      "license": "MIT",
+      "dependencies": {
+        "is-number": "^6.0.0"
+      },
+      "engines": {
+        "node": ">=4"
+      }
+    },
+    "node_modules/left-pad": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==",
+      "deprecated": "use String.prototype.padStart()",
+      "license": "WTFPL"
+    }
+  }
+}
+""",
+    "transitive-old": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "debug": "^4.1.1"
+      }
+    },
+    "node_modules/debug": {
+      "version": "4.4.3",
+      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
+      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+      "license": "MIT",
+      "dependencies": {
+        "ms": "^2.1.3"
+      },
+      "engines": {
+        "node": ">=6.0"
+      },
+      "peerDependenciesMeta": {
+        "supports-color": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/ms": {
+      "version": "2.1.1",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.1.tgz",
+      "integrity": "sha512-tgp+dl5cGk28utYktBsrFqA7HKgrhgPsg6Z/EfhWI4gl1Hwq8B/GmY/0oXZ6nF8hDVesS/FpnYaD/kOWhYQvyg==",
+      "license": "MIT"
+    }
+  }
+}
+""",
+    "nested-old": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "debug": "^4.1.1",
+        "ms": "2.0.0"
+      }
+    },
+    "node_modules/debug": {
+      "version": "4.4.3",
+      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
+      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+      "license": "MIT",
+      "dependencies": {
+        "ms": "^2.1.3"
+      },
+      "engines": {
+        "node": ">=6.0"
+      },
+      "peerDependenciesMeta": {
+        "supports-color": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/debug/node_modules/ms": {
+      "version": "2.1.1",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.1.tgz",
+      "integrity": "sha512-tgp+dl5cGk28utYktBsrFqA7HKgrhgPsg6Z/EfhWI4gl1Hwq8B/GmY/0oXZ6nF8hDVesS/FpnYaD/kOWhYQvyg==",
+      "license": "MIT"
+    },
+    "node_modules/ms": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.0.0.tgz",
+      "integrity": "sha512-Tpp60P6IUJDTuOq/5Z8cdskzJujfwqfOTkrwIwj7IRISpnkJnT6SyJ4PCPnGMoFjC9ddhal5KVIYtAt97ix05A==",
+      "license": "MIT"
+    }
+  }
+}
+""",
+    "nested-new": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "debug": "^4.1.1",
+        "ms": "2.0.0"
+      }
+    },
+    "node_modules/debug": {
+      "version": "4.4.3",
+      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
+      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+      "license": "MIT",
+      "dependencies": {
+        "ms": "^2.1.3"
+      },
+      "engines": {
+        "node": ">=6.0"
+      },
+      "peerDependenciesMeta": {
+        "supports-color": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/debug/node_modules/ms": {
+      "version": "2.1.3",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+      "license": "MIT"
+    },
+    "node_modules/ms": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.0.0.tgz",
+      "integrity": "sha512-Tpp60P6IUJDTuOq/5Z8cdskzJujfwqfOTkrwIwj7IRISpnkJnT6SyJ4PCPnGMoFjC9ddhal5KVIYtAt97ix05A==",
+      "license": "MIT"
+    }
+  }
+}
+""",
+    "peer-old": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "react": "^18.0.0",
+        "use-sync-external-store": "1.2.0"
+      }
+    },
+    "node_modules/js-tokens": {
+      "version": "4.0.0",
+      "resolved": "https://registry.npmjs.org/js-tokens/-/js-tokens-4.0.0.tgz",
+      "integrity": "sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==",
+      "license": "MIT"
+    },
+    "node_modules/loose-envify": {
+      "version": "1.4.0",
+      "resolved": "https://registry.npmjs.org/loose-envify/-/loose-envify-1.4.0.tgz",
+      "integrity": "sha512-lyuxPGr/Wfhrlem2CL/UcnUc1zcqKAImBDzukY7Y5F/yQiNdko6+fRLevlw1HgMySw7f611UIY408EtxRSoK3Q==",
+      "license": "MIT",
+      "dependencies": {
+        "js-tokens": "^3.0.0 || ^4.0.0"
+      },
+      "bin": {
+        "loose-envify": "cli.js"
+      }
+    },
+    "node_modules/react": {
+      "version": "18.3.1",
+      "resolved": "https://registry.npmjs.org/react/-/react-18.3.1.tgz",
+      "integrity": "sha512-wS+hAgJShR0KhEvPJArfuPVN1+Hz1t0Y6n5jLrGQbkb4urgPE/0Rve+1kMB1v/oWgHgm4WIcV+i7F2pTVj+2iQ==",
+      "license": "MIT",
+      "dependencies": {
+        "loose-envify": "^1.1.0"
+      },
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/use-sync-external-store": {
+      "version": "1.2.0",
+      "resolved": "https://registry.npmjs.org/use-sync-external-store/-/use-sync-external-store-1.2.0.tgz",
+      "integrity": "sha512-eEgnFxGQ1Ife9bzYs6VLi8/4X6CObHMw9Qr9tPY43iKwsPw8xE8+EFsf/2cFZ5S3esXgpWgtSCtLNS41F+sKPA==",
+      "license": "MIT",
+      "peerDependencies": {
+        "react": "^16.8.0 || ^17.0.0 || ^18.0.0"
+      }
+    }
+  }
+}
+""",
+    "peer-new": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "react": "^18.0.0",
+        "use-sync-external-store": "^1.4.0"
+      }
+    },
+    "node_modules/js-tokens": {
+      "version": "4.0.0",
+      "resolved": "https://registry.npmjs.org/js-tokens/-/js-tokens-4.0.0.tgz",
+      "integrity": "sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==",
+      "license": "MIT"
+    },
+    "node_modules/loose-envify": {
+      "version": "1.4.0",
+      "resolved": "https://registry.npmjs.org/loose-envify/-/loose-envify-1.4.0.tgz",
+      "integrity": "sha512-lyuxPGr/Wfhrlem2CL/UcnUc1zcqKAImBDzukY7Y5F/yQiNdko6+fRLevlw1HgMySw7f611UIY408EtxRSoK3Q==",
+      "license": "MIT",
+      "dependencies": {
+        "js-tokens": "^3.0.0 || ^4.0.0"
+      },
+      "bin": {
+        "loose-envify": "cli.js"
+      }
+    },
+    "node_modules/react": {
+      "version": "18.3.1",
+      "resolved": "https://registry.npmjs.org/react/-/react-18.3.1.tgz",
+      "integrity": "sha512-wS+hAgJShR0KhEvPJArfuPVN1+Hz1t0Y6n5jLrGQbkb4urgPE/0Rve+1kMB1v/oWgHgm4WIcV+i7F2pTVj+2iQ==",
+      "license": "MIT",
+      "dependencies": {
+        "loose-envify": "^1.1.0"
+      },
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/use-sync-external-store": {
+      "version": "1.7.0",
+      "resolved": "https://registry.npmjs.org/use-sync-external-store/-/use-sync-external-store-1.7.0.tgz",
+      "integrity": "sha512-6L+EeigHMQhdaIPNIFUKwfWJSwWFQ8gJbJ2DLOs5sDIegTwR9fRxvnM3uciHKjIZhFz+KAv2emhWMRvDmMcY8A==",
+      "license": "MIT",
+      "peerDependencies": {
+        "react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"
+      }
+    }
+  }
+}
+""",
+    "transitive-new": """{
+  "name": "probe",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "probe",
+      "version": "1.0.0",
+      "dependencies": {
+        "debug": "^4.1.1"
+      }
+    },
+    "node_modules/debug": {
+      "version": "4.4.3",
+      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
+      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+      "license": "MIT",
+      "dependencies": {
+        "ms": "^2.1.3"
+      },
+      "engines": {
+        "node": ">=6.0"
+      },
+      "peerDependenciesMeta": {
+        "supports-color": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/ms": {
+      "version": "2.1.3",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+      "license": "MIT"
+    }
+  }
+}
+""",
+}
+
+
+class RealNpmLockfileTest(unittest.TestCase):
+    """npm_lock_bump_ok on lockfiles that npm install --package-lock-only wrote (NPM_LOCKS): minor (ms 2.0.0 to 2.1.3, root range changes), major (is-odd 2 to 3: its
+    dependency range and engines change, and so does the package it needs) and transitive (ms 2.1.1 to 2.1.3 under
+    debug, nothing else changes)."""
+
+    NOT_RANGES = ("git+https://example.com/x.git", "github:user/x", "file:../x", "link:../x", "https://example.com/x.tgz",
+                  "npm:other@^1.0.0", "workspace:*", "latest", "next")
+
+    @staticmethod
+    def text(fixture):
+        return NPM_LOCKS[fixture]
+
+    def pair(self, name):
+        return [json.loads(self.text(f"{name}-{side}")) for side in ("old", "new")]
+
+    def ok(self, old, new):
+        return cft.npm_lock_bump_ok(json.dumps(old), json.dumps(new))
+
+    def refused(self, name, mutate):
+        old, new = self.pair(name)
+        self.assertTrue(self.ok(old, new), name)
+        mutate(new["packages"])
+        self.assertFalse(self.ok(old, new))
+
+    def test_a_minor_bump_is_a_bump(self):
+        self.assertTrue(self.ok(*self.pair("minor")))
+
+    def test_a_major_bump_is_a_bump(self):
+        self.assertTrue(self.ok(*self.pair("major")))
+
+    def test_a_transitive_bump_is_a_bump(self):
+        self.assertTrue(self.ok(*self.pair("transitive")))
+
+    def test_the_fixtures_change_what_the_tests_say_they_change(self):
+        for name, moved in (("minor", {"", "node_modules/ms"}), ("major", {"", "node_modules/is-odd", "node_modules/is-number"}),
+                            ("transitive", {"node_modules/ms"})):
+            old, new = self.pair(name)
+            self.assertEqual({k for k in old["packages"] if old["packages"][k] != new["packages"][k]}, moved, name)
+        old, new = self.pair("major")
+        self.assertNotEqual(old["packages"]["node_modules/is-odd"]["engines"], new["packages"]["node_modules/is-odd"]["engines"])
+
+    def test_a_range_that_is_not_a_semver_range_must_stay_as_it_is(self):
+        for value in self.NOT_RANGES:
+            with self.subTest(value):
+                self.refused("minor", lambda p: p[""]["dependencies"].update(ms=value))
+                self.refused("major", lambda p: p["node_modules/is-odd"]["dependencies"].update({"is-number": value}))
+                old, new = self.pair("minor")
+                old["packages"][""]["dependencies"]["ms"] = value
+                self.assertFalse(self.ok(old, new))
+
+    def test_a_dependency_name_that_is_added_or_removed_is_refused(self):
+        self.refused("minor", lambda p: p[""]["dependencies"].update(extra="^1.0.0"))
+        self.refused("minor", lambda p: p[""]["dependencies"].pop("left-pad"))
+        self.refused("minor", lambda p: p[""].update(devDependencies={"extra": "^1.0.0"}))
+        self.refused("major", lambda p: p["node_modules/is-odd"]["dependencies"].update(extra="^1.0.0"))
+        self.refused("major", lambda p: p["node_modules/is-odd"]["dependencies"].update({"left-pad": "^1.0.0"}))
+        self.refused("major", lambda p: p["node_modules/is-odd"].update(peerDependencies={"extra": "^1.0.0"}))
+        self.refused("major", lambda p: p["node_modules/left-pad"].update(dependencies={"is-number": "^6.0.0"}))
+
+    def test_a_root_change_for_a_package_that_does_not_move_is_refused(self):
+        self.refused("minor", lambda p: p[""]["dependencies"].update({"left-pad": "^1.3.1"}))
+        self.refused("major", lambda p: p[""]["dependencies"].update({"left-pad": "~1.3.0"}))
+        self.refused("minor", lambda p: p[""].update(name="other"))
+
+    def test_a_package_that_does_not_move_keeps_its_ranges_and_engines(self):
+        self.refused("major", lambda p: p["node_modules/left-pad"].update(engines={"node": ">=4"}))
+        self.refused("transitive", lambda p: p["node_modules/debug"]["dependencies"].update(ms="^2.1.2"))
+
+    def test_engines_of_a_package_that_moves_stay_semver_ranges(self):
+        self.refused("major", lambda p: p["node_modules/is-odd"]["engines"].update(node="latest"))
+        self.refused("major", lambda p: p["node_modules/is-odd"]["engines"].update(npm=">=1"))
+        old, new = self.pair("major")
+        new["packages"]["node_modules/is-odd"]["engines"]["node"] = "^12.20.0 || ^14.13.1 || >=16.0.0"
+        self.assertTrue(self.ok(old, new))
+
+    def test_the_other_checks_still_hold(self):
+        self.refused("major", lambda p: p["node_modules/is-odd"].update(hasInstallScript=True))
+        self.refused("major", lambda p: p["node_modules/is-odd"].update(license="GPL-3.0"))
+        self.refused("major", lambda p: p["node_modules/is-odd"].update(resolved="https://example.com/is-odd-3.0.1.tgz"))
+        self.refused("minor", lambda p: p.update({"node_modules/extra": {"version": "1.0.0"}}))
+
+    def test_a_nested_copy_that_moves_is_a_bump_and_changes_nothing_at_the_top(self):
+        old, new = self.pair("nested")
+        self.assertEqual({k for k in old["packages"] if old["packages"][k] != new["packages"][k]}, {"node_modules/debug/node_modules/ms"})
+        self.assertTrue(self.ok(old, new))
+
+    def test_a_root_range_cannot_change_when_only_a_nested_copy_moves(self):
+        self.refused("nested", lambda p: p[""]["dependencies"].update(ms="^2.0.0"))
+        self.refused("nested", lambda p: p[""]["dependencies"].update(ms=">=0"))
+        self.refused("nested", lambda p: p["node_modules/debug"]["dependencies"].update(ms="^2.0.0"))
+        self.refused("nested", lambda p: p["node_modules/debug"].update(peerDependencies={"ms": "^2.0.0"}))
+        self.refused("nested", lambda p: p["node_modules/ms"]["engines"].update(node=">=1") if "engines" in p["node_modules/ms"] else p["node_modules/ms"].update(engines={"node": ">=1"}))
+
+    def test_a_name_that_is_added_must_resolve_to_a_package_that_moves(self):
+        old, new = self.pair("major")
+        old["packages"]["node_modules/is-odd"]["dependencies"].pop("is-number")
+        self.assertTrue(self.ok(old, new))
+        old, new = self.pair("major")
+        old["packages"]["node_modules/is-odd"]["dependencies"]["left-pad"] = "^1.0.0"
+        self.assertFalse(self.ok(old, new))
+
+    PEER = "node_modules/use-sync-external-store"
+
+    def test_a_peer_range_with_alternatives_that_changes_in_a_real_bump_is_a_bump(self):
+        old, new = self.pair("peer")
+        self.assertEqual(old["packages"][self.PEER]["peerDependencies"], {"react": "^16.8.0 || ^17.0.0 || ^18.0.0"})
+        self.assertEqual(new["packages"][self.PEER]["peerDependencies"], {"react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"})
+        self.assertTrue(self.ok(old, new))
+
+    def test_every_alternative_of_a_range_must_be_a_semver_range(self):
+        for tail in ("git+https://example.com/x.git", "file:../x", "github:user/x", "latest", "npm:other@^1.0.0", "workspace:*", ""):
+            with self.subTest(tail):
+                value = "^16.8.0 || " + tail
+                self.refused("peer", lambda p: p[self.PEER].update(peerDependencies={"react": value}))
+                self.refused("peer", lambda p: p[""]["dependencies"].update({"use-sync-external-store": "^1.4.0 || " + tail}))
+        self.refused("peer", lambda p: p[self.PEER].update(peerDependencies={"react": "|| ^16.8.0"}))
+
+    def test_alternatives_of_a_range_stay_ranges_for_a_package_that_does_not_move(self):
+        self.refused("peer", lambda p: p["node_modules/react"].update(peerDependencies={"x": "^1 || ^2"}))
+
+    def test_names_resolve_to_the_nearest_copy(self):
+        packages = {"": {}, "node_modules/ms": {}, "node_modules/debug": {}, "node_modules/debug/node_modules/ms": {},
+                    "node_modules/a": {}, "node_modules/a/node_modules/b": {}, "node_modules/@s/c": {}}
+        r = cft.npm_resolve
+        self.assertEqual(r(packages, "", "ms"), "node_modules/ms")
+        self.assertEqual(r(packages, "node_modules/debug", "ms"), "node_modules/debug/node_modules/ms")
+        self.assertEqual(r(packages, "node_modules/debug/node_modules/ms", "ms"), "node_modules/debug/node_modules/ms")
+        self.assertEqual(r(packages, "node_modules/a/node_modules/b", "ms"), "node_modules/ms")
+        self.assertEqual(r(packages, "node_modules/a/node_modules/b", "debug"), "node_modules/debug")
+        self.assertEqual(r(packages, "node_modules/a", "@s/c"), "node_modules/@s/c")
+        self.assertIsNone(r(packages, "node_modules/a", "nothing"))
+
+    def test_a_commit_with_a_real_bump_goes_through_the_dependency_bump_path(self):
+        r = Repo()
+        self.addCleanup(r.close)
+        pkg = '{"name": "probe", "version": "1.0.0", "private": true, "dependencies": {"is-odd": "%s", "left-pad": "1.3.0"}}\n'
+        r.write("pkg/package.json", pkg % "^2.0.0")
+        r.write("pkg/package-lock.json", self.text("major-old"))
+        base = r.commit("base")
+        r.write("pkg/package.json", pkg % "^3.0.1")
+        r.write("pkg/package-lock.json", self.text("major-new"))
+        r.commit("chore(deps): bump is-odd")
+        code, out = r.check("--range", f"{base}..HEAD", "--suite-cmd", "exit 0")
+        self.assertEqual(code, 0, out)
+        self.assertIn("dependency bump: running the full suite", out)
+        self.assertIn("1 refactor-exempt", out)
+
+
+class RangePatternTest(unittest.TestCase):
+    """The patterns that decide whether a value is a semver range (SEMVER_RE for manifests and lockfile ranges,
+    ALT_RANGE_RE for ranges with "||") match in linear time and refuse a value longer than SEMVER_MAX_LEN."""
+
+    LONG = ["1" + "-a" * 28 + "!", "1.2.3" + "-a" * 28 + "!", "1.2.3" + "-a." * 60 + "!", "1" + " " * 200 + "!", "1" + ".1" * 100 + "!",
+            "1 - " * 60 + "!", "1," * 120 + "!", "^" * 200 + "!", "1.2.3+a" * 30 + "!", "1 || " * 45 + "!"]
+    TIMER = (
+        "import importlib.util, json, sys, time\n"
+        "spec = importlib.util.spec_from_file_location('c', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "rx = getattr(m, sys.argv[2]); worst = 0.0\n"
+        "for v in json.load(sys.stdin):\n"
+        "    t = time.perf_counter(); got = rx.fullmatch(v); worst = max(worst, time.perf_counter() - t)\n"
+        "    assert got is None, v\n"
+        "print(worst)\n")
+
+    def worst_time(self, name, values):
+        try:
+            p = subprocess.run([sys.executable, "-c", self.TIMER, SCRIPT, name], input=json.dumps(values), capture_output=True,
+                               text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail(f"{name} was still matching after 10 s: slow matching on long values")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return float(p.stdout)
+
+    def test_long_values_are_matched_in_linear_time(self):
+        for name in ("SEMVER_RE", "ALT_RANGE_RE"):
+            with self.subTest(name):
+                worst = self.worst_time(name, self.LONG)
+                self.assertLess(worst, 1.0, f"{name}: slowest value took {worst:.2f} s")
+
+    def test_a_value_longer_than_the_limit_is_not_a_range(self):
+        at_limit = "1" + " 1" * 127 + "0"
+        self.assertEqual(len(at_limit), cft.SEMVER_MAX_LEN)
+        for rx in (cft.SEMVER_RE, cft.ALT_RANGE_RE):
+            self.assertTrue(rx.fullmatch(at_limit))
+            self.assertIsNone(rx.fullmatch(at_limit + " 1"))
+            self.assertIsNone(rx.fullmatch("^1.2.3 " * 60))
+            self.assertIsNone(rx.fullmatch(None))
+        self.assertIsNone(cft.ALT_RANGE_RE.fullmatch("1 || " + at_limit))
+
+    def test_ranges_that_were_ranges_still_are(self):
+        for v in ("1.2.3", "^1.2.0", "~1.2", ">=2 <3", "1.x", "*", "x", "v1.2.3", "1.2.3 - 2.0.0", "1.2.3-beta.1+build.5", ">= 1.2.3",
+                  ">=1.2.3,<2", "^1.2.3 ~2", "=1", "1.2.x", "1.*.*", "1.2.3-rc.1"):
+            self.assertTrue(cft.SEMVER_RE.fullmatch(v), v)
+        for v in ("^16 || ^17", "^16.8.0 || ^17.0.0 || >=18", "1 || 2"):
+            self.assertTrue(cft.ALT_RANGE_RE.fullmatch(v), v)
+            self.assertIsNone(cft.SEMVER_RE.fullmatch(v), v)
+
+    def test_a_pre_release_name_after_a_partial_version_is_not_a_range(self):
+        for v in ("1-evil", "1-git+ssh", "1.2-beta", "1.2.3-", "1.2.3-a b", "1..2", "1.2.3.4", "1.2.3 -", "- 1", ""):
+            self.assertIsNone(cft.SEMVER_RE.fullmatch(v), v)
+            self.assertIsNone(cft.ALT_RANGE_RE.fullmatch(v), v)
 
 
 class SuiteCmdTest(unittest.TestCase):
@@ -1758,6 +2840,396 @@ class VitestRepoTest(unittest.TestCase):
         code, out = self.r.check("--range", f"{self.base}..HEAD")
         self.assertEqual(code, 1, out)
         self.assertIn("already pass on the parent", out)
+
+
+class DependabotBumpTest(unittest.TestCase):
+    """A commit by dependabot[bot] that changes only dependency versions in a manifest and/or a lockfile (Cargo.toml,
+    Cargo.lock, package.json, package-lock.json), whatever the lockfile change is, gets the full suite on both sides
+    and is listed as DEPENDABOT EXEMPT. Anything else, or another author, keeps the normal rule."""
+
+    BOT = "49699333+dependabot[bot]@users.noreply.github.com"
+    PKG = DependencyBumpTest.PKG
+    TOML = DependencyBumpTest.TOML
+    NPM_A = DependencyBumpTest.NPM_A
+    NPM_B = DependencyBumpTest.NPM_B
+    CARGO_A = DependencyBumpTest.CARGO_A
+    CARGO_B = DependencyBumpTest.CARGO_B
+    CRATES = 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+    SUITE = "exit 0"
+    # A lockfile change that is more than a move: a crate is added and another one dropped (cargo_lock_bump_ok refuses it).
+    CARGO_ADD = CARGO_B.replace('dependencies = ["serde"]', 'dependencies = ["serde", "extra"]') + (
+        '\n[[package]]\nname = "extra"\nversion = "1.0.0"\n' + CRATES + 'checksum = "ccc"\n')
+    CARGO_WITH_GONE = CARGO_A + '\n[[package]]\nname = "gone"\nversion = "1.0.0"\n' + CRATES + 'checksum = "ddd"\n'
+    NPM_ADD = json.loads(json.dumps(NPM_B))
+    NPM_ADD["packages"]["node_modules/left-pad"]["dependencies"] = {"new-pkg": "^1.0.0"}
+    NPM_ADD["packages"]["node_modules/new-pkg"] = {"version": "1.0.0", "resolved": "https://registry.npmjs.org/new-pkg/-/new-pkg-1.0.0.tgz", "integrity": "sha512-n"}
+    TOML_BUMP = TOML.replace("1.0.100", "1.0.200")
+    PKG_BUMP = PKG.replace("^1.0.0", "^1.4.0").replace("~1.2.3", "~1.3.0")
+
+    def setUp(self):
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.r.write("pkg/package.json", self.PKG)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_A) + "\n")
+        self.r.write("crate/Cargo.toml", self.TOML)
+        self.r.write("crate/Cargo.lock", self.CARGO_A)
+        self.r.write("crate/src/lib.rs", "pub fn f() {}\n")
+        self.base = self.r.commit("base")
+
+    def commit_as(self, email, message="build(deps): bump the group", name="dependabot[bot]"):
+        env = dict(ENV, GIT_AUTHOR_EMAIL=email, GIT_AUTHOR_NAME=name)
+        subprocess.run(["git", "add", "-A"], cwd=self.r.dir, env=env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", message], cwd=self.r.dir, env=env, check=True, capture_output=True)
+        return self.r.sh("git", "rev-parse", "HEAD")
+
+    def run_range(self, suite=None, *extra):
+        return self.r.check("--range", f"{self.base}..HEAD", "--suite-cmd", suite or self.SUITE, *extra)
+
+    def assert_exempt(self, out, sha, subject="build(deps): bump the group"):
+        self.assertIn("dependabot bump: running the full suite", out)
+        self.assertIn("DEPENDABOT EXEMPT: no test required", out)
+        self.assertIn("1 dependabot-exempt", out)
+        self.assertNotIn("REFACTOR EXEMPT", out)
+        self.assertEqual(out.splitlines()[-1], f"DEPENDABOT EXEMPT {sha} {subject} -- the suite passes on the parent and on the commit")
+
+    def assert_needs_a_test(self, out, code):
+        self.assertEqual(code, 1, out)
+        self.assertTrue("adds or changes no test" in out or "already pass on the parent" in out, out)
+        self.assertNotIn("DEPENDABOT EXEMPT", out)
+
+    # ---- the author
+
+    def test_author_must_be_exactly_the_dependabot_address(self):
+        self.assertEqual(cft.DEPENDABOT_EMAIL, self.BOT)
+        ok = cft.dependabot_author
+        self.assertTrue(ok((self.BOT,)))
+        self.assertTrue(ok((self.BOT, self.BOT)))
+        self.assertFalse(ok(()))
+        for email in ("t@example.com", "dependabot[bot]@users.noreply.github.com", "49699333+dependabot[bot]@users.noreply.github.com.example.org",
+                      "49699333+Dependabot[bot]@users.noreply.github.com", "49699334+dependabot[bot]@users.noreply.github.com",
+                      "x49699333+dependabot[bot]@users.noreply.github.com", "49699333+dependabot[bot]@users.noreply.github.com ",
+                      "49699333+dependabot[bot]@users.noreply.github.com\n", "support@github.com", ""):
+            with self.subTest(email):
+                self.assertFalse(ok((email,)))
+        self.assertFalse(ok((self.BOT, "t@example.com")))
+
+    def test_the_name_alone_does_not_count_but_the_address_does(self):
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        self.commit_as("t@example.com", name="dependabot[bot]")
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+
+    # ---- cargo: exempt
+
+    def test_a_cargo_bump_that_adds_a_crate_is_exempt(self):
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_a_cargo_bump_that_adds_and_drops_crates_is_exempt(self):
+        self.r.write("crate/Cargo.lock", self.CARGO_WITH_GONE)
+        self.base = self.r.commit("base with a crate")
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_other_dependency_tables_are_exempt(self):
+        for label, old, new in (
+                ("dev-dependencies", 'tempfile = "3.1"', 'tempfile = "3.9"'),
+                ("a table dependency", 'tokio = { version = "1.2", features = ["rt"] }', 'tokio = { version = "1.9", features = ["rt"] }'),
+                ("build-dependencies", "[dev-dependencies]", '[build-dependencies]\ncc = "1.0"\n\n[dev-dependencies]'),
+                ("a target table", None, None)):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                if label == "build-dependencies":
+                    self.r.write("crate/Cargo.toml", self.TOML.replace(old, new))
+                    self.base2 = self.r.commit("add cc")
+                    base = self.base2
+                    self.r.write("crate/Cargo.toml", self.TOML.replace(old, new).replace('cc = "1.0"', 'cc = "1.1"'))
+                elif label == "a target table":
+                    text = self.TOML + "\n[target.'cfg(unix)'.dependencies]\nnix = { version = \"0.28\", default-features = false }\n"
+                    self.r.write("crate/Cargo.toml", text)
+                    base = self.r.commit("add nix")
+                    self.r.write("crate/Cargo.toml", text.replace('"0.28"', '"0.32"'))
+                else:
+                    base = self.base
+                    self.r.write("crate/Cargo.toml", self.TOML.replace(old, new))
+                self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+                sha = self.commit_as(self.BOT)
+                code, out = self.r.check("--range", f"{base}..HEAD", "--suite-cmd", self.SUITE)
+                self.assertEqual(code, 0, out)
+                self.assert_exempt(out, sha)
+
+    def test_a_lockfile_only_cargo_commit_is_exempt(self):
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    # ---- cargo: not exempt
+
+    def test_the_same_cargo_change_by_another_author_needs_a_test(self):
+        for email in ("t@example.com", "dependabot[bot]@users.noreply.github.com", "49699333+Dependabot[bot]@users.noreply.github.com",
+                      "49699333+dependabot[bot]@users.noreply.github.com.example.org"):
+            with self.subTest(email):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+                self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+                self.commit_as(email)
+                code, out = self.run_range()
+                self.assert_needs_a_test(out, code)
+
+    def assert_cargo_change_needs_a_test(self, toml=None, lock=None, extra=None, message="build(deps): bump the group"):
+        self.r.write("crate/Cargo.toml", toml if toml is not None else self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", lock if lock is not None else self.CARGO_ADD)
+        for path, text in (extra or {}).items():
+            self.r.write(path, text)
+        self.commit_as(self.BOT, message)
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+
+    def test_cargo_changes_that_are_more_than_a_version_need_a_test(self):
+        for label, toml in (
+                ("a feature", self.TOML_BUMP.replace('["rt"]', '["rt", "fs"]')),
+                ("a new dependency", self.TOML_BUMP.replace('tempfile = "3.1"', 'tempfile = "3.1"\nextra = "1.0"')),
+                ("a removed dependency", self.TOML_BUMP.replace('tempfile = "3.1"\n', "")),
+                ("the package version", self.TOML_BUMP.replace('version = "0.1.0"', 'version = "0.2.0"')),
+                ("a path source", self.TOML_BUMP.replace('serde = "1.0.200"', 'serde = { path = "../serde" }')),
+                ("a git source", self.TOML_BUMP.replace('serde = "1.0.200"', 'serde = { git = "https://example.com/serde.git" }')),
+                ("a version turned into a table with a feature", self.TOML_BUMP.replace('serde = "1.0.200"', 'serde = { version = "1.0.200", features = ["derive"] }')),
+                ("a features table", self.TOML_BUMP + '\n[features]\ndefault = []\n'),
+                ("a profile", self.TOML_BUMP + '\n[profile.release]\nopt-level = 3\n'),
+                ("the edition", self.TOML_BUMP.replace('edition = "2021"', 'edition = "2024"')),
+                ("a build script", self.TOML_BUMP.replace('edition = "2021"', 'edition = "2021"\nbuild = "build.rs"')),
+                ("an unreadable manifest", "[package\n")):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.assert_cargo_change_needs_a_test(toml=toml)
+
+    def test_a_cargo_change_with_any_other_file_needs_a_test(self):
+        for label, extra in (("a source file", {"crate/src/lib.rs": "pub fn f() { }\n"}),
+                             ("a build script", {"crate/build.rs": "fn main() {}\n"}),
+                             ("a workflow", {".github/workflows/ci.yml": "name: x\n"}),
+                             ("a test file", {"scripts/tests/t.sh": "exit 0\n"}),
+                             ("a markdown file", {"CHANGELOG.md": "# x\n"})):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.assert_cargo_change_needs_a_test(extra=extra)
+
+    def test_a_cargo_file_that_is_added_deleted_or_unreadable_needs_a_test(self):
+        self.r.write("crate2/Cargo.toml", self.TOML)
+        self.assert_cargo_change_needs_a_test(extra={})
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        os.remove(os.path.join(self.r.dir, "crate", "Cargo.lock"))
+        self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.assert_cargo_change_needs_a_test(lock="version = 3\n[[package\n")
+
+    def test_a_trailer_or_a_named_commit_is_not_exempt(self):
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        sha = self.commit_as(self.BOT, "build(deps): bump the group\n\nFixes-Test: whatever")
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        sha = self.commit_as(self.BOT)
+        code, out = self.r.check("--commit", sha, "--suite-cmd", self.SUITE)
+        self.assert_needs_a_test(out, code)
+
+    def test_a_failing_suite_refuses_the_exemption(self):
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        self.commit_as(self.BOT)
+        code, out = self.run_range("exit 1")
+        self.assert_needs_a_test(out, code)
+        self.assertIn("refactor exemption refused: the suite did not pass", out)
+
+    def test_a_test_file_in_the_commit_refuses_the_exemption(self):
+        self.assert_cargo_change_needs_a_test(extra={"scripts/tests/t_new.sh": "exit 0\n"})
+
+    # ---- npm: exempt
+
+    def test_an_npm_bump_that_adds_a_package_is_exempt(self):
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_ADD) + "\n")
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_an_npm_bump_that_rewrites_dependency_lists_is_exempt(self):
+        lock = json.loads(json.dumps(self.NPM_ADD))
+        lock["packages"][""]["dependencies"] = {"left-pad": "^1.4.0", "extra": "^2.0.0"}
+        lock["packages"]["node_modules/left-pad"]["peerDependencies"] = {"other": ">=1"}
+        self.r.write("pkg/package.json", self.PKG_BUMP.replace('"vitest": "~1.3.0"', '"vitest": "~1.3.0", "extra-dev": "^1.0.0"'))
+        self.base_before = self.base
+        # a new name in package.json is refused (see the tests below); here only versions move in the manifest
+        self.r.sh("git", "checkout", "-q", "--", "pkg/package.json")
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(lock) + "\n")
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_a_lockfile_only_npm_commit_is_exempt(self):
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_ADD) + "\n")
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_an_npm_and_a_cargo_bump_together_are_exempt(self):
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_ADD) + "\n")
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_a_dependabot_bump_the_stricter_rule_takes_stays_a_refactor_exempt_bump(self):
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_B) + "\n")
+        sha = self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("dependency bump: running the full suite", out)
+        self.assertIn("1 refactor-exempt", out)
+        self.assertNotIn("DEPENDABOT EXEMPT", out)
+        self.assertEqual(out.splitlines()[-1], f"REFACTOR EXEMPT {sha} build(deps): bump the group -- the suite passes on the parent and on the commit")
+
+    def test_the_same_bump_by_a_person_keeps_the_stricter_rule(self):
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_B) + "\n")
+        self.commit_as("t@example.com", name="t")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refactor-exempt", out)
+        self.assertNotIn("dependabot", out)
+
+    # ---- npm: not exempt
+
+    def assert_npm_change_needs_a_test(self, pkg=None, lock=None, extra=None, email=None, message="build(deps): bump the group"):
+        self.r.write("pkg/package.json", pkg if pkg is not None else self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(lock if lock is not None else self.NPM_ADD) + "\n")
+        for path, text in (extra or {}).items():
+            self.r.write(path, text)
+        self.commit_as(email or self.BOT, message)
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+
+    def test_npm_changes_that_are_more_than_a_version_need_a_test(self):
+        for label, pkg in (
+                ("a script", self.PKG_BUMP.replace('"vitest"}', '"vitest run --coverage"}')),
+                ("a new dependency name", self.PKG_BUMP.replace('"left-pad": "^1.4.0"', '"left-pad": "^1.4.0", "extra": "^1.0.0"')),
+                ("a removed dependency name", self.PKG_BUMP.replace('"left-pad": "^1.4.0"', "")),
+                ("a git source", self.PKG_BUMP.replace('"^1.4.0"', '"git+https://example.com/x.git"')),
+                ("an alias", self.PKG_BUMP.replace('"^1.4.0"', '"npm:other@^1.0.0"')),
+                ("a range with alternatives", self.PKG_BUMP.replace('"^1.4.0"', '"^1.0.0 || >=0"')),
+                ("the package version", self.PKG_BUMP.replace('"version": "1.0.0"', '"version": "1.0.1"')),
+                ("the package name", self.PKG_BUMP.replace('"name": "pkg"', '"name": "other"')),
+                ("a new top-level field", self.PKG_BUMP.replace('"scripts"', '"overrides": {"left-pad": "^1.0.0"}, "scripts"')),
+                ("a section moved", self.PKG_BUMP.replace('"devDependencies": {"vitest": "~1.3.0"}', '"optionalDependencies": {"vitest": "~1.3.0"}')),
+                ("an unreadable manifest", "{")):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.assert_npm_change_needs_a_test(pkg=pkg)
+
+    def test_the_same_npm_change_by_another_author_needs_a_test(self):
+        for email in ("t@example.com", "dependabot[bot]@users.noreply.github.com", "49699333+DEPENDABOT[bot]@users.noreply.github.com",
+                      "49699333+dependabot[bot]@users.noreply.github.com.example.org", "paulovitorjp@users.noreply.github.com"):
+            with self.subTest(email):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.assert_npm_change_needs_a_test(email=email)
+
+    def test_an_npm_change_with_any_other_file_needs_a_test(self):
+        for label, extra in (("a source file", {"pkg/src/index.ts": "export const a = 1;\n"}),
+                             ("a config file", {"pkg/vite.config.ts": "export default {};\n"}),
+                             ("a workflow", {".github/workflows/ci.yml": "name: x\n"}),
+                             ("a script", {"scripts/tool.py": "print(1)\n"}),
+                             ("an npmrc", {"pkg/.npmrc": "ignore-scripts=false\n"})):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.assert_npm_change_needs_a_test(extra=extra)
+
+    def test_an_unreadable_npm_lockfile_needs_a_test(self):
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", "{ not json\n")
+        self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+
+    def test_a_deleted_or_added_npm_file_needs_a_test(self):
+        os.remove(os.path.join(self.r.dir, "pkg", "package-lock.json"))
+        self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.r.write("pkg2/package.json", self.PKG)
+        self.r.write("pkg2/package-lock.json", json.dumps(self.NPM_A) + "\n")
+        self.commit_as(self.BOT)
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+
+    # ---- pull requests
+
+    def pull_request(self, *args):
+        return self.r.check("--base-ref", "main", "--head", "HEAD", "--pr-title", "build(deps): bump the group", "--suite-cmd", self.SUITE, *args)
+
+    def test_a_pull_request_of_dependabot_commits_is_exempt_as_a_whole(self):
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        self.commit_as(self.BOT, "build(deps): bump serde")
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_ADD) + "\n")
+        self.commit_as(self.BOT, "build(deps): bump left-pad")
+        code, out = self.pull_request()
+        self.assertEqual(code, 0, out)
+        self.assertIn("3 dependabot-exempt", out)
+        self.assertEqual(out.count("DEPENDABOT EXEMPT: no test required"), 3)
+        self.assertIn("== pull request", out)
+
+    def test_a_pull_request_with_a_commit_by_another_author_is_not_exempt_as_a_whole(self):
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        self.commit_as(self.BOT, "build(deps): bump serde")
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD.replace('"ccc"', '"eee"') + '\n[[package]]\nname = "more"\nversion = "1.0.0"\n' + self.CRATES)
+        self.commit_as("t@example.com", "build(deps): keep a crate", name="t")
+        code, out = self.pull_request()
+        self.assertEqual(code, 1, out)
+        first, _, rest = out.partition("== pull request")
+        self.assertIn("DEPENDABOT EXEMPT: no test required", first)
+        self.assertNotIn("DEPENDABOT EXEMPT: no test required", rest)
+        self.assertIn("adds or changes no test", rest)
+
+    # ---- the pure parts
+
+    def test_manifest_versions_only(self):
+        f = cft.manifest_versions_only
+        self.assertTrue(f("Cargo.toml", self.TOML, self.TOML_BUMP))
+        self.assertTrue(f("package.json", self.PKG, self.PKG_BUMP))
+        self.assertFalse(f("Cargo.toml", self.TOML, self.TOML.replace('version = "0.1.0"', 'version = "0.1.1"')))
+        self.assertFalse(f("package.json", self.PKG, self.PKG.replace('"version": "1.0.0"', '"version": "1.0.1"')))
+        self.assertFalse(f("Cargo.toml", self.TOML, "["))
+        self.assertFalse(f("package.json", self.PKG, "[]"))
+        self.assertFalse(f("package.json", "[]", "[]"))
 
 
 if __name__ == "__main__":
