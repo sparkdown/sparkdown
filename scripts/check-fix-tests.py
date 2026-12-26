@@ -341,6 +341,110 @@ def is_dependency_bump(repo, unit):
     return True
 
 
+# A commit by dependabot[bot] that changes only dependency versions in a manifest and/or a lockfile (Cargo.toml,
+# Cargo.lock, package.json, package-lock.json). Its lockfile change may be any change, so a bump that adds or drops a
+# crate or a package is covered too. It still runs the full suite (refactor_exempt) and is listed as DEPENDABOT EXEMPT.
+DEPENDABOT_EMAIL = "49699333+dependabot[bot]@users.noreply.github.com"
+DEPENDABOT_KIND = "dependabot bump"
+DEPENDABOT_LOCKFILES = DEP_LOCKFILES
+DEPENDABOT_MANIFESTS = DEP_MANIFESTS
+
+
+def dependabot_author(emails):
+    """True when there is at least one author email and every one is exactly the dependabot[bot] address. The
+    comparison is exact (no case folding, no trimming, no name): a lookalike address does not match."""
+    return bool(emails) and all(e == DEPENDABOT_EMAIL for e in emails)
+
+
+def blank_cargo_versions(doc):
+    """doc with the version of every dependency in [dependencies], [dev-dependencies], [build-dependencies], their
+    [target.<cfg>.*] forms and [workspace.dependencies] blanked ('*'). The package version is not blanked, and a
+    value that is not a version requirement (a git URL, a path) is kept as it is."""
+    def blank(value):
+        return "*" if isinstance(value, str) and SEMVER_RE.fullmatch(value) else value
+
+    def tables(d):
+        for k in CARGO_DEP_TABLES:
+            t = d.get(k)
+            if isinstance(t, dict):
+                for n, v in list(t.items()):
+                    if isinstance(v, dict):
+                        if "version" in v:
+                            v["version"] = blank(v["version"])
+                    else:
+                        t[n] = blank(v)
+
+    tables(doc)
+    for t in (doc.get("target") or {}).values():
+        if isinstance(t, dict):
+            tables(t)
+    ws = doc.get("workspace")
+    if isinstance(ws, dict):
+        tables(ws)
+    return doc
+
+
+def blank_npm_versions(doc):
+    """doc with the range of every dependency in the dependency tables of a package.json blanked ('*'). The package
+    version, scripts, engines and everything else are kept as they are."""
+    for k in NPM_DEP_TABLES:
+        t = doc.get(k)
+        if isinstance(t, dict):
+            doc[k] = {n: ("*" if isinstance(v, str) and SEMVER_RE.fullmatch(v) else v) for n, v in t.items()}
+    return doc
+
+
+def manifest_versions_only(name, old, new):
+    """True when two manifests differ only in the version of dependencies that exist on both sides."""
+    try:
+        if name == "package.json":
+            a, b = json.loads(old), json.loads(new)
+            if not isinstance(a, dict) or not isinstance(b, dict):
+                return False
+            return blank_npm_versions(a) == blank_npm_versions(b)
+        import tomllib
+        return blank_cargo_versions(tomllib.loads(old)) == blank_cargo_versions(tomllib.loads(new))
+    except (ValueError, ImportError):
+        return False
+
+
+def lockfile_readable(name, text):
+    """True when a lockfile parses (any change inside it is accepted)."""
+    try:
+        if name == "package-lock.json":
+            return isinstance(json.loads(text), dict)
+        import tomllib
+        tomllib.loads(text)
+        return True
+    except (ValueError, ImportError):
+        return False
+
+
+def dependabot_bump(repo, unit):
+    """True when the unit is by dependabot[bot] (unit.authors) and every changed path is a modified Cargo.toml or
+    package.json that differs from its parent only in dependency versions, or a modified Cargo.lock or
+    package-lock.json that parses. Any other path, a symlink, a new or deleted file, a trailer-marked fix or a
+    commit named with --commit does not qualify."""
+    if unit.forced or unit.old_rule or not unit.changes or not dependabot_author(unit.authors):
+        return False
+    for c in unit.changes:
+        name = c.path.rsplit("/", 1)[-1]
+        if c.special or has_control_chars(c.path) or c.status != "M":
+            return False
+        if name not in DEPENDABOT_LOCKFILES + DEPENDABOT_MANIFESTS:
+            return False
+        old, new = show(repo, unit.parent, c.path), show(repo, unit.sha, c.path)
+        if old is None or new is None:
+            return False
+        if name in DEPENDABOT_LOCKFILES:
+            if not (lockfile_readable(name, old) and lockfile_readable(name, new)):
+                return False
+        elif not manifest_versions_only(name, old, new):
+            return False
+    return True
+
+
+
 def gate_support_reason(path):
     """Why a path is not covered by the test-only exemption although it may sit among tests: a fixture or helper
     (scripts/tests/fixtures/gate-pass/ holds the recorded answers that check-gate-pass.py is tested against),
@@ -794,10 +898,11 @@ def eval_cargo(output, exit_code, names):
 # ----------------------------------------------------------- the check
 
 class Unit:
-    def __init__(self, label, sha, parent, message, forced=False, changes=None, old_rule=False):
+    def __init__(self, label, sha, parent, message, forced=False, changes=None, old_rule=False, authors=()):
         self.label, self.sha, self.parent, self.message, self.forced = label, sha, parent, message, forced
         self.changes = changes if changes is not None else []
         self.old_rule = old_rule
+        self.authors = tuple(authors)  # author emails of the commit (of every commit of a pull request)
 
 
 class Tests:
@@ -1174,8 +1279,9 @@ def refactor_exempt(runner, unit, say, kind="refactor"):
         say("   refactor exemption refused: the commit removes tests (" + ", ".join(f"{k} {n}" for k, n in gone[:5])
             + (" ..." if len(gone) > 5 else "") + "); the normal rule applies")
         return False
-    say(f"   REFACTOR EXEMPT: no test required for {short(unit.sha)} ({kind}: no test file changed, no test removed; the suite passes on both sides)")
-    gha("warning", f"REFACTOR EXEMPT {short(unit.sha)}")
+    tag = "DEPENDABOT EXEMPT" if kind == DEPENDABOT_KIND else "REFACTOR EXEMPT"
+    say(f"   {tag}: no test required for {short(unit.sha)} ({kind}: no test file changed, no test removed; the suite passes on both sides)")
+    gha("warning", f"{tag} {short(unit.sha)}")
     return True
 
 
@@ -1233,7 +1339,7 @@ def exemption_candidate(repo, unit):
     subject = unit.message.splitlines()[0] if unit.message.strip() else ""
     if unit.forced or unit.old_rule or trailer(unit.message, "Fixes-Test") is not None:
         return False
-    if REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit):
+    if REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit) or dependabot_bump(repo, unit):
         return True
     return (not FIX_SUBJECT_RE.match(subject) and bool(unit.changes) and not test_only_blockers(
         unit.changes, lambda path: rust_file_changes_only_in_test_mods(repo, unit.parent, unit.sha, path)))
@@ -1260,9 +1366,13 @@ def check_unit(runner, unit, say):
         return "optout"
     if not unit.forced and fixes_test is None and not unit.old_rule:
         bump = is_dependency_bump(runner.repo, unit)
-        if (REFACTOR_SUBJECT_RE.match(subject) or bump) and refactor_exempt(
+        refactor_path = bool(REFACTOR_SUBJECT_RE.match(subject) or bump)
+        if refactor_path and refactor_exempt(
                 runner, unit, say, "dependency bump" if bump and not REFACTOR_SUBJECT_RE.match(subject) else "refactor"):
             return "refactor"
+        # A bump by dependabot[bot] that the stricter rule above does not take (it adds or drops a crate or a package).
+        if not refactor_path and dependabot_bump(runner.repo, unit) and refactor_exempt(runner, unit, say, DEPENDABOT_KIND):
+            return "dependabot"
     if not unit.forced and fixes_test is None and not unit.old_rule and not FIX_SUBJECT_RE.match(subject):
         if test_only_exempt(runner, unit, say):
             return "testonly"
@@ -1391,12 +1501,13 @@ def collect_units(repo, args):
                 raise GitError(f"{sha} is a merge or root commit; name a regular commit")
             return
         message = git(repo, "log", "-1", "--format=%B", sha)
+        authors = (git(repo, "log", "-1", "--format=%ae", sha).rstrip("\n"),)
         changes = changed_files(repo, parents[0], sha)
         old_rule = not forced and before_path_rule(repo, sha)
         if not forced and not classify(message, changes, old_rule=old_rule)[0]:
             return
         seen.add(sha)
-        units.append(Unit("commit", sha, parents[0], message, forced, changes, old_rule))
+        units.append(Unit("commit", sha, parents[0], message, forced, changes, old_rule, authors))
 
     base = None
     if args.range:
@@ -1424,7 +1535,8 @@ def collect_units(repo, args):
             if args.pr_body_file and os.path.isfile(args.pr_body_file):
                 with open(args.pr_body_file, encoding="utf-8") as f:
                     body = f.read()
-            units.append(Unit("pull request", head_sha, merge_base, args.pr_title + "\n\n" + body, False, whole, old_pr))
+            pr_authors = [e for e in git(repo, "log", "--no-merges", "--format=%ae", f"{merge_base}..{head_sha}").split("\n") if e]
+            units.append(Unit("pull request", head_sha, merge_base, args.pr_title + "\n\n" + body, False, whole, old_pr, pr_authors))
         considered = len(git(repo, "rev-list", "--no-merges", f"{base}..{head}").split())
     else:
         considered = 0
@@ -1514,7 +1626,7 @@ def main(argv):
     results = []
     for u in units:
         results.append((u, check_unit(runner, u, say)))
-    counts = {k: sum(1 for _, r in results if r == k) for k in ("pass", "fail", "error", "optout", "refactor", "testonly")}
+    counts = {k: sum(1 for _, r in results if r == k) for k in ("pass", "fail", "error", "optout", "refactor", "testonly", "dependabot")}
     for u, r in results:
         if r in ("fail", "error"):
             gha("error", f"fix-test check {r}: {short(u.sha)} {u.message.splitlines()[0] if u.message.strip() else ''}")
@@ -1523,6 +1635,8 @@ def main(argv):
         tail += f", {counts['refactor']} refactor-exempt"
     if counts["testonly"]:
         tail += f", {counts['testonly']} test-only-exempt"
+    if counts["dependabot"]:
+        tail += f", {counts['dependabot']} dependabot-exempt"
     status = 1 if counts["fail"] else (2 if counts["error"] else 0)
     label = ("PASS", "FAIL", "ERROR")[status]
     say(f"RESULT: {label} ({tail})")
@@ -1533,6 +1647,8 @@ def main(argv):
             say(f"NO-TEST OPT-OUT {u.sha} {subject} -- Reason: {classify(u.message, u.changes, u.forced)[3]}")
         elif r == "refactor":
             say(f"REFACTOR EXEMPT {u.sha} {subject} -- the suite passes on the parent and on the commit")
+        elif r == "dependabot":
+            say(f"DEPENDABOT EXEMPT {u.sha} {subject} -- the suite passes on the parent and on the commit")
         elif r == "testonly":
             say(f"TEST-ONLY EXEMPT {u.sha} {subject} -- only test files changed and the suite passes on the commit")
     return status
