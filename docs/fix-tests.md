@@ -141,6 +141,8 @@ parent: there is nothing it could fail on. It is exempt when **both** hold:
    `frontend/` (vitest), or a `.rs` file under `src-tauri/tests/` (cargo test). A test file the
    suite does not run (for example `worker/src/*.test.ts`, `e2e/`, or a `*_test.py` outside
    `scripts/tests/`) is an ordinary change and needs a test that fails on its parent;
+   a modified `.rs` file elsewhere (for example `src-tauri/src/git_write.rs`) counts too when **every
+   changed line in it is inside a test-only module** (see "Rust test modules" below);
    and none of them is something the gate itself uses (next list);
 2. the full suite (the one the refactor exemption runs) passes on the commit;
 3. no test was removed (the same list comparison as the refactor exemption, parent against
@@ -171,6 +173,31 @@ release gate's summary repeats the lines under "fix-tests test-only
 exemptions" (or says `none`), next to the refactor exemptions. Both kinds of line are
 printed at the end of every run, also when the run fails, so the gate summary lists them
 whatever the result.
+
+### Rust test modules
+
+A modified `.rs` file counts as a test file when every changed line is inside a module under
+`#[cfg(...)]` whose condition needs `test`: the same rule that decides which Rust tests a fix
+commit may bring onto its parent (`cfg(test)`, `all(test, ...)`, `any(...)` only when every term
+needs `test`; `any(test, unix)`, `not(test)`, `feature = "test"` and `testing` don't count). The
+lines a module owns run from its `#[cfg]` line to its closing brace, so an added or removed `use`
+inside the module counts. The file is compared with the same file on the parent after taking those
+modules out of both; the two must be identical. So:
+
+- a changed line outside a test module, in the same file, takes the file back to the normal rule
+  (one hunk inside and one outside is not test-only);
+- a change that adds, removes or edits the `#[cfg]` line so that a module starts or stops needing
+  `test`, or that moves a brace so a module grows or shrinks, changes what is outside and is not
+  test-only;
+- a `fix:` commit is never exempt, as before: a commit that fixes code still needs a test that
+  fails on its parent;
+- a new file, a deleted file, a symlink, and the helper paths above are not covered (a new `.rs`
+  file with a test module needs a test, or goes in `src-tauri/tests/`).
+
+Known limits: a `#[test]` fn outside a test module does not count; a module that shares a line with
+other code, whose braces don't match, or that a macro writes is not found, so a file with one goes
+by the normal rule; `#[path]`, `include!` and a `mod x;` whose body is in another file are not
+followed. The scan is one pass over each side of the file (linear).
 
 ### Replacing the suite
 

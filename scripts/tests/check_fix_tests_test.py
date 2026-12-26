@@ -241,6 +241,84 @@ class RustTest(unittest.TestCase):
         self.assertEqual(names, ["new_test", "old_test"])
 
 
+class RustTestModChangeTest(unittest.TestCase):
+    """rust_changes_only_in_test_mods: a modified .rs file counts as test code when every changed line is inside a
+    module under a cfg that needs test (the rule of rust_tests). The code outside the modules must be unchanged."""
+
+    @staticmethod
+    def src(cond="test", prod="1", body="assert_eq!(f(), 1);", extra=""):
+        return ("fn f() -> i32 { %s }\n\n#[cfg(%s)]\nmod tests {\n    use super::*;%s\n\n    #[test]\n"
+                "    fn a() { %s }\n}\n" % (prod, cond, extra, body))
+
+    def test_a_change_inside_a_test_module_counts(self):
+        for cond in ("test", "all(test, unix)", "all(unix, any(test, test))"):
+            self.assertTrue(cft.rust_changes_only_in_test_mods(self.src(cond), self.src(cond, body="assert_eq!(f(), 2);")), cond)
+
+    def test_an_added_or_removed_use_line_inside_a_test_module_counts(self):
+        plain, with_use = self.src(), self.src(extra="\n    use std::fs;")
+        self.assertTrue(cft.rust_changes_only_in_test_mods(plain, with_use))
+        self.assertTrue(cft.rust_changes_only_in_test_mods(with_use, plain))
+
+    def test_a_change_outside_the_module_does_not_count(self):
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), self.src(prod="2")))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), self.src() + "fn g() {}\n"))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), "use std::fs;\n" + self.src()))
+
+    def test_a_hunk_inside_and_a_hunk_outside_do_not_count(self):
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), self.src(prod="2", body="assert_eq!(f(), 2);")))
+
+    def test_modules_that_also_build_outside_tests_do_not_count(self):
+        for cond in ("any(test, unix)", "not(test)", "feature = \"test\"", "all(testing, unix)", "unix"):
+            self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(cond), self.src(cond, body="assert_eq!(f(), 2);")), cond)
+
+    def test_changing_the_cfg_of_a_module_does_not_count(self):
+        old = self.src()
+        for cond in ("not(test)", "any(test, unix)", "unix"):
+            self.assertFalse(cft.rust_changes_only_in_test_mods(old, self.src(cond)), cond)
+            self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(cond), old), cond)
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("#[cfg(test)]\n", "")))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old.replace("#[cfg(test)]\n", ""), old))
+        self.assertTrue(cft.rust_changes_only_in_test_mods(old, self.src("all(test, unix)")))
+
+    def test_moving_a_brace_so_the_module_swallows_code_does_not_count(self):
+        old = self.src() + "fn g() -> i32 { 3 }\n"
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("}\nfn g", "\nfn g", 1).replace("1); }", "1); }\n}", 1)))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("fn a() { assert_eq!(f(), 1); }\n}\n", "fn a() { assert_eq!(f(), 1); }\n")))
+
+    def test_a_module_that_shares_its_line_with_code_is_not_test_code(self):
+        old = "fn f() {} #[cfg(test)] mod t { fn a() {} }\n"
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("fn a() {}", "fn b() {}")))
+
+    def test_braces_in_strings_and_comments_do_not_move_the_module(self):
+        old = self.src(body='let _ = "}{"; // }\n        assert_eq!(f(), 1);')
+        self.assertTrue(cft.rust_changes_only_in_test_mods(old, old.replace("f(), 1", "f(), 2")))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(old, old.replace("1 }", "2 }")))
+
+    def test_files_that_are_new_deleted_or_unchanged_do_not_count(self):
+        self.assertFalse(cft.rust_changes_only_in_test_mods(None, self.src()))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), None))
+        self.assertFalse(cft.rust_changes_only_in_test_mods(self.src(), self.src()))
+
+    def test_it_stays_fast_on_many_modules(self):
+        import time
+        for unit in ("#[cfg(test)]\nmod t {\n}\n", "#[cfg(test)]\nmod t {\n", "#[cfg(all(test, "):
+            src = unit * 20000
+            t0 = time.monotonic()
+            cft.rust_changes_only_in_test_mods(src, src + "x\n")
+            self.assertLess(time.monotonic() - t0, 5, unit)
+
+    def test_the_blocker_list_takes_a_module_only_change_as_a_test_file(self):
+        changes = [cft.Change("src-tauri/src/git_write.rs"), cft.Change("src-tauri/src/other.rs")]
+        got = dict(cft.test_only_blockers(changes, lambda path: path.endswith("git_write.rs")))
+        self.assertEqual(got, {"src-tauri/src/other.rs": "not a test file"})
+        self.assertEqual(dict(cft.test_only_blockers(changes)), {c.path: "not a test file" for c in changes})
+        added = [cft.Change("src-tauri/src/new.rs", "A"), cft.Change("src-tauri/src/gone.rs", "D"),
+                 cft.Change("src-tauri/src/helpers/x.rs"), cft.Change("src-tauri/src/mod.rs")]
+        got = dict(cft.test_only_blockers(added, lambda path: True))
+        self.assertEqual(sorted(got), sorted(c.path for c in added))
+        self.assertEqual(got["src-tauri/src/helpers/x.rs"], "a fixture or helper")
+
+
 class VerdictTest(unittest.TestCase):
     def report(self, failed=0, passed=1, suites=0, results=None):
         return {"numFailedTests": failed, "numPassedTests": passed, "numTotalTests": failed + passed,
@@ -902,6 +980,92 @@ class TestOnlyExemptionTest(unittest.TestCase):
         code, out = self.run_range()
         self.assertEqual(code, 0, out)
         self.assertNotIn("TEST-ONLY", out)
+
+    LIB = "src-tauri/src/lib.rs"
+
+    @staticmethod
+    def rs(cond="test", prod="a + b", body="assert_eq!(add(1, 2), 3);", extra=""):
+        return ("pub fn add(a: i32, b: i32) -> i32 { %s }\n\n#[cfg(%s)]\nmod tests {\n    use super::*;%s\n\n"
+                "    #[test]\n    fn adds() { %s }\n}\n" % (prod, cond, extra, body))
+
+    def rs_commit(self, text, message="test: more cases for add", extra_files=None, base_text=None, path=None):
+        path = path or self.LIB
+        self.r.write(path, base_text if base_text is not None else self.rs())
+        self.r.write("scripts/tests/t_keep.sh", "exit 0\n")
+        base = self.r.commit("base with a Rust file")
+        self.r.write(path, text)
+        for p, t in (extra_files or {}).items():
+            self.r.write(p, t)
+        self.r.commit(message)
+        return self.r.check("--range", f"{base}..HEAD")
+
+    def assert_rs_exempt(self, text, **kw):
+        code, out = self.rs_commit(text, **kw)
+        self.assertEqual(code, 0, out)
+        self.assertIn("test-only: these .rs files change only inside test-only cfg modules: " + kw.get("path", self.LIB), out)
+        self.assertIn("TEST-ONLY EXEMPT: no failing test required", out)
+        self.assertIn("1 test-only-exempt", out)
+
+    def assert_rs_refused(self, text, **kw):
+        code, out = self.rs_commit(text, **kw)
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: " + kw.get("path", self.LIB) + " is not a test file", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+        self.assertNotIn("test-only-exempt", out)
+
+    def test_a_change_only_inside_a_cfg_test_module_is_test_only(self):
+        self.assert_rs_exempt(self.rs(body="assert_eq!(add(2, 2), 4);"))
+
+    def test_a_change_only_inside_a_cfg_all_test_module_is_test_only(self):
+        self.assert_rs_exempt(self.rs("all(test, unix)", body="assert_eq!(add(2, 2), 4);"),
+                              base_text=self.rs("all(test, unix)"))
+
+    def test_an_added_use_line_inside_the_test_module_is_test_only(self):
+        self.assert_rs_exempt(self.rs(extra="\n    use std::fs;"))
+
+    def test_a_removed_use_line_inside_the_test_module_is_test_only(self):
+        self.assert_rs_exempt(self.rs(), base_text=self.rs(extra="\n    use std::fs;"))
+
+    def test_a_change_outside_the_test_module_goes_by_the_normal_rule(self):
+        self.assert_rs_refused(self.rs(prod="b + a"))
+
+    def test_one_hunk_inside_and_one_outside_go_by_the_normal_rule(self):
+        self.assert_rs_refused(self.rs(prod="b + a", body="assert_eq!(add(2, 2), 4);"))
+
+    def test_a_module_under_cfg_any_test_is_not_test_code(self):
+        self.assert_rs_refused(self.rs("any(test, unix)", body="assert_eq!(add(2, 2), 4);"), base_text=self.rs("any(test, unix)"))
+
+    def test_a_module_under_cfg_not_test_is_not_test_code(self):
+        self.assert_rs_refused(self.rs("not(test)", body="assert_eq!(add(2, 2), 4);"), base_text=self.rs("not(test)"))
+
+    def test_changing_the_cfg_of_the_module_goes_by_the_normal_rule(self):
+        self.assert_rs_refused(self.rs("not(test)"))
+
+    def test_a_test_module_change_and_a_source_file_go_by_the_normal_rule(self):
+        code, out = self.rs_commit(self.rs(body="assert_eq!(add(2, 2), 4);"),
+                                   extra_files={"scripts/lib.sh": 'add() { echo $(( $1 + $2 )); } # tidy\n'})
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: scripts/lib.sh is not a test file", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+
+    def test_a_helper_module_file_goes_by_the_normal_rule(self):
+        code, out = self.rs_commit(self.rs(body="assert_eq!(add(2, 2), 4);"), path="src-tauri/src/helpers/lib.rs")
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: src-tauri/src/helpers/lib.rs is a fixture or helper", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
+
+    def test_a_fix_commit_that_changes_only_a_test_module_is_not_exempt(self):
+        code, out = self.rs_commit(self.rs(body="assert_eq!(add(2, 2), 4);"), message="fix: more cases for add")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("TEST-ONLY", out)
+
+    def test_a_new_rust_file_is_not_a_test_file(self):
+        self.r.write("src-tauri/src/more.rs", self.rs())
+        self.r.commit("test: a file with a test module")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertIn("test-only exemption refused: src-tauri/src/more.rs is not a test file", out)
+        self.assertNotIn("TEST-ONLY EXEMPT", out)
 
 
 class PushRangeTest(unittest.TestCase):
