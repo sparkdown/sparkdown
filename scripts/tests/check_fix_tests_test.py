@@ -2468,12 +2468,17 @@ class LockfileBumpTest(DependencyBumpTest):
     def cargo(self, text):
         return text
 
-    def check_lock(self, npm=None, cargo=None):
+    def check_lock(self, npm=None, cargo=None, pull_request=False):
+        if pull_request:
+            self.r.sh("git", "checkout", "-q", "-B", "topic", "main")
         if npm is not None:
             self.r.write("pkg/package-lock.json", npm)
         if cargo is not None:
             self.r.write("crate/Cargo.lock", cargo)
         self.r.commit("chore(deps): refresh lockfile")
+        if pull_request:
+            return self.r.check("--base-ref", "main", "--head", "HEAD", "--pr-title", "chore(deps): refresh lockfile",
+                                "--suite-cmd", self.SUITE)
         return self.run_range()
 
     def assert_bump(self, **kw):
@@ -2482,10 +2487,13 @@ class LockfileBumpTest(DependencyBumpTest):
         self.assert_exempt(out)
 
     def assert_not_bump(self, **kw):
-        code, out = self.check_lock(**kw)
+        # A landed lockfile-only commit is judged like the squash of a pull request. On an open pull request the
+        # commit keeps the author rule, so a change that is not a dependency bump still needs a test.
+        code, out = self.check_lock(pull_request=True, **kw)
         self.assertEqual(code, 1, out)
-        self.assertNotIn("REFACTOR EXEMPT", out)
-        self.assertIn("adds or changes no test", out)
+        first, _, _ = out.partition("== pull request")
+        self.assertNotIn("dependency bump: running the full suite", first)
+        self.assertIn("adds or changes no test", first)
 
     def test_version_resolved_and_integrity_changes_of_existing_packages_are_a_bump(self):
         self.assert_bump(npm=json.dumps(self.NPM_B) + "\n", cargo=self.CARGO_B)
@@ -2845,7 +2853,8 @@ class VitestRepoTest(unittest.TestCase):
 class DependabotBumpTest(unittest.TestCase):
     """A commit by dependabot[bot] that changes only dependency versions in a manifest and/or a lockfile (Cargo.toml,
     Cargo.lock, package.json, package-lock.json), whatever the lockfile change is, gets the full suite on both sides
-    and is listed as DEPENDABOT EXEMPT. Anything else, or another author, keeps the normal rule."""
+    and is listed as DEPENDABOT EXEMPT. On an open pull request, another author keeps the normal rule for that commit.
+    The squash commit that lands gets the same file rule without the author condition."""
 
     BOT = "49699333+dependabot[bot]@users.noreply.github.com"
     PKG = DependencyBumpTest.PKG
@@ -2897,6 +2906,13 @@ class DependabotBumpTest(unittest.TestCase):
         self.assertTrue("adds or changes no test" in out or "already pass on the parent" in out, out)
         self.assertNotIn("DEPENDABOT EXEMPT", out)
 
+    def assert_landed_exempt(self, out, code):
+        self.assertEqual(code, 0, out)
+        self.assertIn("landed dependency bump: running the full suite", out)
+        self.assertIn("REFACTOR EXEMPT: no test required", out)
+        self.assertNotIn("DEPENDABOT EXEMPT", out)
+        self.assertIn("RESULT: PASS", out)
+
     # ---- the author
 
     def test_author_must_be_exactly_the_dependabot_address(self):
@@ -2918,7 +2934,7 @@ class DependabotBumpTest(unittest.TestCase):
         self.r.write("crate/Cargo.lock", self.CARGO_ADD)
         self.commit_as("t@example.com", name="dependabot[bot]")
         code, out = self.run_range()
-        self.assert_needs_a_test(out, code)
+        self.assert_landed_exempt(out, code)
 
     # ---- cargo: exempt
 
@@ -2976,7 +2992,7 @@ class DependabotBumpTest(unittest.TestCase):
 
     # ---- cargo: not exempt
 
-    def test_the_same_cargo_change_by_another_author_needs_a_test(self):
+    def test_the_same_cargo_change_by_another_author_is_exempt_when_it_lands(self):
         for email in ("t@example.com", "dependabot[bot]@users.noreply.github.com", "49699333+Dependabot[bot]@users.noreply.github.com",
                       "49699333+dependabot[bot]@users.noreply.github.com.example.org"):
             with self.subTest(email):
@@ -2985,7 +3001,16 @@ class DependabotBumpTest(unittest.TestCase):
                 self.r.write("crate/Cargo.lock", self.CARGO_ADD)
                 self.commit_as(email)
                 code, out = self.run_range()
-                self.assert_needs_a_test(out, code)
+                self.assert_landed_exempt(out, code)
+
+    def test_the_same_cargo_change_by_another_author_needs_a_test_on_a_pull_request(self):
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        self.commit_as("t@example.com", name="t")
+        code, out = self.pull_request()
+        self.assert_needs_a_test(out, code)
+        self.assertIn("adds or changes no test", out.partition("== pull request")[0])
 
     def assert_cargo_change_needs_a_test(self, toml=None, lock=None, extra=None, message="build(deps): bump the group"):
         self.r.write("crate/Cargo.toml", toml if toml is not None else self.TOML_BUMP)
@@ -3150,12 +3175,25 @@ class DependabotBumpTest(unittest.TestCase):
                 self.r.sh("git", "reset", "-q", "--hard", self.base)
                 self.assert_npm_change_needs_a_test(pkg=pkg)
 
-    def test_the_same_npm_change_by_another_author_needs_a_test(self):
+    def test_the_same_npm_change_by_another_author_is_exempt_when_it_lands(self):
         for email in ("t@example.com", "dependabot[bot]@users.noreply.github.com", "49699333+DEPENDABOT[bot]@users.noreply.github.com",
                       "49699333+dependabot[bot]@users.noreply.github.com.example.org", "paulovitorjp@users.noreply.github.com"):
             with self.subTest(email):
                 self.r.sh("git", "reset", "-q", "--hard", self.base)
-                self.assert_npm_change_needs_a_test(email=email)
+                self.r.write("pkg/package.json", self.PKG_BUMP)
+                self.r.write("pkg/package-lock.json", json.dumps(self.NPM_ADD) + "\n")
+                self.commit_as(email)
+                code, out = self.run_range()
+                self.assert_landed_exempt(out, code)
+
+    def test_the_same_npm_change_by_another_author_needs_a_test_on_a_pull_request(self):
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_ADD) + "\n")
+        self.commit_as("t@example.com", name="t")
+        code, out = self.pull_request()
+        self.assert_needs_a_test(out, code)
+        self.assertIn("adds or changes no test", out.partition("== pull request")[0])
 
     def test_an_npm_change_with_any_other_file_needs_a_test(self):
         for label, extra in (("a source file", {"pkg/src/index.ts": "export const a = 1;\n"}),
@@ -3227,8 +3265,9 @@ class DependabotBumpTest(unittest.TestCase):
 class PullRequestBumpTest(DependabotBumpTest):
     """The pull request is checked as one change (the squash). When that whole change is a modified manifest
     (dependency versions only) and/or a modified lockfile, it gets the full suite on both sides even when its commits
-    are not all by dependabot[bot]. A single commit by another author, a manifest change that is more than a
-    dependency version, any other file, a failing suite or a removed test keeps the normal rule."""
+    are not all by dependabot[bot]. The squash commit that lands gets the same rule. A commit by another author on an
+    open pull request, a manifest change that is more than a dependency version, any other file, a failing suite or a
+    removed test keeps the normal rule."""
 
     # A later lockfile-only commit by a person that moves an existing crate back (a dependency bump on its own).
     CARGO_ADD_BACK = DependabotBumpTest.CARGO_ADD.replace('"ccc"', '"ddd"')
@@ -3360,12 +3399,33 @@ class PullRequestBumpTest(DependabotBumpTest):
         code, out = self.pull_request()
         self.assert_pr_needs_a_test(code, out)
 
-    def test_a_single_commit_by_a_person_still_needs_a_test(self):
+    def test_a_single_commit_by_a_person_is_exempt_when_it_lands(self):
         self.r.write("crate/Cargo.toml", self.TOML_BUMP)
         self.r.write("crate/Cargo.lock", self.CARGO_ADD)
         self.commit_as("t@example.com", "build(deps): bump serde", name="t")
         code, out = self.run_range()
-        self.assert_needs_a_test(out, code)
+        self.assert_landed_exempt(out, code)
+
+    def test_the_squash_of_a_pull_request_by_a_person_is_exempt_when_it_lands(self):
+        # Each commit can pass on its own (a refactor: lockfile change that adds a crate, then a strict bump), and
+        # the pull request as a whole is exempt. The squash keeps the opener as author and the title as its subject.
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        self.commit_as("t@example.com", "refactor: regenerate the lockfile", name="t")
+        lock = self.CARGO_ADD.replace('version = "1.0.200"', 'version = "1.0.201"').replace('checksum = "bbb"', 'checksum = "bbc"')
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP.replace("1.0.200", "1.0.201"))
+        self.r.write("crate/Cargo.lock", lock)
+        self.commit_as("t@example.com", "build(deps): bump serde", name="t")
+        code, out = self.r.check("--base-ref", "main", "--head", "HEAD", "--pr-title", "build(deps): bump serde",
+                                 "--suite-cmd", self.SUITE)
+        self.assertEqual(code, 0, out)
+        tree = self.r.sh("git", "rev-parse", "HEAD^{tree}")
+        self.r.sh("git", "checkout", "-q", "main")
+        env = dict(ENV, GIT_AUTHOR_EMAIL="t@example.com", GIT_AUTHOR_NAME="t")
+        subprocess.run(["git", "read-tree", "-u", "--reset", tree], cwd=self.r.dir, env=env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", "build(deps): bump serde"], cwd=self.r.dir, env=env, check=True, capture_output=True)
+        code, out = self.run_range()
+        self.assert_landed_exempt(out, code)
 
     def test_manifest_versions_only(self):
         f = cft.manifest_versions_only

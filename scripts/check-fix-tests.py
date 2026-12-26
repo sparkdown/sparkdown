@@ -453,13 +453,23 @@ def dependabot_bump(repo, unit):
 # The pull request is checked as one change, because it is squash-merged. A pull request that changes only manifests
 # (dependency versions only) and lockfiles is a dependency bump as a whole even when its commits are not all by
 # dependabot[bot], for example when a later commit regenerates a lockfile. It gets the same full suite on both sides.
+# What lands is one squash commit, authored by the pull request opener, and the push check and the release gate see
+# only that commit. It gets the same rule without the author condition. A commit of a pull request that is still open
+# keeps the author rule.
 PR_BUMP_KIND = "pull request dependency bump"
+LANDED_BUMP_KIND = "landed dependency bump"
 
 
 def pull_request_bump(repo, unit):
     """True when the unit is the pull request as a whole and every changed path is a modified manifest or lockfile,
-    as for a bump by dependabot[bot]. A single commit keeps the author rule."""
+    as for a bump by dependabot[bot]. A commit of an open pull request keeps the author rule."""
     return unit.label == "pull request" and manifest_lockfile_only(repo, unit)
+
+
+def landed_bump(repo, unit, pr_check):
+    """True when this run is not checking an open pull request and the commit changes only manifests and lockfiles,
+    as for the pull request as a whole. The squash commit that lands is checked this way."""
+    return not pr_check and unit.label == "commit" and manifest_lockfile_only(repo, unit)
 
 
 def gate_support_reason(path):
@@ -1351,12 +1361,13 @@ def test_only_exempt(runner, unit, say):
     return True
 
 
-def exemption_candidate(repo, unit):
+def exemption_candidate(repo, unit, pr_check=False):
     """True when check_unit would try the full suite for this unit (the plan step installs the tools for it)."""
     subject = unit.message.splitlines()[0] if unit.message.strip() else ""
     if unit.forced or unit.old_rule or trailer(unit.message, "Fixes-Test") is not None:
         return False
-    if REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit) or dependabot_bump(repo, unit) or pull_request_bump(repo, unit):
+    if (REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit) or dependabot_bump(repo, unit)
+            or pull_request_bump(repo, unit) or landed_bump(repo, unit, pr_check)):
         return True
     return (not FIX_SUBJECT_RE.match(subject) and bool(unit.changes) and not test_only_blockers(
         unit.changes, lambda path: rust_file_changes_only_in_test_mods(repo, unit.parent, unit.sha, path)))
@@ -1394,6 +1405,10 @@ def check_unit(runner, unit, say):
         # dependabot[bot].
         if (not refactor_path and unit.label == "pull request" and not dependabot_author(unit.authors)
                 and pull_request_bump(runner.repo, unit) and refactor_exempt(runner, unit, say, PR_BUMP_KIND)):
+            return "refactor"
+        # The squash commit that lands, checked with no pull request unit: same files, opener as author.
+        if (not refactor_path and landed_bump(runner.repo, unit, getattr(runner, "pr_check", False))
+                and not dependabot_author(unit.authors) and refactor_exempt(runner, unit, say, LANDED_BUMP_KIND)):
             return "refactor"
     if not unit.forced and fixes_test is None and not unit.old_rule and not FIX_SUBJECT_RE.match(subject):
         if test_only_exempt(runner, unit, say):
@@ -1622,7 +1637,7 @@ def main(argv):
         for u in units:
             is_fix, why, _, reason = classify(u.message, u.changes, u.forced, u.old_rule)
             t = find_tests(repo, u)
-            if exemption_candidate(repo, u):
+            if exemption_candidate(repo, u, bool(args.pr_title)):
                 needs_rust |= os.path.isfile(os.path.join(repo, "src-tauri", "Cargo.toml"))
                 if os.path.isfile(os.path.join(repo, "frontend", "package.json")):
                     node_dirs.add("frontend")
@@ -1642,6 +1657,7 @@ def main(argv):
     try:
         runner = Runner(repo, args.workdir, args.timeout, args.suite_cmd)
         runner.run_failure_since = args.run_failure_since
+        runner.pr_check = bool(args.pr_title)
     except (GitError, OSError) as e:
         say(f"ERROR  {e}")
         return 2
