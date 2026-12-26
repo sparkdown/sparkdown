@@ -3380,10 +3380,11 @@ class PullRequestBumpTest(DependabotBumpTest):
 
 
 class DepsSubjectCommitTest(PullRequestBumpTest):
-    """A single commit by a person whose subject is build(deps): or build(deps-dev): (for example the squash commit
-    of such a pull request on main) and whose every changed path is a modified manifest (dependency versions only)
-    or a modified lockfile gets the full suite on both sides. Any other subject, a manifest change that is more than
-    a dependency version, any other file, a failing suite or a changed or deleted test file keeps the normal rule."""
+    """A single commit by a person whose subject is build(deps):, build(deps)!:, build(deps-dev): or
+    build(deps-dev)!: (for example the squash commit of such a pull request on main) and whose every changed path
+    is a modified manifest (dependency versions only) or a modified lockfile gets the full suite on both sides. Any
+    other subject, a manifest change that is more than a dependency version, any other file, a failing suite or a
+    changed or deleted test file keeps the normal rule."""
 
     PERSON = "t@example.com"
 
@@ -3404,7 +3405,8 @@ class DepsSubjectCommitTest(PullRequestBumpTest):
     # ---- exempt
 
     def test_a_squash_commit_by_a_person_with_a_build_deps_subject_is_exempt(self):
-        for subject in ("build(deps): bump serde", "build(deps-dev): bump serde"):
+        for subject in ("build(deps): bump serde", "build(deps-dev): bump serde",
+                        "build(deps)!: bump serde", "build(deps-dev)!: bump serde"):
             with self.subTest(subject):
                 self.r.sh("git", "reset", "-q", "--hard", self.base)
                 sha = self.person_commit(subject)

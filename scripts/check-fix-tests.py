@@ -463,16 +463,17 @@ def pull_request_bump(repo, unit):
 
 
 # A squash merge lands a pull request as one commit whose subject is the pull request title. A commit by a person
-# whose subject is a dependency bump (build(deps): or build(deps-dev):) and whose every changed path is a modified
-# manifest (dependency versions only) or a modified lockfile gets the same full suite on both sides, so a squash
-# merge of such a pull request passes on main as the pull request did. Any other subject keeps the normal rule.
-DEPS_SUBJECT_RE = re.compile(r"^build\(deps(?:-dev)?\):\s*\S")
+# whose subject is a dependency bump (build(deps):, build(deps)!:, build(deps-dev): or build(deps-dev)!:) and
+# whose every changed path is a modified manifest (dependency versions only) or a modified lockfile gets the same
+# full suite on both sides, so a squash merge of such a pull request passes on main as the pull request did. Any
+# other subject keeps the normal rule.
+DEPS_SUBJECT_RE = re.compile(r"^build\(deps(?:-dev)?\)!?:\s*\S")
 COMMIT_BUMP_KIND = "dependency bump commit"
 
 
 def deps_subject_bump(repo, unit):
-    """True when the unit is a single commit whose subject is build(deps): or build(deps-dev): and
-    manifest_lockfile_only holds. The author is not considered."""
+    """True when the unit is a single commit whose subject is build(deps):, build(deps)!:, build(deps-dev):
+    or build(deps-dev)!: and manifest_lockfile_only holds. The author is not considered."""
     subject = unit.message.splitlines()[0] if unit.message.strip() else ""
     return unit.label == "commit" and bool(DEPS_SUBJECT_RE.match(subject)) and manifest_lockfile_only(repo, unit)
 
