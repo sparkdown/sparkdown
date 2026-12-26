@@ -142,7 +142,7 @@ def main():
     saved = json.loads((ctx.ev / "results.json").read_text())
     bad = saved["failed"]
     print(f"VERIFY: {'ALL OK' if not bad else 'FAILED ' + ','.join(bad)} ({len(rows)} journeys) -> {ctx.ev}/summary.md")
-    return 1 if bad else 0
+    return 1 if (bad or not rows) else 0
 
 
 if __name__ == "__main__":

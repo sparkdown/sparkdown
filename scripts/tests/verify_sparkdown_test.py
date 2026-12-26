@@ -97,5 +97,156 @@ class VerifySparkdownTests(unittest.TestCase):
         self.assertIn("head -n 1", text)
 
 
+
+class ReviewFixTests(unittest.TestCase):
+    def test_palette_keyboard_picks_first_item_at_position_zero(self):
+        vs = load_module("vs_palette_zero", SCRIPTS / "vs.py")
+        app = object.__new__(vs.App)
+        keys = []
+        app.key = lambda *a: None
+        app.say = lambda *a: None
+        app.xkey = lambda *a: keys.append(a)
+        app.s = mock.Mock()
+        app.s.find.return_value = "input"
+        def js(script, *a):
+            if "findIndex" in script:
+                return [0] if "[i]" in script else 0
+            return ["Help: Check for updates"]
+        app.s.js.side_effect = js
+        with mock.patch.object(vs.time, "sleep", lambda s: None):
+            app.palette("Check for Updates", keyboard=True)
+        self.assertIn(("Return",), keys)
+        self.assertFalse(any("Down" in k for k in keys), keys)
+
+    def test_prompt_journeys_are_partial_without_accessibility(self):
+        journeys = load_module("journeys_a11y", SCRIPTS / "journeys.py")
+        src = (SCRIPTS / "journeys.py").read_text()
+        for name in ("j01", "j19", "j22"):
+            start = src.index(f"def {name}(")
+            end = src.index("\ndef ", start + 1)
+            body = src[start:end]
+            self.assertNotIn('not ctx.st.get("a11y") or "sleep" in t', body, name)
+            self.assertIn('status = "PASS" if ctx.st.get("a11y") else "PARTIAL"', body, name)
+        self.assertTrue(hasattr(journeys, "j01"))
+
+    def test_system_sshd_does_not_get_unpacked_fish_libraries(self):
+        with tempfile.TemporaryDirectory() as td:
+            tools = pathlib.Path(td)
+            root = tools / "root"
+            (root / "usr/bin").mkdir(parents=True)
+            fish = root / "usr/bin/fish"
+            fish.write_text("#!/bin/sh\n")
+            fish.chmod(0o755)
+            sys_sshd = tools / "system-sshd"
+            sys_sshd.write_text("#!/bin/sh\n")
+            sys_sshd.chmod(0o755)
+            (tools / "bin").mkdir()
+            wrapper = tools / "bin/fish"
+            wrapper.write_text("#!/bin/sh\n")
+            wrapper.chmod(0o755)
+            env = dict(os.environ, VERIFY_TOOLS=str(tools), VERIFY_SSHD=str(sys_sshd), VERIFY_FISH=str(fish))
+            env.pop("VERIFY_SSHD_LIBS", None)
+            with mock.patch.dict(os.environ, env, clear=True):
+                bootstrap = load_module("bootstrap_libs", SCRIPTS / "bootstrap.py")
+                settings = bootstrap.settings(create=False)
+            self.assertEqual(settings.get("VERIFY_SSHD"), str(sys_sshd))
+            self.assertNotIn("VERIFY_SSHD_LIBS", settings)
+
+    def test_unpacked_sshd_still_records_its_libraries(self):
+        with tempfile.TemporaryDirectory() as td:
+            tools = pathlib.Path(td)
+            root = tools / "root"
+            (root / "usr/sbin").mkdir(parents=True)
+            sshd = root / "usr/sbin/sshd"
+            sshd.write_text("#!/bin/sh\n")
+            sshd.chmod(0o755)
+            env = dict(os.environ, VERIFY_TOOLS=str(tools), VERIFY_SSHD=str(sshd))
+            with mock.patch.dict(os.environ, env, clear=True):
+                bootstrap = load_module("bootstrap_unpacked_sshd", SCRIPTS / "bootstrap.py")
+                settings = bootstrap.settings(create=False)
+            self.assertEqual(settings.get("VERIFY_SSHD_LIBS"), str(root / "usr/lib/x86_64-linux-gnu"))
+
+    def test_check_requires_bwrap_for_unpacked_fish(self):
+        with tempfile.TemporaryDirectory() as td:
+            tools = pathlib.Path(td)
+            root = tools / "root"
+            (root / "usr/bin").mkdir(parents=True)
+            real = root / "usr/bin/fish"
+            real.write_text("#!/bin/sh\n")
+            real.chmod(0o755)
+            (tools / "bin").mkdir()
+            wrapper = tools / "bin/fish"
+            wrapper.write_text("#!/bin/sh\n")
+            wrapper.chmod(0o755)
+            env = dict(os.environ, VERIFY_TOOLS=str(tools))
+            with mock.patch.dict(os.environ, env, clear=False):
+                bootstrap = load_module("bootstrap_bwrap", SCRIPTS / "bootstrap.py")
+            real_which = shutil_which = __import__("shutil").which
+
+            def which_no_bwrap(name, *a, **k):
+                if name == "bwrap":
+                    return None
+                return real_which(name, *a, **k)
+
+            ok_ldd = subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch.object(bootstrap.shutil, "which", side_effect=which_no_bwrap), \
+                 mock.patch.object(bootstrap, "sh", return_value=ok_ldd):
+                rows = bootstrap.check({"VERIFY_FISH": str(wrapper)})
+            fish_rows = [r for r in rows if r[0].startswith("fish")]
+            self.assertTrue(fish_rows, rows)
+            self.assertFalse(fish_rows[0][1], fish_rows)
+
+    def test_j18_does_not_treat_an_early_child_exit_as_the_grace_drop(self):
+        src = (SCRIPTS / "journeys.py").read_text()
+        start = src.index("def j18(")
+        end = src.index("\ndef ", start + 1)
+        body = src[start:end]
+        self.assertNotIn("preauth_dropped_in_log() or not ctx.sshd_children()", body)
+        self.assertIn("LOGIN_GRACE_SECS", body)
+
+    def test_j17_rustup_fallback_only_when_no_active_toolchain(self):
+        src = (SCRIPTS / "journeys.py").read_text()
+        start = src.index("def j17(")
+        end = src.index("\ndef ", start + 1)
+        body = src[start:end]
+        self.assertIn("no active toolchain", body)
+        self.assertNotIn("if active.returncode != 0:\n            env[\"RUSTUP_TOOLCHAIN\"] = \"stable\"", body)
+
+    def test_verify_exits_nonzero_when_no_journey_ran(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = pathlib.Path(td) / "run"
+            run_dir.mkdir()
+            (run_dir / "state.json").write_text(json.dumps({
+                "run": str(run_dir),
+                "display": ":99",
+                "dbus": "unix:path=/tmp/none",
+                "remote_home": str(run_dir),
+            }))
+            fake_bin = pathlib.Path(td) / "fake-bin"
+            fake_bin.write_text("#!/bin/sh\necho 0.0.0\n")
+            fake_bin.chmod(0o755)
+            empty = pathlib.Path(td) / "scenarios"
+            empty.mkdir()
+            (empty / "journeys.json").write_text(json.dumps({"journeys": []}))
+            ev = pathlib.Path(td) / "ev"
+            runner = pathlib.Path(td) / "run_verify.py"
+            runner.write_text(
+                "import importlib.util, pathlib, sys\n"
+                "spec = importlib.util.spec_from_file_location('verify_zero', sys.argv[1])\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "mod.SCEN = pathlib.Path(sys.argv[2])\n"
+                "mod.SCEN_DIR = mod.SCEN.parent\n"
+                "sys.argv = ['verify.py', '--bin', sys.argv[3], '--evidence', sys.argv[4]]\n"
+                "raise SystemExit(mod.main())\n"
+            )
+            env = dict(os.environ, VERIFY_RUN=str(run_dir))
+            r = subprocess.run(
+                [sys.executable, str(runner), str(SCRIPTS / "verify.py"), str(empty / "journeys.json"), str(fake_bin), str(ev)],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

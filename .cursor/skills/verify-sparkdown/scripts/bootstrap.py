@@ -162,8 +162,6 @@ def settings(create=True):
             fish = str(wrapper)
     if fish:
         env["VERIFY_FISH"] = fish
-        if unpacked_fish or pathlib.Path(fish).resolve() == (TOOLS / "bin" / "fish").resolve():
-            env.setdefault("VERIFY_SSHD_LIBS", str(LIB))
     if (ROOT / "usr/libexec/at-spi2-registryd").exists():
         env["VERIFY_ATSPI_ROOT"] = str(ROOT)
     node = fetch_node(download=create)
@@ -216,12 +214,21 @@ def check(env):
         fish_bin = fish
         if pathlib.Path(fish).resolve() == (TOOLS / "bin" / "fish").resolve() and (ROOT / "usr/bin/fish").exists():
             fish_bin = str(ROOT / "usr/bin/fish")
-        e = dict(os.environ, LD_LIBRARY_PATH=libpath(env))
+        fish_libs = str(LIB) if fish_bin != fish or str(ROOT) in fish_bin else libpath(env)
+        e = dict(os.environ, LD_LIBRARY_PATH=fish_libs)
         r = sh(["ldd", fish_bin], env=e)
         miss = ", ".join(sorted({l.split()[0] for l in r.stdout.splitlines() if "not found" in l}))
         ok = r.returncode == 0 and not miss
         note = f" (missing libs: {miss})" if miss else (f" (ldd exit {r.returncode})" if r.returncode != 0 else "")
-        rows.append(("fish" + note, ok, "fish journeys need its libraries"))
+        hint = "fish journeys need its libraries"
+        unpacked = fish_bin != fish or str(ROOT) in str(fish_bin)
+        if unpacked and not shutil.which("bwrap"):
+            # Without bwrap the wrapper runs the unpacked fish with no asset directory mounted,
+            # so it reads no user config and the remote login PATH lacks the tools it adds.
+            ok = False
+            note += " (bwrap missing: the unpacked fish asset directory cannot be mounted)"
+            hint = "install bubblewrap (bwrap) so the unpacked fish can read its user config"
+        rows.append(("fish" + note, ok, hint))
     rows.append(("accessibility bus tools (VERIFY_ATSPI_ROOT)", bool(env.get("VERIFY_ATSPI_ROOT")) or bool(first_file("/usr/libexec/at-spi2-registryd")),
                  "without them prompt text is not checked and journeys report PARTIAL"))
     rows.append(("node 22.22.2 (VERIFY_NODE22)", bool(env.get("VERIFY_NODE22")), "j12 needs it"))

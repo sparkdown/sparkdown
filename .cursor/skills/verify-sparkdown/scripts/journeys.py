@@ -15,6 +15,7 @@ from vs import App, check, wait_for, JourneyFail, BACKTICK, ELEM, UID  # noqa: F
 import harness
 
 REMOTE_TITLE = r"remote-proj \(sd-direct\)"
+LOGIN_GRACE_SECS = 20  # sshd_config LoginGraceTime in harness.py
 
 
 def connect(A, path="~/remote-proj", new_window=False, host="sd-direct", title=None):
@@ -89,7 +90,8 @@ def j01(ctx):
         A.shot("disconnect-prompt")
         t = A.answer("Terminals", "Cancel", "Escape")
         check(t is not None, "no Terminals prompt on Disconnect with sleep running")
-        check(not ctx.st.get("a11y") or "sleep" in t, f"the prompt does not name sleep: {t!r}")
+        if ctx.st.get("a11y"):
+            check("sleep" in t, f"the prompt does not name sleep: {t!r}")
         time.sleep(1)
         check(A.remote_label(), "Cancel did not keep the connection")
         check(sd_sessions(ctx.rsessions()), "Cancel lost the host session")
@@ -113,7 +115,9 @@ def j01(ctx):
         check(not loc3, f"restoring the remote window started local sessions: {loc3}")
         prompt_lines = t.splitlines() if t else []
         prompt_summary = prompt_lines[1] if len(prompt_lines) > 1 else (prompt_lines[0] if prompt_lines else "text n/a")
-        return "PASS", f"switch closed the local session; Disconnect asked ({prompt_summary} … sleep), Cancel kept, Close Terminals stopped the host session; restore came back connected, no local session"
+        # Without the accessibility bus the prompt text is unread, so the "names sleep" check did not run.
+        status = "PASS" if ctx.st.get("a11y") else "PARTIAL"
+        return status, f"switch closed the local session; Disconnect asked ({prompt_summary} … sleep), Cancel kept, Close Terminals stopped the host session; restore came back connected, no local session"
     finally:
         A.close()
 
@@ -517,8 +521,10 @@ def j17(ctx):
     env = dict(os.environ, CARGO_BUILD_JOBS=os.environ.get("CARGO_BUILD_JOBS", "2"))
     if "RUSTUP_TOOLCHAIN" not in env and shutil.which("rustup"):
         active = subprocess.run(["rustup", "show", "active-toolchain"], cwd=ctx.repo / "src-tauri", env=env, capture_output=True, text=True)
-        if active.returncode != 0:
-            env["RUSTUP_TOOLCHAIN"] = "stable"  # fallback only when no default or directory override is configured
+        # Only when rustup reports that nothing is configured. Other failures (a configured
+        # toolchain that is not installed, rustup itself failing) are left alone.
+        if active.returncode != 0 and "no active toolchain" in (active.stderr + active.stdout):
+            env["RUSTUP_TOOLCHAIN"] = "stable"
     sysroot = env.get("SD_SYSROOT")
     if sysroot:
         sr = pathlib.Path(sysroot)
@@ -821,8 +827,28 @@ def j18(ctx):
         # OpenSSH 9.6p1 on Ubuntu 24.04 exits the pre-auth child on LoginGraceTime
         # without logging "Timeout before authentication", so observing the sshd
         # child appear and exit is an equivalent signal alongside the log check.
-        wait_for(lambda: bool(ctx.sshd_children()) or preauth_dropped_in_log(), 15, what="ssh to reach sshd")
-        wait_for(lambda: preauth_dropped_in_log() or not ctx.sshd_children(), 45, what="sshd to drop the waiting connection")
+        # A child can also exit early for other reasons, so the child signal only
+        # counts once the grace time (LoginGraceTime 20 s) has passed since sshd
+        # was reached, and only if a child was seen.
+        reached = {"t": None, "child": False}
+
+        def note_reached():
+            if ctx.sshd_children():
+                reached["child"] = True
+            if reached["child"] or preauth_dropped_in_log():
+                if reached["t"] is None:
+                    reached["t"] = time.time()
+                return True
+            return False
+
+        def dropped_after_grace():
+            note_reached()
+            if reached["t"] is None or time.time() - reached["t"] < LOGIN_GRACE_SECS:
+                return False
+            return preauth_dropped_in_log() or (reached["child"] and not ctx.sshd_children())
+
+        wait_for(note_reached, 15, what="ssh to reach sshd")
+        wait_for(dropped_after_grace, 45, what="sshd to drop the waiting connection")
         check("Accepted publickey" not in ctx.sshd_log()[log0:], "sshd accepted auth before Unlock")
         time.sleep(2)
         A.unlock()
@@ -855,7 +881,8 @@ def j19(ctx):
         A.shot("prompt")
         t = A.answer("Terminals", "Cancel", "Escape")
         check(t is not None, "no Terminals prompt")
-        check(not ctx.st.get("a11y") or "sleep" in t, f"the prompt does not name sleep: {t!r}")
+        if ctx.st.get("a11y"):
+            check("sleep" in t, f"the prompt does not name sleep: {t!r}")
         time.sleep(1.5)
         if A.visible(".remote-dialog"):
             A.key("esc")
@@ -878,7 +905,9 @@ def j19(ctx):
         A.use(REMOTE_TITLE, 20)
         wait_for(A.remote_label, 20, what="the new window to connect")
         A.shot("new-window")
-        return "PASS", f"absolute path, box off: prompt {' '.join((t or '').split())[:100]!r}, Cancel kept all, Close Terminals switched this window to .cache (sd-direct); box on: a second window"
+        # Without the accessibility bus the prompt text is unread, so the "names sleep" check did not run.
+        status = "PASS" if ctx.st.get("a11y") else "PARTIAL"
+        return status, f"absolute path, box off: prompt {' '.join((t or '').split())[:100]!r}, Cancel kept all, Close Terminals switched this window to .cache (sd-direct); box on: a second window"
     finally:
         A.close()
 
@@ -985,7 +1014,8 @@ def j22(ctx):
         A.shot("prompt")
         t = A.answer("Terminals", "Cancel", "Escape")
         check(t is not None, "no Terminals prompt with sleep running")
-        check(not ctx.st.get("a11y") or "sleep" in t, f"prompt does not name sleep: {t!r}")
+        if ctx.st.get("a11y"):
+            check("sleep" in t, f"prompt does not name sleep: {t!r}")
         time.sleep(1.5)
         check(A.visible("#welcome") and any(c == "sleep" for _, c in A.pane_commands()), "Cancel did not keep the window and sleep")
         A.click_text(".welcome-recent-item", "local-proj", 8)
@@ -994,7 +1024,9 @@ def j22(ctx):
         time.sleep(2)
         check(not set(s2) & set(A.lsessions()), "the sleep session survived Close Terminals")
         A.shot("opened")
-        return "PASS", f"idle no-folder terminal closed when the window took local-proj; with sleep: prompt {' '.join((t or '').split())[:90]!r}, Cancel kept, Close Terminals opened the folder and stopped it"
+        # Without the accessibility bus the prompt text is unread, so the "names sleep" check did not run.
+        status = "PASS" if ctx.st.get("a11y") else "PARTIAL"
+        return status, f"idle no-folder terminal closed when the window took local-proj; with sleep: prompt {' '.join((t or '').split())[:90]!r}, Cancel kept, Close Terminals opened the folder and stopped it"
     finally:
         A.close()
 

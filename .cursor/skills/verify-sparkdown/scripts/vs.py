@@ -615,12 +615,14 @@ class App:
                 lambda: self.s.js(
                     "const needle = arguments[0].toLowerCase();"
                     "const i = [...document.querySelectorAll('.pal-item')].findIndex(e => (e.textContent || '').toLowerCase().includes(needle));"
-                    "return i >= 0 ? i : null;",
+                    # A one-element list, so the first position (0) is still a found item for wait_for.
+                    "return i >= 0 ? [i] : null;",
                     target,
                 ),
                 6,
                 what=f"palette item {target!r}",
             )
+            idx = idx[0]
             if idx:
                 self.xkey(*(["Down"] * idx))
             self.xkey("Return")
