@@ -119,6 +119,13 @@ def fetch_node(download=True):
     return str(d) if (d / "bin/node").exists() else None
 
 
+def bwrap_has_overlay(bw):
+    """True when this bwrap lists --tmp-overlay and --overlay-src in its help. Read-only."""
+    r = sh([bw, "--help"])
+    text = (r.stdout or "") + (r.stderr or "")
+    return "--tmp-overlay" in text and "--overlay-src" in text
+
+
 def fish_wrapper(real):
     """Debian's fish looks for its asset files in /usr/share/fish, which is
     not there (or is partial) when fish is only unpacked. A small wrapper runs
@@ -222,12 +229,19 @@ def check(env):
         note = f" (missing libs: {miss})" if miss else (f" (ldd exit {r.returncode})" if r.returncode != 0 else "")
         hint = "fish journeys need its libraries"
         unpacked = fish_bin != fish or str(ROOT) in str(fish_bin)
-        if unpacked and not shutil.which("bwrap"):
+        bw = shutil.which("bwrap")
+        if unpacked and not bw:
             # Without bwrap the wrapper runs the unpacked fish with no asset directory mounted,
             # so it reads no user config and the remote login PATH lacks the tools it adds.
             ok = False
             note += " (bwrap missing: the unpacked fish asset directory cannot be mounted)"
             hint = "install bubblewrap (bwrap) so the unpacked fish can read its user config"
+        elif unpacked and bw and not pathlib.Path("/usr/share/fish").is_dir() and not bwrap_has_overlay(bw):
+            # With no /usr/share/fish the wrapper mounts the assets with --overlay-src and
+            # --tmp-overlay, which older bubblewrap does not have, so every fish start fails.
+            ok = False
+            note += " (bwrap lacks --tmp-overlay and --overlay-src: the unpacked fish asset directory cannot be mounted)"
+            hint = "install bubblewrap 0.11 or newer (bwrap) so the unpacked fish can read its user config"
         rows.append(("fish" + note, ok, hint))
     rows.append(("accessibility bus tools (VERIFY_ATSPI_ROOT)", bool(env.get("VERIFY_ATSPI_ROOT")) or bool(first_file("/usr/libexec/at-spi2-registryd")),
                  "without them prompt text is not checked and journeys report PARTIAL"))

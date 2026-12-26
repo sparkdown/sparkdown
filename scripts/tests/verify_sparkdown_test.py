@@ -248,5 +248,61 @@ class ReviewFixTests(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
 
+    def _unpacked_fish_rows(self, bwrap_path, help_text, share_present):
+        with tempfile.TemporaryDirectory() as td:
+            tools = pathlib.Path(td)
+            root = tools / "root"
+            (root / "usr/bin").mkdir(parents=True)
+            real = root / "usr/bin/fish"
+            real.write_text("#!/bin/sh\n")
+            real.chmod(0o755)
+            (tools / "bin").mkdir()
+            wrapper = tools / "bin/fish"
+            wrapper.write_text("#!/bin/sh\n")
+            wrapper.chmod(0o755)
+            env = dict(os.environ, VERIFY_TOOLS=str(tools))
+            with mock.patch.dict(os.environ, env, clear=False):
+                bootstrap = load_module("bootstrap_overlay", SCRIPTS / "bootstrap.py")
+            real_which = __import__("shutil").which
+
+            def which(name, *a, **k):
+                if name == "bwrap":
+                    return bwrap_path
+                return real_which(name, *a, **k)
+
+            def fake_sh(cmd, **kw):
+                if cmd and cmd[0] == bwrap_path and "--help" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, help_text, "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            real_is_dir = pathlib.Path.is_dir
+
+            def is_dir(self):
+                if str(self) == "/usr/share/fish":
+                    return share_present
+                return real_is_dir(self)
+
+            with mock.patch.object(bootstrap.shutil, "which", side_effect=which), \
+                 mock.patch.object(bootstrap, "sh", side_effect=fake_sh), \
+                 mock.patch.object(pathlib.Path, "is_dir", is_dir):
+                rows = bootstrap.check({"VERIFY_FISH": str(wrapper)})
+            return [r for r in rows if r[0].startswith("fish")]
+
+    def test_check_rejects_bwrap_without_overlay_when_system_fish_share_is_absent(self):
+        rows = self._unpacked_fish_rows("/usr/bin/bwrap", "usage: bwrap [--bind SRC DEST]\n", share_present=False)
+        self.assertTrue(rows, rows)
+        self.assertFalse(rows[0][1], rows)
+
+    def test_check_accepts_bwrap_with_overlay_when_system_fish_share_is_absent(self):
+        help_text = "--overlay-src SRC\n--tmp-overlay DEST\n"
+        rows = self._unpacked_fish_rows("/usr/bin/bwrap", help_text, share_present=False)
+        self.assertTrue(rows, rows)
+        self.assertTrue(rows[0][1], rows)
+
+    def test_check_accepts_older_bwrap_when_system_fish_share_exists(self):
+        rows = self._unpacked_fish_rows("/usr/bin/bwrap", "usage: bwrap [--bind SRC DEST]\n", share_present=True)
+        self.assertTrue(rows, rows)
+        self.assertTrue(rows[0][1], rows)
+
 if __name__ == "__main__":
     unittest.main()
