@@ -458,8 +458,23 @@ PR_BUMP_KIND = "pull request dependency bump"
 
 def pull_request_bump(repo, unit):
     """True when the unit is the pull request as a whole and every changed path is a modified manifest or lockfile,
-    as for a bump by dependabot[bot]. A single commit keeps the author rule."""
+    as for a bump by dependabot[bot]."""
     return unit.label == "pull request" and manifest_lockfile_only(repo, unit)
+
+
+# A squash merge lands a pull request as one commit whose subject is the pull request title. A commit by a person
+# whose subject is a dependency bump (build(deps): or build(deps-dev):) and whose every changed path is a modified
+# manifest (dependency versions only) or a modified lockfile gets the same full suite on both sides, so a squash
+# merge of such a pull request passes on main as the pull request did. Any other subject keeps the normal rule.
+DEPS_SUBJECT_RE = re.compile(r"^build\(deps(?:-dev)?\):\s*\S")
+COMMIT_BUMP_KIND = "dependency bump commit"
+
+
+def deps_subject_bump(repo, unit):
+    """True when the unit is a single commit whose subject is build(deps): or build(deps-dev): and
+    manifest_lockfile_only holds. The author is not considered."""
+    subject = unit.message.splitlines()[0] if unit.message.strip() else ""
+    return unit.label == "commit" and bool(DEPS_SUBJECT_RE.match(subject)) and manifest_lockfile_only(repo, unit)
 
 
 def gate_support_reason(path):
@@ -1356,7 +1371,7 @@ def exemption_candidate(repo, unit):
     subject = unit.message.splitlines()[0] if unit.message.strip() else ""
     if unit.forced or unit.old_rule or trailer(unit.message, "Fixes-Test") is not None:
         return False
-    if REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit) or dependabot_bump(repo, unit) or pull_request_bump(repo, unit):
+    if REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit) or dependabot_bump(repo, unit) or pull_request_bump(repo, unit) or deps_subject_bump(repo, unit):
         return True
     return (not FIX_SUBJECT_RE.match(subject) and bool(unit.changes) and not test_only_blockers(
         unit.changes, lambda path: rust_file_changes_only_in_test_mods(repo, unit.parent, unit.sha, path)))
@@ -1394,6 +1409,10 @@ def check_unit(runner, unit, say):
         # dependabot[bot].
         if (not refactor_path and unit.label == "pull request" and not dependabot_author(unit.authors)
                 and pull_request_bump(runner.repo, unit) and refactor_exempt(runner, unit, say, PR_BUMP_KIND)):
+            return "refactor"
+        # A single commit by a person with a dependency-bump subject, when it is a manifest and lockfile change only.
+        if (not refactor_path and deps_subject_bump(runner.repo, unit)
+                and refactor_exempt(runner, unit, say, COMMIT_BUMP_KIND)):
             return "refactor"
     if not unit.forced and fixes_test is None and not unit.old_rule and not FIX_SUBJECT_RE.match(subject):
         if test_only_exempt(runner, unit, say):

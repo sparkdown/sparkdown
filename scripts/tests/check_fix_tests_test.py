@@ -2916,7 +2916,7 @@ class DependabotBumpTest(unittest.TestCase):
     def test_the_name_alone_does_not_count_but_the_address_does(self):
         self.r.write("crate/Cargo.toml", self.TOML_BUMP)
         self.r.write("crate/Cargo.lock", self.CARGO_ADD)
-        self.commit_as("t@example.com", name="dependabot[bot]")
+        self.commit_as("t@example.com", "chore: bump the group", name="dependabot[bot]")
         code, out = self.run_range()
         self.assert_needs_a_test(out, code)
 
@@ -2983,7 +2983,7 @@ class DependabotBumpTest(unittest.TestCase):
                 self.r.sh("git", "reset", "-q", "--hard", self.base)
                 self.r.write("crate/Cargo.toml", self.TOML_BUMP)
                 self.r.write("crate/Cargo.lock", self.CARGO_ADD)
-                self.commit_as(email)
+                self.commit_as(email, "chore: bump the group")
                 code, out = self.run_range()
                 self.assert_needs_a_test(out, code)
 
@@ -3124,7 +3124,7 @@ class DependabotBumpTest(unittest.TestCase):
 
     # ---- npm: not exempt
 
-    def assert_npm_change_needs_a_test(self, pkg=None, lock=None, extra=None, email=None, message="build(deps): bump the group"):
+    def assert_npm_change_needs_a_test(self, pkg=None, lock=None, extra=None, email=None, message="chore: bump the group"):
         self.r.write("pkg/package.json", pkg if pkg is not None else self.PKG_BUMP)
         self.r.write("pkg/package-lock.json", json.dumps(lock if lock is not None else self.NPM_ADD) + "\n")
         for path, text in (extra or {}).items():
@@ -3207,7 +3207,7 @@ class DependabotBumpTest(unittest.TestCase):
 
     def test_a_pull_request_with_a_commit_by_another_author_keeps_that_commit_checked(self):
         # The pull request as a whole is a manifest and lockfile change only, so it is exempt as a whole. The commit
-        # by the other author adds a crate on its own, so that commit still needs a test and the run fails.
+        # by the other author has a build(deps): subject and adds a crate, so it is exempt on its own too.
         self.r.sh("git", "checkout", "-q", "-b", "topic")
         self.r.write("crate/Cargo.toml", self.TOML_BUMP)
         self.r.write("crate/Cargo.lock", self.CARGO_ADD)
@@ -3215,13 +3215,14 @@ class DependabotBumpTest(unittest.TestCase):
         self.r.write("crate/Cargo.lock", self.CARGO_ADD.replace('"ccc"', '"eee"') + '\n[[package]]\nname = "more"\nversion = "1.0.0"\n' + self.CRATES)
         self.commit_as("t@example.com", "build(deps): keep a crate", name="t")
         code, out = self.pull_request()
-        self.assertEqual(code, 1, out)
+        self.assertEqual(code, 0, out)
         first, _, rest = out.partition("== pull request")
         self.assertIn("DEPENDABOT EXEMPT: no test required", first)
         self.assertIn("== commit", first)
-        self.assertIn("adds or changes no test", first.split("== commit", 2)[2])
+        self.assertIn("dependency bump commit: running the full suite", first.split("== commit", 2)[2])
         self.assertNotIn("DEPENDABOT EXEMPT: no test required", rest)
         self.assertIn("REFACTOR EXEMPT: no test required", rest)
+        self.assertNotIn("adds or changes no test", out)
 
 
 class PullRequestBumpTest(DependabotBumpTest):
@@ -3280,9 +3281,9 @@ class PullRequestBumpTest(DependabotBumpTest):
         code, out = self.pull_request()
         _, _, rest = out.partition("== pull request")
         self.assertIn(f"REFACTOR EXEMPT: no test required for {head[:9]}", rest)
-        # The single commit by the person still needs a test.
-        self.assertEqual(code, 1, out)
-        self.assertIn("adds or changes no test", out.partition("== pull request")[0])
+        # The single commit by the person has a build(deps): subject, so it is exempt on its own too.
+        self.assertEqual(code, 0, out)
+        self.assertIn("dependency bump commit: running the full suite", out.partition("== pull request")[0])
 
     def test_an_npm_pull_request_with_a_follow_up_by_a_person_is_exempt_as_a_whole(self):
         self.r.sh("git", "checkout", "-q", "-b", "topic")
@@ -3360,10 +3361,10 @@ class PullRequestBumpTest(DependabotBumpTest):
         code, out = self.pull_request()
         self.assert_pr_needs_a_test(code, out)
 
-    def test_a_single_commit_by_a_person_still_needs_a_test(self):
+    def test_a_single_commit_by_a_person_with_another_subject_still_needs_a_test(self):
         self.r.write("crate/Cargo.toml", self.TOML_BUMP)
         self.r.write("crate/Cargo.lock", self.CARGO_ADD)
-        self.commit_as("t@example.com", "build(deps): bump serde", name="t")
+        self.commit_as("t@example.com", "chore: bump serde", name="t")
         code, out = self.run_range()
         self.assert_needs_a_test(out, code)
 
@@ -3376,6 +3377,142 @@ class PullRequestBumpTest(DependabotBumpTest):
         self.assertFalse(f("Cargo.toml", self.TOML, "["))
         self.assertFalse(f("package.json", self.PKG, "[]"))
         self.assertFalse(f("package.json", "[]", "[]"))
+
+
+class DepsSubjectCommitTest(PullRequestBumpTest):
+    """A single commit by a person whose subject is build(deps): or build(deps-dev): (for example the squash commit
+    of such a pull request on main) and whose every changed path is a modified manifest (dependency versions only)
+    or a modified lockfile gets the full suite on both sides. Any other subject, a manifest change that is more than
+    a dependency version, any other file, a failing suite or a changed or deleted test file keeps the normal rule."""
+
+    PERSON = "t@example.com"
+
+    def person_commit(self, message, toml=None, lock=None, extra=None, remove=()):
+        self.r.write("crate/Cargo.toml", toml if toml is not None else self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", lock if lock is not None else self.CARGO_ADD)
+        for path, text in (extra or {}).items():
+            self.r.write(path, text)
+        for path in remove:
+            os.remove(os.path.join(self.r.dir, path))
+        return self.commit_as(self.PERSON, message, name="t")
+
+    def assert_commit_exempt(self, out, sha):
+        self.assertIn("dependency bump commit: running the full suite", out)
+        self.assertIn(f"REFACTOR EXEMPT: no test required for {sha[:9]}", out)
+        self.assertNotIn("DEPENDABOT EXEMPT", out)
+
+    # ---- exempt
+
+    def test_a_squash_commit_by_a_person_with_a_build_deps_subject_is_exempt(self):
+        for subject in ("build(deps): bump serde", "build(deps-dev): bump serde"):
+            with self.subTest(subject):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                sha = self.person_commit(subject)
+                code, out = self.run_range()
+                self.assertEqual(code, 0, out)
+                self.assert_commit_exempt(out, sha)
+
+    def test_a_lockfile_only_build_deps_commit_by_a_person_is_exempt(self):
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        sha = self.commit_as(self.PERSON, "build(deps): regenerate the lockfile", name="t")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_commit_exempt(out, sha)
+
+    def test_an_npm_build_deps_commit_by_a_person_is_exempt(self):
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_ADD) + "\n")
+        sha = self.commit_as(self.PERSON, "build(deps-dev): bump left-pad", name="t")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_commit_exempt(out, sha)
+
+    def test_the_squash_of_a_mixed_pull_request_is_exempt_on_main(self):
+        # The squash commit has the pull request title as its subject and the tree of the pull request head.
+        code, out, head = self.mixed_pull_request()
+        self.assertEqual(code, 0, out)
+        tree = self.r.sh("git", "rev-parse", "HEAD^{tree}")
+        self.r.sh("git", "checkout", "-q", "main")
+        self.r.sh("git", "read-tree", "-u", "--reset", tree)
+        sha = self.commit_as(self.PERSON, "build(deps): bump the group", name="t")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_commit_exempt(out, sha)
+
+    # ---- not exempt
+
+    def test_other_subjects_by_a_person_need_a_test(self):
+        for subject in ("fix: bump serde", "fix(deps): bump serde", "chore: bump serde", "chore(deps): bump serde",
+                        "build: bump serde", "build(depsx): bump serde", "build(deps-dev2): bump serde"):
+            with self.subTest(subject):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.person_commit(subject)
+                code, out = self.run_range()
+                self.assert_needs_a_test(out, code)
+                self.assertNotIn("dependency bump commit", out)
+
+    def test_a_fix_commit_with_a_code_change_needs_a_test(self):
+        self.person_commit("fix: bump serde", extra={"crate/src/lib.rs": "pub fn f() { }\n"})
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+
+    def test_manifest_changes_that_are_more_than_a_version_need_a_test(self):
+        for label, toml in (
+                ("a feature", self.TOML_BUMP.replace('["rt"]', '["rt", "fs"]')),
+                ("a new dependency", self.TOML_BUMP.replace('tempfile = "3.1"', 'tempfile = "3.1"\nextra = "1.0"')),
+                ("a removed dependency", self.TOML_BUMP.replace('tempfile = "3.1"\n', "")),
+                ("the package version", self.TOML_BUMP.replace('version = "0.1.0"', 'version = "0.2.0"')),
+                ("a profile", self.TOML_BUMP + '\n[profile.release]\nopt-level = 3\n')):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.person_commit("build(deps): bump serde", toml=toml)
+                code, out = self.run_range()
+                self.assert_needs_a_test(out, code)
+
+    def test_a_build_deps_commit_with_any_other_file_needs_a_test(self):
+        for label, extra in (("a source file", {"crate/src/lib.rs": "pub fn f() { }\n"}),
+                             ("a build script", {"crate/build.rs": "fn main() {}\n"}),
+                             ("a workflow", {".github/workflows/ci.yml": "name: x\n"}),
+                             ("a script", {"scripts/tool.py": "print(1)\n"})):
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.person_commit("build(deps): bump serde", extra=extra)
+                code, out = self.run_range()
+                self.assert_needs_a_test(out, code)
+
+    def test_a_failing_suite_refuses_the_build_deps_commit(self):
+        self.person_commit("build(deps): bump serde")
+        code, out = self.run_range("exit 1")
+        self.assert_needs_a_test(out, code)
+        self.assertIn("refactor exemption refused: the suite did not pass", out)
+
+    def test_a_changed_or_deleted_test_file_refuses_the_build_deps_commit(self):
+        self.r.write("scripts/tests/t_old.sh", "exit 0\n")
+        self.base = self.r.commit("base with a test")
+        self.person_commit("build(deps): bump serde", extra={"scripts/tests/t_old.sh": "# a comment\nexit 0\n"})
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("EXEMPT: no test required", out)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.person_commit("build(deps): bump serde", remove=("scripts/tests/t_old.sh",))
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+
+    def test_a_named_commit_or_a_fixes_test_trailer_is_not_exempt(self):
+        sha = self.person_commit("build(deps): bump serde\n\nFixes-Test: whatever")
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        sha = self.person_commit("build(deps): bump serde")
+        code, out = self.r.check("--commit", sha, "--suite-cmd", self.SUITE)
+        self.assert_needs_a_test(out, code)
+
+    def test_a_pull_request_titled_fix_with_a_code_change_needs_a_test_as_a_whole(self):
+        code, out, _ = self.mixed_pull_request(follow_extra={"crate/src/lib.rs": "pub fn f() { }\n"}, title="fix: bump serde")
+        self.assertEqual(code, 1, out)
+        _, _, rest = out.partition("== pull request")
+        self.assertTrue(rest, out)
+        self.assertNotIn("EXEMPT: no test required", rest)
 
 
 if __name__ == "__main__":
