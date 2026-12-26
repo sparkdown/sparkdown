@@ -3205,7 +3205,9 @@ class DependabotBumpTest(unittest.TestCase):
         self.assertEqual(out.count("DEPENDABOT EXEMPT: no test required"), 3)
         self.assertIn("== pull request", out)
 
-    def test_a_pull_request_with_a_commit_by_another_author_is_not_exempt_as_a_whole(self):
+    def test_a_pull_request_with_a_commit_by_another_author_keeps_that_commit_checked(self):
+        # The pull request as a whole is a manifest and lockfile change only, so it is exempt as a whole. The commit
+        # by the other author adds a crate on its own, so that commit still needs a test and the run fails.
         self.r.sh("git", "checkout", "-q", "-b", "topic")
         self.r.write("crate/Cargo.toml", self.TOML_BUMP)
         self.r.write("crate/Cargo.lock", self.CARGO_ADD)
@@ -3216,10 +3218,154 @@ class DependabotBumpTest(unittest.TestCase):
         self.assertEqual(code, 1, out)
         first, _, rest = out.partition("== pull request")
         self.assertIn("DEPENDABOT EXEMPT: no test required", first)
+        self.assertIn("== commit", first)
+        self.assertIn("adds or changes no test", first.split("== commit", 2)[2])
         self.assertNotIn("DEPENDABOT EXEMPT: no test required", rest)
-        self.assertIn("adds or changes no test", rest)
+        self.assertIn("REFACTOR EXEMPT: no test required", rest)
 
-    # ---- the pure parts
+
+class PullRequestBumpTest(DependabotBumpTest):
+    """The pull request is checked as one change (the squash). When that whole change is a modified manifest
+    (dependency versions only) and/or a modified lockfile, it gets the full suite on both sides even when its commits
+    are not all by dependabot[bot]. A single commit by another author, a manifest change that is more than a
+    dependency version, any other file, a failing suite or a removed test keeps the normal rule."""
+
+    # A later lockfile-only commit by a person that moves an existing crate back (a dependency bump on its own).
+    CARGO_ADD_BACK = DependabotBumpTest.CARGO_ADD.replace('"ccc"', '"ddd"')
+
+    def mixed_pull_request(self, follow_lock=None, follow_extra=None, follow_toml=None, title=None, suite=None):
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        self.commit_as(self.BOT, "build(deps): bump serde")
+        self.r.write("crate/Cargo.lock", follow_lock if follow_lock is not None else self.CARGO_ADD_BACK)
+        if follow_toml is not None:
+            self.r.write("crate/Cargo.toml", follow_toml)
+        for path, text in (follow_extra or {}).items():
+            self.r.write(path, text)
+        head = self.commit_as("t@example.com", "build(deps): regenerate the lockfile", name="t")
+        extra = ("--pr-title", title) if title else ()
+        code, out = self.r.check("--base-ref", "main", "--head", "HEAD", "--pr-title", title or "build(deps): bump the group",
+                                 "--suite-cmd", suite or self.SUITE)
+        return code, out, head
+
+    def assert_pr_exempt(self, out, head):
+        first, _, rest = out.partition("== pull request")
+        self.assertIn("DEPENDABOT EXEMPT: no test required", first)
+        self.assertIn("REFACTOR EXEMPT: no test required", first)
+        self.assertTrue(rest, out)
+        self.assertIn("pull request dependency bump: running the full suite", rest)
+        self.assertIn(f"REFACTOR EXEMPT: no test required for {head[:9]}", rest)
+        self.assertNotIn("adds or changes no test", out)
+
+    # ---- exempt as a whole
+
+    def test_a_follow_up_lockfile_commit_by_a_person_is_exempt_as_a_whole(self):
+        code, out, head = self.mixed_pull_request()
+        self.assertEqual(code, 0, out)
+        self.assert_pr_exempt(out, head)
+        self.assertIn("RESULT: PASS", out)
+
+    def test_a_follow_up_that_adds_a_crate_is_exempt_as_a_whole_when_that_commit_is_exempt_too(self):
+        # The follow-up only moves existing crates here; the crate is added by the dependabot commit.
+        code, out, head = self.mixed_pull_request(follow_lock=self.CARGO_ADD.replace('"ccc"', '"eee"'))
+        self.assertEqual(code, 0, out)
+        self.assert_pr_exempt(out, head)
+
+    def test_a_pull_request_by_a_person_only_is_exempt_as_a_whole(self):
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        head = self.commit_as("t@example.com", "build(deps): bump serde", name="t")
+        code, out = self.pull_request()
+        _, _, rest = out.partition("== pull request")
+        self.assertIn(f"REFACTOR EXEMPT: no test required for {head[:9]}", rest)
+        # The single commit by the person still needs a test.
+        self.assertEqual(code, 1, out)
+        self.assertIn("adds or changes no test", out.partition("== pull request")[0])
+
+    def test_an_npm_pull_request_with_a_follow_up_by_a_person_is_exempt_as_a_whole(self):
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write("pkg/package.json", self.PKG_BUMP)
+        self.r.write("pkg/package-lock.json", json.dumps(self.NPM_ADD) + "\n")
+        self.commit_as(self.BOT, "build(deps): bump left-pad")
+        lock = json.loads(json.dumps(self.NPM_ADD))
+        lock["packages"]["node_modules/left-pad"]["integrity"] = "sha512-z"
+        self.r.write("pkg/package-lock.json", json.dumps(lock) + "\n")
+        head = self.commit_as("t@example.com", "build(deps): refresh the lockfile", name="t")
+        code, out = self.pull_request()
+        self.assertEqual(code, 0, out)
+        self.assert_pr_exempt(out, head)
+
+    def test_the_plan_installs_the_tools_for_the_pull_request(self):
+        self.mixed_pull_request()
+        code, out = self.r.check("--base-ref", "main", "--head", "HEAD", "--pr-title", "build(deps): bump the group", "--plan")
+        self.assertEqual(code, 0, out)
+
+    # ---- not exempt as a whole
+
+    def assert_pr_needs_a_test(self, code, out):
+        self.assertEqual(code, 1, out)
+        _, _, rest = out.partition("== pull request")
+        self.assertTrue(rest, out)
+        self.assertNotIn("pull request dependency bump", rest)
+        self.assertNotIn("EXEMPT: no test required", rest)
+
+    def test_a_code_change_in_the_pull_request_needs_a_test(self):
+        for label, extra in (("a source file", {"crate/src/lib.rs": "pub fn f() { }\n"}),
+                             ("a build script", {"crate/build.rs": "fn main() {}\n"}),
+                             ("a workflow", {".github/workflows/ci.yml": "name: x\n"}),
+                             ("an npmrc", {"pkg/.npmrc": "ignore-scripts=false\n"})):
+            with self.subTest(label):
+                self.r.sh("git", "checkout", "-q", "--detach", self.base)
+                for b in self.r.sh("git", "branch", "--list", "topic").split():
+                    self.r.sh("git", "branch", "-D", "topic")
+                code, out, _ = self.mixed_pull_request(follow_extra=extra)
+                self.assert_pr_needs_a_test(code, out)
+
+    def test_a_manifest_change_that_is_more_than_a_version_needs_a_test_as_a_whole(self):
+        for label, toml in (
+                ("a feature", self.TOML_BUMP.replace('["rt"]', '["rt", "fs"]')),
+                ("a new dependency", self.TOML_BUMP.replace('tempfile = "3.1"', 'tempfile = "3.1"\nextra = "1.0"')),
+                ("the package version", self.TOML_BUMP.replace('version = "0.1.0"', 'version = "0.2.0"')),
+                ("a profile", self.TOML_BUMP + '\n[profile.release]\nopt-level = 3\n')):
+            with self.subTest(label):
+                self.r.sh("git", "checkout", "-q", "--detach", self.base)
+                for b in self.r.sh("git", "branch", "--list", "topic").split():
+                    self.r.sh("git", "branch", "-D", "topic")
+                code, out, _ = self.mixed_pull_request(follow_toml=toml)
+                self.assert_pr_needs_a_test(code, out)
+
+    def test_a_failing_suite_refuses_the_pull_request_exemption(self):
+        code, out, _ = self.mixed_pull_request(suite="exit 1")
+        self.assertEqual(code, 1, out)
+        _, _, rest = out.partition("== pull request")
+        self.assertIn("refactor exemption refused: the suite did not pass", rest)
+        self.assertNotIn("EXEMPT: no test required", rest)
+
+    def test_a_test_file_change_in_the_pull_request_needs_a_test(self):
+        code, out, _ = self.mixed_pull_request(follow_extra={"scripts/tests/t_new.sh": "exit 0\n"})
+        self.assert_pr_needs_a_test(code, out)
+
+    def test_a_deleted_test_file_in_the_pull_request_needs_a_test(self):
+        self.r.write("scripts/tests/t_old.sh", "exit 0\n")
+        self.base = self.r.commit("base with a test")
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        self.commit_as(self.BOT, "build(deps): bump serde")
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD_BACK)
+        os.remove(os.path.join(self.r.dir, "scripts", "tests", "t_old.sh"))
+        self.commit_as("t@example.com", "build(deps): regenerate the lockfile", name="t")
+        code, out = self.pull_request()
+        self.assert_pr_needs_a_test(code, out)
+
+    def test_a_single_commit_by_a_person_still_needs_a_test(self):
+        self.r.write("crate/Cargo.toml", self.TOML_BUMP)
+        self.r.write("crate/Cargo.lock", self.CARGO_ADD)
+        self.commit_as("t@example.com", "build(deps): bump serde", name="t")
+        code, out = self.run_range()
+        self.assert_needs_a_test(out, code)
 
     def test_manifest_versions_only(self):
         f = cft.manifest_versions_only

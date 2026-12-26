@@ -420,12 +420,12 @@ def lockfile_readable(name, text):
         return False
 
 
-def dependabot_bump(repo, unit):
-    """True when the unit is by dependabot[bot] (unit.authors) and every changed path is a modified Cargo.toml or
-    package.json that differs from its parent only in dependency versions, or a modified Cargo.lock or
-    package-lock.json that parses. Any other path, a symlink, a new or deleted file, a trailer-marked fix or a
-    commit named with --commit does not qualify."""
-    if unit.forced or unit.old_rule or not unit.changes or not dependabot_author(unit.authors):
+def manifest_lockfile_only(repo, unit):
+    """True when every changed path is a modified Cargo.toml or package.json that differs from its parent only in
+    dependency versions, or a modified Cargo.lock or package-lock.json that parses. The author is not considered.
+    Any other path, a symlink, a new or deleted file, a trailer-marked fix or a commit named with --commit does
+    not qualify."""
+    if unit.forced or unit.old_rule or not unit.changes:
         return False
     for c in unit.changes:
         name = c.path.rsplit("/", 1)[-1]
@@ -443,6 +443,23 @@ def dependabot_bump(repo, unit):
             return False
     return True
 
+
+
+def dependabot_bump(repo, unit):
+    """True when the unit is by dependabot[bot] (unit.authors) and manifest_lockfile_only holds."""
+    return dependabot_author(unit.authors) and manifest_lockfile_only(repo, unit)
+
+
+# The pull request is checked as one change, because it is squash-merged. A pull request that changes only manifests
+# (dependency versions only) and lockfiles is a dependency bump as a whole even when its commits are not all by
+# dependabot[bot], for example when a later commit regenerates a lockfile. It gets the same full suite on both sides.
+PR_BUMP_KIND = "pull request dependency bump"
+
+
+def pull_request_bump(repo, unit):
+    """True when the unit is the pull request as a whole and every changed path is a modified manifest or lockfile,
+    as for a bump by dependabot[bot]. A single commit keeps the author rule."""
+    return unit.label == "pull request" and manifest_lockfile_only(repo, unit)
 
 
 def gate_support_reason(path):
@@ -1339,7 +1356,7 @@ def exemption_candidate(repo, unit):
     subject = unit.message.splitlines()[0] if unit.message.strip() else ""
     if unit.forced or unit.old_rule or trailer(unit.message, "Fixes-Test") is not None:
         return False
-    if REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit) or dependabot_bump(repo, unit):
+    if REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit) or dependabot_bump(repo, unit) or pull_request_bump(repo, unit):
         return True
     return (not FIX_SUBJECT_RE.match(subject) and bool(unit.changes) and not test_only_blockers(
         unit.changes, lambda path: rust_file_changes_only_in_test_mods(repo, unit.parent, unit.sha, path)))
@@ -1373,6 +1390,11 @@ def check_unit(runner, unit, say):
         # A bump by dependabot[bot] that the stricter rule above does not take (it adds or drops a crate or a package).
         if not refactor_path and dependabot_bump(runner.repo, unit) and refactor_exempt(runner, unit, say, DEPENDABOT_KIND):
             return "dependabot"
+        # The pull request as a whole, when it is a manifest and lockfile change only and not every commit is by
+        # dependabot[bot].
+        if (not refactor_path and unit.label == "pull request" and not dependabot_author(unit.authors)
+                and pull_request_bump(runner.repo, unit) and refactor_exempt(runner, unit, say, PR_BUMP_KIND)):
+            return "refactor"
     if not unit.forced and fixes_test is None and not unit.old_rule and not FIX_SUBJECT_RE.match(subject):
         if test_only_exempt(runner, unit, say):
             return "testonly"
