@@ -1152,7 +1152,7 @@ pub fn write_file(path: &str, content: &str) -> Result<(), AppError> {
 ///   `/tmp`), size-checked, and only then copied in place with
 ///   `cat stage > target`. The network can no longer truncate the target.
 ///   Against a local error (disk full) during that last copy, the original
-///   is first copied to a second private file (`.sparkdown-backup-$$`, same
+///   is first copied to a second private file (in a new private folder, same
 ///   `set -C` / `umask 077`, its size checked against the original); if the
 ///   in-place copy fails or the result is not `len` bytes, the original is
 ///   restored from that backup (`cat backup > target`, a partial new file
@@ -1193,27 +1193,34 @@ pub(crate) fn remote_write_script(path: &str, parent: &str, len: usize) -> Strin
          fi\n\
          rm -f -- \"$t\"\n\
          fi\n\
-         s=\"${{TMPDIR:-/tmp}}/.sparkdown-stage-$$\"\n\
-         b=\"${{TMPDIR:-/tmp}}/.sparkdown-backup-$$\"\n\
-         (set -C; umask 077; : > \"$s\") 2>/dev/null || exit 1\n\
-         if ! {{ cat > \"$s\" && sd_full \"$s\"; }}; then rm -f -- \"$s\"; exit 1; fi\n\
+         d=\"${{TMPDIR:-/tmp}}/.sparkdown-save-{save_id}\"\n\
+         (umask 077; mkdir -- \"$d\") 2>/dev/null || exit 1\n\
+         s=\"$d/.sparkdown-stage-file\"\n\
+         b=\"$d/.sparkdown-backup-file\"\n\
+         sd_clean() {{ rm -f -- \"$s\" \"$b\"; rmdir -- \"$d\"; }}\n\
+         (set -C; umask 077; : > \"$s\") 2>/dev/null || {{ sd_clean; exit 1; }}\n\
+         if ! {{ cat > \"$s\" && sd_full \"$s\"; }}; then sd_clean; exit 1; fi\n\
          had=0\n\
          if [ -e \"$f\" ]; then\n\
          had=1\n\
-         (set -C; umask 077; : > \"$b\") 2>/dev/null || {{ rm -f -- \"$s\"; exit 1; }}\n\
+         (set -C; umask 077; : > \"$b\") 2>/dev/null || {{ sd_clean; exit 1; }}\n\
          if ! {{ cat -- \"$f\" > \"$b\" && [ \"$(sd_sz \"$f\")\" -eq \"$(sd_sz \"$b\")\" ]; }}; then\n\
-         rm -f -- \"$s\" \"$b\"; exit 1\n\
+         sd_clean; exit 1\n\
          fi\n\
          fi\n\
-         if cat -- \"$s\" > \"$f\" && sd_full \"$f\"; then rm -f -- \"$s\" \"$b\"; exit 0; fi\n\
+         if cat -- \"$s\" > \"$f\" && sd_full \"$f\"; then sd_clean; exit 0; fi\n\
          rm -f -- \"$s\"\n\
          if [ \"$had\" = 1 ]; then\n\
-         if cat -- \"$b\" > \"$f\" && [ \"$(sd_sz \"$f\")\" -eq \"$(sd_sz \"$b\")\" ]; then rm -f -- \"$b\"\n\
+         if cat -- \"$b\" > \"$f\" && [ \"$(sd_sz \"$f\")\" -eq \"$(sd_sz \"$b\")\" ]; then sd_clean\n\
          else echo \"sparkdown: write failed; original kept in $b\" >&2; fi\n\
-         elif [ ! -L \"$f\" ]; then rm -f -- \"$f\"; fi\n\
+         else\n\
+         if [ ! -L \"$f\" ]; then rm -f -- \"$f\"; fi\n\
+         sd_clean\n\
+         fi\n\
          exit 1\n\
          )",
         path = shell_quote(path),
+        save_id = crate::windows::random_hex(),
         parent = shell_quote(parent),
     )
 }
@@ -3687,19 +3694,17 @@ Host *.example.com
         assert!(s.contains("rm -f -- \"$t\"; exit 1"), "{s}");
         // Fallback: staged + checked before the in-place copy; never a bare
         // `cat > "$f"` straight from stdin.
-        assert!(s.contains("${TMPDIR:-/tmp}/.sparkdown-stage-$$"), "{s}");
+        assert!(s.contains("${TMPDIR:-/tmp}/.sparkdown-save-"), "{s}");
         assert!(s.contains("cat > \"$s\" && sd_full \"$s\"; }"), "{s}");
         assert!(!s.contains("cat > \"$f\""), "{s}");
         // The original is backed up (private, no-clobber) before the
         // in-place copy, and the copy is size-checked; on failure it is
         // restored from the backup.
-        assert!(s.contains("${TMPDIR:-/tmp}/.sparkdown-backup-$$"), "{s}");
+        assert!(s.contains(r#"b="$d/.sparkdown-backup-file""#), "{s}");
         assert!(s.contains("(set -C; umask 077; : > \"$b\")"), "{s}");
         assert!(s.contains("cat -- \"$f\" > \"$b\""), "{s}");
         assert!(
-            s.contains(
-                "cat -- \"$s\" > \"$f\" && sd_full \"$f\"; then rm -f -- \"$s\" \"$b\"; exit 0"
-            ),
+            s.contains("cat -- \"$s\" > \"$f\" && sd_full \"$f\"; then sd_clean; exit 0"),
             "{s}"
         );
         assert!(s.contains("cat -- \"$b\" > \"$f\""), "{s}");
@@ -3761,7 +3766,9 @@ Host *.example.com
             .filter_map(Result::ok)
             .filter(|e| {
                 let n = e.file_name().to_string_lossy().into_owned();
-                n.contains("sparkdown-tmp") || n.contains("sparkdown-stage")
+                n.contains("sparkdown-tmp")
+                    || n.contains("sparkdown-stage")
+                    || n.contains("sparkdown-save-")
             })
             .count()
     }
@@ -4049,7 +4056,13 @@ Host *.example.com
         assert!(!out.status.success());
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("original kept in"), "{err}");
-        let kept: Vec<_> = std::fs::read_dir(&stage)
+        let kept_dirs: Vec<_> = std::fs::read_dir(&stage)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(kept_dirs.len(), 1, "{kept_dirs:?}");
+        let kept: Vec<_> = std::fs::read_dir(&kept_dirs[0])
             .unwrap()
             .filter_map(Result::ok)
             .map(|e| e.path())
@@ -4059,27 +4072,27 @@ Host *.example.com
         assert_eq!(std::fs::read(&kept[0]).unwrap(), b"the original body");
         let mode = std::fs::metadata(&kept[0]).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        std::fs::remove_file(&kept[0]).unwrap();
+        std::fs::remove_dir_all(&kept_dirs[0]).unwrap();
 
-        // A pre-existing backup name (squatter / stale file) is not
-        // clobbered: the write fails before the target is touched.
+        // Existing files under the earlier process-id names are left alone,
+        // and the write still succeeds.
         std::fs::write(&target, "the original body").unwrap();
-        // Hook: pre-create the backup file for this shell's $$.
-        let squat = r#"touch "$TMPDIR/.sparkdown-backup-$$""#;
-        let out = run_write_script_with(&target, 12, b"new contents", Some(&stage), squat);
-        assert!(!out.status.success());
-        assert_eq!(std::fs::read(&target).unwrap(), b"the original body");
-        // Only the squatter's file remains; our stage file is gone.
+        let existing = r#"touch "$TMPDIR/.sparkdown-stage-$$" "$TMPDIR/.sparkdown-backup-$$""#;
+        let out = run_write_script_with(&target, 12, b"new contents", Some(&stage), existing);
+        assert!(out.status.success());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
         let left: Vec<_> = std::fs::read_dir(&stage)
             .unwrap()
             .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .map(|e| e.path())
             .collect();
-        assert_eq!(left.len(), 1, "{left:?}");
-        assert!(left[0].starts_with(".sparkdown-backup-"), "{left:?}");
+        assert_eq!(left.len(), 2, "{left:?}");
+        for e in &left {
+            assert_eq!(std::fs::metadata(e).unwrap().len(), 0);
+            std::fs::remove_file(e).unwrap();
+        }
 
         // Normal fallback still works and cleans up.
-        let _ = std::fs::remove_file(stage.join(&left[0]));
         let out = run_write_script(&target, 12, b"new contents", Some(&stage));
         assert!(
             out.status.success(),
@@ -4090,6 +4103,54 @@ Host *.example.com
         assert_eq!(write_leftovers(&stage), 0);
 
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_write_fallback_stages_files_in_a_new_private_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fresh_test_dir("remote-write-private-folder");
+        let stage = dir.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let target = dir.join("t.md");
+        std::fs::write(&target, "the original body").unwrap();
+        // Leave the backup in place so the folder used for the save can be read.
+        let hook = r#"cp() { return 1; }; cat() { case "$2" in *sparkdown-stage-*|*sparkdown-backup-*) printf 'x'; return 1 ;; esac; command cat "$@"; }"#;
+        let out = run_write_script_with(&target, 12, b"new contents", Some(&stage), hook);
+        let entries: Vec<_> = std::fs::read_dir(&stage)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(!out.status.success());
+        assert_eq!(entries.len(), 1);
+        let folder = &entries[0];
+        let meta = std::fs::symlink_metadata(folder).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        let backup = folder.join(".sparkdown-backup-file");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"the original body");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).contains(backup.to_str().unwrap()),
+            true
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+
+        // Each save uses a different folder name.
+        let first = remote_write_script(target.to_str().unwrap(), dir.to_str().unwrap(), 1);
+        let second = remote_write_script(target.to_str().unwrap(), dir.to_str().unwrap(), 1);
+        assert_ne!(first, second);
+
+        let out = run_write_script_with(
+            &target,
+            12,
+            b"new contents",
+            Some(&stage),
+            "cp() { return 1; };",
+        );
+        assert!(out.status.success());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
+        assert_eq!(std::fs::read_dir(&stage).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
