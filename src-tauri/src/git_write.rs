@@ -1339,7 +1339,8 @@ pub(crate) fn fetch_impl(root: &str, extra: ExtraEnv) -> Result<FetchOutcome, Gi
     // Fixed overrides after the neutralisers. Transports are an allow list:
     // everything is refused except the ones named here, so a transport name
     // spelled in another case is refused too.
-    let fixed: [(&str, &str); 9] = [
+    // A background fetch does not start automatic repository maintenance.
+    let fixed: [(&str, &str); 12] = [
         ("credential.interactive", "false"),
         ("core.fsmonitor", "false"),
         ("core.hooksPath", "/dev/null"),
@@ -1349,6 +1350,9 @@ pub(crate) fn fetch_impl(root: &str, extra: ExtraEnv) -> Result<FetchOutcome, Gi
         ("protocol.ssh.allow", "always"),
         ("protocol.git.allow", "always"),
         ("protocol.file.allow", "always"),
+        ("gc.auto", "0"),
+        ("maintenance.auto", "false"),
+        ("gc.recentObjectsHook", ""),
     ];
     let mut overrides = neutralisers;
     overrides.extend(
@@ -3959,6 +3963,24 @@ mod tests {
         assert!(r.needs_confirmation.is_none(), "{r:?}");
         let r = pull_impl(&root(&sb), &env).unwrap();
         assert!(r.needs_confirmation.is_none(), "{r:?}");
+    }
+
+    #[test]
+    fn gc_recent_objects_hook_stops_background_fetch_and_asks_before_pull_or_push() {
+        let sb = sandbox();
+        let env = sb.env();
+        set_local(&sb, "gc.recentObjectsHook", "true");
+        assert_eq!(fetch_impl(&root(&sb), &env).unwrap(), FetchOutcome::Skipped);
+        let pulled = pull_impl(&root(&sb), &env).unwrap();
+        let pushed = push_impl(&root(&sb), &env).unwrap();
+        for r in [&pulled, &pushed] {
+            let names: Vec<String> = r
+                .needs_confirmation
+                .as_ref()
+                .map(|c| c.keys.iter().map(|k| k.key.clone()).collect())
+                .unwrap_or_default();
+            assert_eq!(names, vec!["gc.recentobjectshook".to_string()]);
+        }
     }
 
     #[test]
