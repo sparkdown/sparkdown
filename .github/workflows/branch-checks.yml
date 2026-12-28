@@ -1,0 +1,68 @@
+name: Branch checks
+
+on:
+  push:
+    branches: [wip/dec28-fixes-v2-checks]
+
+permissions:
+  contents: read
+
+jobs:
+  fix-tests:
+    name: Fix commits have a test that fails on the parent
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: d4073a08ecc5affe17486acc2a7904b65d377504
+          fetch-depth: 0
+          persist-credentials: false
+      - name: List the commits to check and their tests
+        id: plan
+        run: python3 scripts/check-fix-tests.py --range c7b91ee02064062d05edfdae98adcd7101061718..d4073a08ecc5affe17486acc2a7904b65d377504 --plan
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: ${{ steps.plan.outputs.node_dirs != '' }}
+        with:
+          node-version: "22.22.2"
+      - name: Install npm packages
+        if: ${{ steps.plan.outputs.node_dirs != '' }}
+        env:
+          NODE_DIRS: ${{ steps.plan.outputs.node_dirs }}
+        run: |
+          for d in $NODE_DIRS; do (cd "$d" && npm ci); done
+      - name: Install Tauri system dependencies
+        if: ${{ steps.plan.outputs.needs_rust == 'true' }}
+        run: |
+          scripts/ci-apt-install.sh 3 150 libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev build-essential libssl-dev
+      - name: Run each commit's tests on the parent and on the fix
+        if: ${{ steps.plan.outputs.fix_units != '0' }}
+        run: python3 scripts/check-fix-tests.py --range c7b91ee02064062d05edfdae98adcd7101061718..d4073a08ecc5affe17486acc2a7904b65d377504
+
+  scenarios:
+    name: Scenario changes stand alone
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: d4073a08ecc5affe17486acc2a7904b65d377504
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the changed paths
+        run: |
+          set -euo pipefail
+          DIR=.cursor/skills/verify-sparkdown/scenarios/
+          for c in $(git rev-list c7b91ee02064062d05edfdae98adcd7101061718..d4073a08ecc5affe17486acc2a7904b65d377504); do
+            files=$(git diff --no-renames --name-only "$c^" "$c")
+            inside=$(echo "$files" | grep -c "^$DIR" || true)
+            outside=$(echo "$files" | grep -v "^$DIR" | grep -c . || true)
+            echo "$c changed: $inside in the scenario set, $outside elsewhere"
+            if [ "$inside" -gt 0 ]; then
+              echo "::error::$c changes the scenario set"
+              exit 1
+            fi
+          done
+          python3 scripts/check-wording.py --base c7b91ee02064062d05edfdae98adcd7101061718 --head d4073a08ecc5affe17486acc2a7904b65d377504 --skip-bots
+          python3 scripts/check-commit-prefix.py --base c7b91ee02064062d05edfdae98adcd7101061718 --head d4073a08ecc5affe17486acc2a7904b65d377504 --skip-bots
