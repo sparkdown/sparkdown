@@ -1440,6 +1440,11 @@ pub(crate) fn remote_filter_neutralizers_env(
         result.push_str(&format!("GIT_CONFIG_KEY_{}={} ", i, shell_quote(key)));
         result.push_str(&format!("GIT_CONFIG_VALUE_{}={} ", i, shell_quote(value)));
     }
+    // Git before 2.31 reads GIT_CONFIG_PARAMETERS only.
+    result.push_str(&format!(
+        "GIT_CONFIG_PARAMETERS={} ",
+        shell_quote(&crate::git::git_config_parameters(&pairs))
+    ));
     result
 }
 
@@ -2208,6 +2213,40 @@ mod exec_tests {
         assert!(run(""), "control: the driver runs without the overrides");
         assert!(!run(&env), "the driver must not run with the overrides");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_driver_overrides_apply_without_git_config_count() {
+        let dir = scratch_dir("remote-config-parameters");
+        let filters: BTreeSet<String> = ["demo".to_string(), "x=y".to_string()].into();
+        let diffs: BTreeSet<String> = ["text".to_string()].into();
+        let env = remote_filter_neutralizers_env(&filters, &diffs);
+        // Drop the variables that Git before 2.31 ignores.
+        let params = env
+            .split_once("GIT_CONFIG_PARAMETERS=")
+            .map(|(_, rest)| format!("GIT_CONFIG_PARAMETERS={rest}"))
+            .unwrap_or_default();
+        let out = local_exec(&format!(
+            "cd {} && env -u GIT_CONFIG_COUNT {}git config --get-regexp '^(filter|diff)\\.'",
+            shell_quote(dir.to_str().unwrap()),
+            params
+        ))
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status, 0);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).contains("filter.demo.required false"),
+            true
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).contains("filter.x=y.clean"),
+            true
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).contains("diff.text.textconv"),
+            true
+        );
     }
 
     #[test]
