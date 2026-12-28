@@ -1099,21 +1099,27 @@ fn repo_config_exec_entries(root: &Path, extra: ExtraEnv) -> Result<Vec<RepoComm
         .env("PATH", crate::context::login_shell_path())
         .env("LC_ALL", "C")
         .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .args(READ_GIT_OVERRIDES)
         .args(["config", "--show-scope", "--includes", "--null", "--list"]);
     for (k, v) in extra {
         cmd.env(k, v);
     }
-    let output = cmd.output().map_err(|_| ())?;
-    if !output.status.success() {
-        return Err(());
-    }
+    // Included files can take any length of time to read; stop at a deadline
+    // and treat that like any other failed listing.
+    let stdout =
+        match crate::mcp::run_command_bytes_with_timeout(cmd, root, Duration::from_secs(20), None)
+            .map_err(|_| ())?
+        {
+            crate::mcp::RawOutcome::Exited {
+                code: Some(0),
+                stdout,
+                ..
+            } => stdout,
+            _ => return Err(()),
+        };
     let mut keys = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut parts = output.stdout.split(|b| *b == 0);
+    let mut parts = stdout.split(|b| *b == 0);
     while let Some(scope_b) = parts.next() {
         if scope_b.is_empty() {
             continue;
@@ -2891,6 +2897,64 @@ mod tests {
             r.starts_with("file:6:"),
             "regular file fingerprint changed, got {r:?}"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn repo_config_listing_ends_when_an_included_file_does_not_answer() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let sb = sandbox();
+        let env: Vec<(String, String)> = sb
+            .env()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let fifo = sb.work.join(".git").join("pipe");
+        let status = crate::proc::command("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+        set_config(&sb, "include.path", "pipe");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let work = sb.work.clone();
+        let worker = std::thread::spawn(move || {
+            let env: Vec<(&str, &str)> =
+                env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let _ = tx.send(repo_config_exec_entries(&work, &env).map(|keys| keys.len()));
+        });
+        let first = rx.recv_timeout(Duration::from_secs(25));
+        let finished = first.is_ok();
+        let mut result = first.ok();
+        if !finished {
+            // Let a listing that is still waiting finish, so the test can end.
+            for _ in 0..50 {
+                if let Ok(mut f) = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                {
+                    let _ = f.write_all(b"# end\n");
+                }
+                if let Ok(r) = rx.recv_timeout(Duration::from_millis(100)) {
+                    result = Some(r);
+                    break;
+                }
+            }
+        }
+        if result.is_some() {
+            let _ = worker.join();
+        }
+        assert!(finished);
+        assert_eq!(result, Some(Err(())));
+
+        // An ordinary included file is still read.
+        let included = sb.work.join(".git").join("included");
+        fs::write(&included, "[core]\n\teditor = true\n").unwrap();
+        set_config(&sb, "include.path", "included");
+        let env = sb.env();
+        let keys = repo_config_exec_entries(&sb.work, &env).unwrap();
+        assert!(keys.iter().any(|k| k.key == "core.editor"));
     }
 
     #[test]
