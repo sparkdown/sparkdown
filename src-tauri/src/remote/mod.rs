@@ -624,6 +624,14 @@ pub async fn remote_connect(
         // file bridge.
         // The local end is this window's own socket (#64), so remote agents
         // reach this window's folder only.
+        // Drop the previous machine's editor snapshot before the new forward
+        // starts; the frontend publishes the new one after the switch.
+        {
+            use tauri::Manager;
+            if let Some(state) = app.try_state::<Arc<crate::mcp::McpState>>() {
+                state.clear_window_snapshot(&label);
+            }
+        }
         #[cfg(unix)]
         let local = crate::mcp::running_socket_path()
             .and_then(|_| crate::mcp::window_socket(&app, &label))
@@ -2410,6 +2418,20 @@ mod tests {
     use super::*;
 
     use super::TEST_SESSION_LOCK as TEST_LOCK;
+
+    #[test]
+    fn remote_connect_clears_the_editor_snapshot_before_starting_the_forward() {
+        let source = include_str!("mod.rs");
+        let start = source.find("pub async fn remote_connect(").unwrap();
+        let body = &source[start..];
+        let end = body.find("\n}\n").unwrap();
+        let body = &body[..end];
+        let clear = body.find(concat!("clear_window_", "snapshot(&label)"));
+        let forward = body
+            .find(concat!("mcp_forward_", "start(&session"))
+            .unwrap();
+        assert_eq!(clear.is_some_and(|at| at < forward), true);
+    }
 
     #[test]
     fn a_panic_while_holding_the_session_lock_does_not_fail_later_lockers() {

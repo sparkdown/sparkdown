@@ -134,6 +134,19 @@ impl McpState {
         }
     }
 
+    /// Clear a window's editor snapshot when the window moves to another
+    /// machine, keeping its sharing setting until the frontend publishes again.
+    pub fn clear_window_snapshot(&self, label: &str) {
+        if let Ok(mut g) = self.snapshots.lock() {
+            if let Some(snap) = g.get_mut(label) {
+                *snap = Snapshot {
+                    enabled: snap.enabled,
+                    ..Snapshot::default()
+                };
+            }
+        }
+    }
+
     /// "Share editor context with agents" was switched off: drop every
     /// window's cached text and mark each snapshot off, so a window that
     /// does not publish again still answers with the refusal.
@@ -4086,6 +4099,28 @@ mod tests {
         state.release_window("w-a");
         assert!(state.snapshot_of("w-a").workspace_root.is_none());
         assert!(state.snapshot_of("other").tabs.is_empty());
+    }
+
+    #[test]
+    fn clearing_a_window_snapshot_keeps_sharing_setting_and_other_windows() {
+        let state = McpState::new();
+        let mut local = snap();
+        local.enabled = false;
+        publish_for(&state, "w-a", local);
+        publish_for(&state, "w-b", snap());
+
+        state.clear_window_snapshot("w-a");
+
+        let after = state.snapshot_of("w-a");
+        assert_eq!(after.workspace_root, None);
+        assert_eq!(after.active_path, None);
+        assert_eq!(after.selection, None);
+        assert_eq!(after.tabs.len(), 0);
+        assert_eq!(after.enabled, false);
+        assert_eq!(
+            state.snapshot_of("w-b").tabs[0].content.as_deref(),
+            Some("live text")
+        );
     }
 
     fn snap() -> Snapshot {
