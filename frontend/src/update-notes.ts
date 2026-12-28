@@ -14,7 +14,28 @@ import { trapFocus } from './modal';
 /** Longest notes text shown; the rest is cut at a line end with "…". */
 export const MAX_NOTES_CHARS = 4000;
 
-const HEADING = /^(#{1,6})\s+(.*?)\s*#*\s*$/;
+function isSpace(ch: string): boolean {
+  return ch.trim() === '';
+}
+
+/** The marks and title of a heading line, read in one pass from each end. */
+function parseHeading(line: string): [string, string, string] | null {
+  let i = 0;
+  while (i < line.length && line[i] === '#') i++;
+  if (i === 0 || i > 6 || i === line.length || !isSpace(line[i])) return null;
+  const marks = line.slice(0, i);
+  while (i < line.length && isSpace(line[i])) i++;
+  let end = line.length;
+  while (end > i && isSpace(line[end - 1])) end--;
+  while (end > i && line[end - 1] === '#') end--;
+  while (end > i && isSpace(line[end - 1])) end--;
+  const title = line.slice(i, end);
+  for (let j = 0; j < title.length; j++) {
+    const c = title.charCodeAt(j);
+    if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) return null;
+  }
+  return [line, marks, title];
+}
 
 /**
  * The part of `notes` the prompt shows: the Highlights section (up to the
@@ -29,7 +50,7 @@ export function highlightsFromNotes(notes: string | null | undefined): string {
   let start = -1;
   let level = 0;
   for (let i = 0; i < lines.length; i++) {
-    const m = HEADING.exec(lines[i]);
+    const m = parseHeading(lines[i]);
     if (m && m[2].toLowerCase() === 'highlights') {
       start = i + 1;
       level = m[1].length;
@@ -40,7 +61,7 @@ export function highlightsFromNotes(notes: string | null | undefined): string {
   if (start >= 0) {
     let end = lines.length;
     for (let i = start; i < lines.length; i++) {
-      const m = HEADING.exec(lines[i]);
+      const m = parseHeading(lines[i]);
       if (m && m[1].length <= level) {
         end = i;
         break;
@@ -95,7 +116,7 @@ export function renderNotes(text: string, into: HTMLElement): void {
       endBlocks();
       continue;
     }
-    const heading = HEADING.exec(line);
+    const heading = parseHeading(line);
     if (heading) {
       endBlocks();
       const h = document.createElement('p');
