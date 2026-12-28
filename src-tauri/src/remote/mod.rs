@@ -1131,13 +1131,15 @@ pub fn write_file(path: &str, content: &str) -> Result<(), AppError> {
 /// - A symlinked target is resolved first (`readlink`, max 40 hops), so the
 ///   link stays a link and its target gets the new contents.
 /// - The temp file lives in the target's directory (same filesystem, so the
-///   final `mv -f` is a rename). It is created exclusively with `set -C`
-///   (O_EXCL) and not used if it is a symlink, so `cp` and `cat` only ever
-///   write the new file in that directory. For an existing file the already-created temp is overwritten by
+///   final `mv -f` is a rename). Its name carries a fresh random id for
+///   each save, and it is created exclusively with `set -C` (O_EXCL) under
+///   `umask 077`; nothing already at that name is removed first. Before
+///   each later open, `$t` must still be a regular file, not a symlink,
+///   and owned by this user (`sd_ok`), so `cp` and `cat` only ever write
+///   the new file in that directory. For an existing file the already-created temp is overwritten by
 ///   `cp -p`, which duplicates the original's mode bits without GNU-only
 ///   `stat`/`chmod --reference`; `cat` then replaces the contents. New
-///   files get the default umask, same as `cat >`. `[ ! -L "$t" ]` is
-///   checked again right before each later open of `$t`.
+///   files keep the temp file's owner-only mode (0600).
 /// - Length check: `len` is the exact payload size. If the SSH channel
 ///   closes early (network drop, ServerAlive kill, our write timeout), the
 ///   remote `cat` sees EOF and exits 0 with a short file; without a check
@@ -1182,16 +1184,16 @@ pub(crate) fn remote_write_script(path: &str, parent: &str, len: usize) -> Strin
          done\n\
          sd_sz() {{ wc -c < \"$1\" | tr -d ' \\t'; }}\n\
          sd_full() {{ [ \"$(sd_sz \"$1\")\" -eq \"$N\" ]; }}\n\
+         sd_ok() {{ [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ -O \"$1\" ]; }}\n\
          if [ ! -L \"$f\" ]; then\n\
-         t=\"$(dirname -- \"$f\")/.$(basename -- \"$f\").sparkdown-tmp-$$\"\n\
-         rm -f -- \"$t\"\n\
-         if (set -C; : > \"$t\") 2>/dev/null && [ ! -L \"$t\" ]; then\n\
-         if {{ if [ -e \"$f\" ]; then cp -p -- \"$f\" \"$t\"; fi; }} 2>/dev/null; then\n\
-         if [ ! -L \"$t\" ] && cat > \"$t\" && sd_full \"$t\" && [ ! -L \"$t\" ] && mv -f -- \"$t\" \"$f\"; then exit 0; fi\n\
+         t=\"$(dirname -- \"$f\")/.$(basename -- \"$f\").sparkdown-tmp-{save_id}\"\n\
+         if (set -C; umask 077; : > \"$t\") 2>/dev/null && sd_ok \"$t\"; then\n\
+         if {{ if [ -e \"$f\" ]; then cp -p -- \"$f\" \"$t\"; fi; }} 2>/dev/null && sd_ok \"$t\"; then\n\
+         if cat > \"$t\" && sd_full \"$t\" && sd_ok \"$t\" && mv -f -- \"$t\" \"$f\"; then exit 0; fi\n\
          rm -f -- \"$t\"; exit 1\n\
          fi\n\
-         fi\n\
          rm -f -- \"$t\"\n\
+         fi\n\
          fi\n\
          d=\"${{TMPDIR:-/tmp}}/.sparkdown-save-{save_id}\"\n\
          (umask 077; mkdir -- \"$d\") 2>/dev/null || exit 1\n\
@@ -3670,19 +3672,27 @@ Host *.example.com
             "{s}"
         );
         assert!(s.contains("mkdir -p -- '/home/u' || exit 1"), "{s}");
-        assert!(s.contains(".sparkdown-tmp-$$"), "{s}");
-        // The in-directory temp is created exclusively (set -C) and not
-        // used if it is a symlink.
-        assert!(s.contains("(set -C; : > \"$t\")"), "{s}");
-        assert!(s.contains("[ ! -L \"$t\" ]"), "{s}");
+        // The in-directory temp has a fresh random id in its name for each
+        // save, is created exclusively (set -C) with owner-only mode, and
+        // nothing already at that name is removed first.
+        assert!(s.contains(".sparkdown-tmp-"), "{s}");
+        assert!(!s.contains(".sparkdown-tmp-$$"), "{s}");
+        assert!(
+            s.contains("(set -C; umask 077; : > \"$t\") 2>/dev/null && sd_ok \"$t\""),
+            "{s}"
+        );
+        // Before any later open, `$t` must be a regular, non-symlink file
+        // owned by this user.
+        assert!(
+            s.contains("sd_ok() { [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ -O \"$1\" ]; }"),
+            "{s}"
+        );
         // For an existing file, `cp -p` into the already-created temp
         // duplicates mode bits (POSIX, no GNU-only `stat`/`--reference`).
         assert!(s.contains("cp -p -- \"$f\" \"$t\""), "{s}");
         // The temp must still be a regular file at each later open/rename.
         assert!(
-            s.contains(
-                "[ ! -L \"$t\" ] && cat > \"$t\" && sd_full \"$t\" && [ ! -L \"$t\" ] && mv -f -- \"$t\" \"$f\""
-            ),
+            s.contains("cat > \"$t\" && sd_full \"$t\" && sd_ok \"$t\" && mv -f -- \"$t\" \"$f\""),
             "{s}"
         );
         // The size check sits between the receive and the rename.
@@ -3779,6 +3789,73 @@ Host *.example.com
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.canonicalize().unwrap()
+    }
+
+    /// The in-folder temp file gets a fresh name for each save, is created
+    /// owner-only, and a file already sitting at the earlier process-id name
+    /// is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn remote_write_primary_temp_uses_a_fresh_owner_only_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fresh_test_dir("remote-write-primary-temp");
+        let target = dir.join("doc.md");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        // Each save names a different temp file.
+        let first = remote_write_script(target.to_str().unwrap(), dir.to_str().unwrap(), 1);
+        let second = remote_write_script(target.to_str().unwrap(), dir.to_str().unwrap(), 1);
+        let temp_name = |s: &str| {
+            let start = s.find(".sparkdown-tmp-").unwrap();
+            let rest = &s[start..];
+            rest[..rest.find('"').unwrap()].to_string()
+        };
+        assert_ne!(temp_name(&first), temp_name(&second));
+        assert!(!first.contains(".sparkdown-tmp-$$"), "{first}");
+
+        // A file at the earlier process-id name stays as it was.
+        let prelude = format!(
+            "printf 'keep' > '{}/.doc.md.sparkdown-tmp-'$$",
+            dir.display()
+        );
+        let out = run_write_script_with(&target, 12, b"new contents", None, &prelude);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640);
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".doc.md.sparkdown-tmp-")
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"keep");
+
+        // A new file gets the temp file's owner-only mode.
+        let fresh = dir.join("fresh.md");
+        let out = run_write_script(&fresh, 5, b"hello", None);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"hello");
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(write_leftovers(&dir), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A link already sitting at the in-folder temp name is never written
