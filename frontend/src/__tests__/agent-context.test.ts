@@ -12,6 +12,7 @@ vi.mock('../api', () => ({
     mcpPublish: (...a: unknown[]) => mcpPublish(...a),
     agentContextUpdate: (...a: unknown[]) => agentContextUpdate(...a),
     windowSetDirty: vi.fn(async () => undefined),
+    agentContextClear: vi.fn(async () => undefined),
   },
 }));
 
@@ -82,5 +83,26 @@ describe('AgentContextBridge origin filter', () => {
     };
     expect(snapshot.tabs).toEqual([]);
     expect(snapshot.active_path).toBeNull();
+  });
+
+  it('sends every buffer again after switching machines', async () => {
+    const { tabs, bridge } = setup();
+    tabs.setOrigin('devbox');
+    tabs.openTab('/proj/remote.md', 'remote text');
+    await bridge.publish();
+    await Promise.resolve();
+    await bridge.publish();
+    const contents = () => {
+      const snapshot = mcpPublish.mock.calls[mcpPublish.mock.calls.length - 1]?.[0] as {
+        tabs: { content: string | null }[];
+      };
+      return snapshot.tabs.map((t) => t.content);
+    };
+    expect(contents()).toEqual([null]);
+
+    await bridge.beginOriginSwitch();
+    bridge.endOriginSwitch();
+    await bridge.publish();
+    expect(contents()).toEqual(['live']);
   });
 });
