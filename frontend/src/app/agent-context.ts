@@ -35,6 +35,7 @@ export class AgentContextBridge {
   // Path → hash of the tab content last shipped to the MCP snapshot, so an
   // unchanged buffer isn't re-serialized over IPC on every cursor move.
   private publishedContentHashes = new Map<string, string>();
+  private publishGeneration = 0;
   // Bridge gate + cleanup bookkeeping: publish only after the terminal was
   // shown once this session; remember every root we wrote so quit (or
   // disabling the bridge) can remove the shadowed unsaved text from disk.
@@ -171,6 +172,7 @@ export class AgentContextBridge {
         })
       : [];
 
+    const generation = this.publishGeneration;
     void api
       .mcpPublish({
         workspace_root: root,
@@ -187,7 +189,11 @@ export class AgentContextBridge {
       // Only trust the omit-on-unchanged cache once the backend has actually
       // received this snapshot; a failed IPC leaves the backend without the
       // content we'd otherwise skip re-sending. Empty when sharing is off.
-      .then(() => { this.publishedContentHashes = enabled ? nextHashes : new Map(); }, () => {});
+      .then(() => {
+        if (generation === this.publishGeneration) {
+          this.publishedContentHashes = enabled ? nextHashes : new Map();
+        }
+      }, () => {});
 
     // Below: the file bridge (fallback for agents without MCP).
     if (!enabled) return;
@@ -271,6 +277,9 @@ export class AgentContextBridge {
   endOriginSwitch(): void {
     if (!this.switchingOrigin) return;
     this.switchingOrigin = false;
+    // The backend cleared the previous machine's snapshot: send every buffer.
+    this.publishGeneration++;
+    this.publishedContentHashes.clear();
     this.publishSoon();
   }
 }
