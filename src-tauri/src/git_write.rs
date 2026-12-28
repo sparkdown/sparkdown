@@ -2363,8 +2363,68 @@ pub(crate) fn accept_conflict_with(
     })
 }
 
+/// Removes the temporary folder that held a conflict copy.
+struct ConflictCopyDir(PathBuf);
+
+impl Drop for ConflictCopyDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn conflict_copy_dir() -> Result<ConflictCopyDir, String> {
+    for _ in 0..16 {
+        let dir = std::env::temp_dir().join(format!(
+            "sparkdown-conflict-{}",
+            crate::windows::random_hex()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(ConflictCopyDir(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("couldn't make a temp folder: {e}")),
+        }
+    }
+    Err("couldn't make a temp folder".into())
+}
+
+/// Read a regular work-tree file without following a link at its last component.
+fn read_conflict_file(abs: &Path) -> Result<Vec<u8>, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut f = opts
+        .open(abs)
+        .map_err(|e| format!("couldn't read the file: {e}"))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("couldn't read the file: {e}"))?;
+    if !meta.is_file() {
+        return Err("it is not a regular file".into());
+    }
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)
+        .map_err(|e| format!("couldn't read the file: {e}"))?;
+    Ok(bytes)
+}
+
 /// Copy the current work-tree file (or an index stage, if the file is gone)
-/// to a temp path and move that copy to the Trash.
+/// to a temp path and move that copy to the Trash. A link is copied as a link.
 fn backup_conflict_copy(
     top: &Path,
     extra: ExtraEnv,
@@ -2372,14 +2432,23 @@ fn backup_conflict_copy(
     trasher: Trasher,
     log: &mut Vec<String>,
 ) -> Result<bool, String> {
+    enum Copy {
+        Bytes(Vec<u8>),
+        Link(PathBuf),
+    }
     let abs = top.join(path);
-    let contents: Option<Vec<u8>> = match abs.symlink_metadata() {
+    let current = match abs.symlink_metadata() {
         Ok(m) if m.is_dir() => return Err("it is a folder".into()),
-        Ok(_) => std::fs::read(&abs).ok(),
-        Err(_) => None,
+        Ok(m) if m.file_type().is_symlink() => Some(Copy::Link(
+            std::fs::read_link(&abs).map_err(|e| format!("couldn't read the link: {e}"))?,
+        )),
+        Ok(m) if m.is_file() => Some(Copy::Bytes(read_conflict_file(&abs)?)),
+        Ok(_) => return Err("it is not a regular file".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("couldn't read the file: {e}")),
     };
-    let bytes = if let Some(b) = contents {
-        b
+    let copy = if let Some(c) = current {
+        c
     } else {
         let mut found = None;
         for stage in [2_u8, 3, 1] {
@@ -2392,7 +2461,7 @@ fn backup_conflict_copy(
             }
         }
         match found {
-            Some(b) => b,
+            Some(b) => Copy::Bytes(b),
             None => return Ok(false),
         }
     };
@@ -2400,19 +2469,33 @@ fn backup_conflict_copy(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("conflict");
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!(
-        "sparkdown-conflict-{}-{}-{}-{}",
-        std::process::id(),
-        stamp,
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        name
-    ));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("couldn't write a copy: {e}"))?;
+    let dir = conflict_copy_dir()?;
+    let tmp = dir.0.join(name);
+    let write_bytes = |bytes: &[u8]| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&tmp)?.write_all(bytes)
+    };
+    let written = match &copy {
+        Copy::Bytes(bytes) => write_bytes(bytes),
+        Copy::Link(target) => {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, &tmp)
+            }
+            #[cfg(not(unix))]
+            {
+                write_bytes(target.as_os_str().as_encoded_bytes())
+            }
+        }
+    };
+    written.map_err(|e| format!("couldn't write a copy: {e}"))?;
     match trasher(&tmp) {
         Ok(()) => {
             log.push(format!("kept a copy of {path} in the Trash"));
@@ -4458,6 +4541,68 @@ mod tests {
             fs::read_to_string(sb.work.join("README.md")).unwrap(),
             "edit\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflict_copy_keeps_a_link_itself_in_a_private_folder() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let sb = sandbox();
+        let t = FakeTrash::new(&sb);
+        let env = sb.env();
+        let target = sb.bare.parent().unwrap().join("outside.md");
+        fs::write(&target, "outside text\n").unwrap();
+        symlink(&target, sb.work.join("link.md")).unwrap();
+        let mut log = Vec::new();
+        let seen = std::cell::RefCell::new(None);
+        let trasher = |p: &Path| {
+            let parent = p.parent().unwrap();
+            let mode = fs::metadata(parent).unwrap().permissions().mode() & 0o777;
+            *seen.borrow_mut() = Some((parent.to_path_buf(), mode));
+            t.trash(p)
+        };
+        let kept = backup_conflict_copy(&sb.work, &env, "link.md", &trasher, &mut log);
+        assert_eq!(kept, Ok(true));
+        let names = t.names();
+        assert_eq!(names.len(), 1);
+        let trashed = t.dir.join(format!("0-{}", names[0]));
+        assert!(fs::symlink_metadata(&trashed)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&trashed).unwrap(), target);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "outside text\n");
+        let (parent, mode) = seen.borrow().clone().unwrap();
+        assert_eq!(mode, 0o700);
+        assert!(!parent.exists());
+
+        // A dangling link is kept as well.
+        fs::remove_file(sb.work.join("link.md")).unwrap();
+        symlink("missing.md", sb.work.join("link.md")).unwrap();
+        let kept = backup_conflict_copy(&sb.work, &env, "link.md", &|p| t.trash(p), &mut log);
+        assert_eq!(kept, Ok(true));
+        let names = t.names();
+        assert_eq!(
+            fs::read_link(t.dir.join(format!("1-{}", names[1]))).unwrap(),
+            PathBuf::from("missing.md")
+        );
+
+        // A regular file keeps its content and is readable only by its owner.
+        fs::write(sb.work.join("plain.md"), "plain text\n").unwrap();
+        let file_mode = std::cell::Cell::new(0);
+        let kept = backup_conflict_copy(
+            &sb.work,
+            &env,
+            "plain.md",
+            &|p| {
+                file_mode.set(fs::metadata(p).unwrap().permissions().mode() & 0o777);
+                t.trash(p)
+            },
+            &mut log,
+        );
+        assert_eq!(kept, Ok(true));
+        assert_eq!(file_mode.get(), 0o600);
+        assert_eq!(t.content(2, &t.names()[2]), "plain text\n");
     }
 
     #[test]
