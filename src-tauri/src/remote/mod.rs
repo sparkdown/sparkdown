@@ -4845,6 +4845,73 @@ Host *.example.com
 
     #[cfg(unix)]
     #[test]
+    fn shim_passes_the_window_token_to_python_through_the_environment() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        if !have_python3() {
+            return;
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("sd-shim-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let sock = dir.path().join("w.sock");
+        let shim = dir.path().join("shim.sh");
+        let args_file = dir.path().join("args");
+        std::fs::write(&shim, REMOTE_SHIM_SCRIPT).unwrap();
+        crate::exec_script::write_exec_script(
+            &bin.join("python3"),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$SD_ARGS_FILE\"\nPATH=\"$SD_ORIGINAL_PATH\"\nexport PATH\nexec python3 \"$@\"\n",
+        );
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return String::new();
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut w = stream.try_clone().unwrap();
+            let mut first = String::new();
+            let _ = BufReader::new(stream).read_line(&mut first);
+            let _ = writeln!(
+                w,
+                "{}",
+                serde_json::json!({ "sparkdown_ack": { "ok": true } })
+            );
+            first
+        });
+        let original = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin.clone()];
+        paths.extend(std::env::split_paths(&original));
+        let out = crate::proc::command("sh")
+            .arg(&shim)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("SD_ORIGINAL_PATH", &original)
+            .env("SD_ARGS_FILE", &args_file)
+            .env("SPARKDOWN_MCP", &sock)
+            .env("SPARKDOWN_MCP_WINDOW_TOKEN", "window-token-example")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let _ = std::os::unix::net::UnixStream::connect(&sock);
+        let first = server.join().unwrap();
+        let args = std::fs::read_to_string(&args_file).unwrap_or_default();
+        let hello: serde_json::Value = serde_json::from_str(&first).unwrap_or_default();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            hello["sparkdown_hello"]["token"].as_str(),
+            Some("window-token-example")
+        );
+        assert!(!args.contains("window-token-example"));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn shim_stops_when_the_window_refuses_its_token() {
         if !have_python3() {
             return;
