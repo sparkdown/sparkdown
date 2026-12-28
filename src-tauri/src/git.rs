@@ -339,6 +339,7 @@ pub(crate) fn repo_config_key_runs_commands(key: &str) -> bool {
             | "gpg.program"
             | "gpg.ssh.defaultkeycommand"
             | "uploadpack.packobjectshook"
+            | "gc.recentobjectshook"
     ) {
         return true;
     }
