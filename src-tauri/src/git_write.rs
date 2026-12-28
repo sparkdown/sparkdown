@@ -321,13 +321,7 @@ fn user_git_inner(
                 neutralisers.push((key, value));
             }
         }
-        if !neutralisers.is_empty() {
-            cmd.env("GIT_CONFIG_COUNT", neutralisers.len().to_string());
-            for (i, (key, value)) in neutralisers.iter().enumerate() {
-                cmd.env(format!("GIT_CONFIG_KEY_{i}"), key);
-                cmd.env(format!("GIT_CONFIG_VALUE_{i}"), value);
-            }
-        }
+        crate::git::apply_config_env(&mut cmd, &neutralisers);
     }
     let mut child = cmd.spawn().map_err(|e| {
         GitActionError::new(GitErrorKind::Other, "Couldn't run git.", e.to_string())
@@ -1350,21 +1344,13 @@ pub(crate) fn fetch_impl(root: &str, extra: ExtraEnv) -> Result<FetchOutcome, Gi
         ("protocol.git.allow", "always"),
         ("protocol.file.allow", "always"),
     ];
-    cmd.env(
-        "GIT_CONFIG_COUNT",
-        (neutralisers.len() + fixed.len()).to_string(),
+    let mut overrides = neutralisers;
+    overrides.extend(
+        fixed
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string())),
     );
-    for (i, (key, value)) in neutralisers.iter().enumerate() {
-        cmd.env(format!("GIT_CONFIG_KEY_{i}"), key);
-        cmd.env(format!("GIT_CONFIG_VALUE_{i}"), value);
-    }
-    for (i, (key, value)) in fixed.iter().enumerate() {
-        cmd.env(format!("GIT_CONFIG_KEY_{}", neutralisers.len() + i), key);
-        cmd.env(
-            format!("GIT_CONFIG_VALUE_{}", neutralisers.len() + i),
-            value,
-        );
-    }
+    crate::git::apply_config_env(&mut cmd, &overrides);
     cmd.args([
         "fetch",
         "--quiet",
