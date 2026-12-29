@@ -32,6 +32,40 @@ const MAX_IGNORE_BYTES: u64 = 1024 * 1024;
 /// 4096 characters is more than enough for any realistic rule.
 const MAX_PATTERN_CHARS: usize = 4096;
 
+/// Most matching steps spent on one path across all of its ignore files.
+/// Ordinary ignore files need a small fraction of this. When the limit is
+/// reached, the path is treated as not ignored so indexing and watching
+/// keep moving.
+const MAX_MATCH_STEPS: usize = 1_000_000;
+
+struct Budget {
+    remaining: usize,
+    exhausted: bool,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Budget {
+            remaining: MAX_MATCH_STEPS,
+            exhausted: false,
+        }
+    }
+
+    /// Spend steps; false once the budget has run out.
+    fn spend(&mut self, steps: usize) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        if steps > self.remaining {
+            self.remaining = 0;
+            self.exhausted = true;
+            return false;
+        }
+        self.remaining -= steps;
+        true
+    }
+}
+
 /// One token inside a parsed glob segment. Brackets are resolved once at
 /// parse time so the matcher never re-scans them on backtrack.
 #[derive(Debug, Clone)]
@@ -158,13 +192,20 @@ impl Pattern {
         })
     }
 
+    #[cfg(test)]
     fn matches(&self, rel: &[Vec<char>], is_dir: bool) -> bool {
+        self.matches_within(rel, is_dir, &mut Budget::new())
+    }
+
+    fn matches_within(&self, rel: &[Vec<char>], is_dir: bool, budget: &mut Budget) -> bool {
         if self.dir_only && !is_dir {
             return false;
         }
         match &self.basename {
-            Some(name) => rel.last().is_some_and(|last| glob_tokens(name, last)),
-            None => match_segments(&self.segments, rel),
+            Some(name) => rel
+                .last()
+                .is_some_and(|last| glob_tokens(name, last, budget)),
+            None => match_segments(&self.segments, rel, budget),
         }
     }
 }
@@ -257,7 +298,7 @@ fn class_contains(ranges: &[(char, char)], negated: bool, c: char) -> bool {
     matched != negated
 }
 
-fn match_segments(pat: &[Seg], path: &[Vec<char>]) -> bool {
+fn match_segments(pat: &[Seg], path: &[Vec<char>], budget: &mut Budget) -> bool {
     // Iterative matcher with memoization on (pattern-index, path-index).
     // Each state is explored at most once, so matching is O(|pat|*|path|)
     // whatever mix of `**` segments a `.gitignore` line holds.
@@ -265,13 +306,20 @@ fn match_segments(pat: &[Seg], path: &[Vec<char>]) -> bool {
     let slen = path.len();
     // `memo[pi * (slen + 1) + si]` is the cached result for the suffix
     // `pat[pi..]` against `path[si..]`: 0 unseen, 1 false, 2 true.
-    let mut memo: Vec<u8> = vec![0; (plen + 1) * (slen + 1)];
+    let size = (plen + 1).saturating_mul(slen + 1);
+    if !budget.spend(size) {
+        return false;
+    }
+    let mut memo: Vec<u8> = vec![0; size];
     // Stack of (pi, si) states still to resolve. For a state to be resolved,
     // all its direct successors must already be known; otherwise we push the
     // state back and queue its successors.
     let mut stack: Vec<(usize, usize)> = Vec::with_capacity(plen + slen + 4);
     stack.push((0, 0));
     while let Some(&(pi, si)) = stack.last() {
+        if !budget.spend(1) {
+            return false;
+        }
         let idx = pi * (slen + 1) + si;
         if memo[idx] != 0 {
             stack.pop();
@@ -336,7 +384,10 @@ fn match_segments(pat: &[Seg], path: &[Vec<char>]) -> bool {
             Seg::Toks(t) => t.as_slice(),
             Seg::DoubleStar => unreachable!("handled above"),
         };
-        if !glob_tokens(toks, &path[si]) {
+        if !glob_tokens(toks, &path[si], budget) {
+            if budget.exhausted {
+                return false;
+            }
             memo[idx] = 1;
             stack.pop();
             continue;
@@ -363,10 +414,20 @@ fn same_char(a: char, b: char) -> bool {
 /// O(|class ranges|). Unclosed brackets become a single [`Tok::LitBracket`]
 /// at parse time; backtracking over them is O(1) per step, which is the
 /// property this function exists to preserve.
-fn glob_tokens(p: &[Tok], s: &[char]) -> bool {
+fn glob_tokens(p: &[Tok], s: &[char], budget: &mut Budget) -> bool {
     let (mut pi, mut si) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while si < s.len() {
+        let cost = match p.get(pi) {
+            Some(Tok::Class { ranges, .. }) => {
+                let passes = if FOLD_CASE { 3 } else { 1 };
+                1 + ranges.len() * passes
+            }
+            _ => 1,
+        };
+        if !budget.spend(cost) {
+            return false;
+        }
         let step: Option<usize> = match p.get(pi) {
             Some(Tok::Star) => {
                 star = Some((pi, si));
@@ -399,7 +460,7 @@ fn glob_tokens(p: &[Tok], s: &[char]) -> bool {
             (None, None) => return false,
         }
     }
-    p[pi..].iter().all(|t| matches!(t, Tok::Star))
+    budget.spend(p.len().saturating_sub(pi)) && p[pi..].iter().all(|t| matches!(t, Tok::Star))
 }
 
 /// The patterns of one ignore file, relative to `base` (its folder).
@@ -455,12 +516,19 @@ impl IgnoreFile {
     }
 
     /// `Some(true)` ignored, `Some(false)` re-included, `None` no line matched.
-    fn decide(&self, path: &Path, is_dir: bool) -> Option<bool> {
+    fn decide(&self, path: &Path, is_dir: bool, budget: &mut Budget) -> Option<bool> {
         let rel = path.strip_prefix(&self.base).ok()?;
-        let name: Vec<char> = rel.file_name()?.to_string_lossy().chars().collect();
+        let file_name = rel.file_name()?;
+        if !budget.spend(1 + file_name.len()) {
+            return None;
+        }
+        let name: Vec<char> = file_name.to_string_lossy().chars().collect();
         let name_only = [name];
         let mut all: Option<Vec<Vec<char>>> = None;
         for p in self.patterns.iter().rev() {
+            if !budget.spend(1) {
+                return None;
+            }
             if p.dir_only && !is_dir {
                 continue;
             }
@@ -468,13 +536,22 @@ impl IgnoreFile {
                 &name_only
             } else {
                 all.get_or_insert_with(|| {
+                    if !budget.spend(rel.as_os_str().len()) {
+                        return Vec::new();
+                    }
                     rel.components()
                         .map(|c| c.as_os_str().to_string_lossy().chars().collect())
                         .collect()
                 })
             };
-            if p.matches(segs, is_dir) {
+            if budget.exhausted {
+                return None;
+            }
+            if p.matches_within(segs, is_dir, budget) {
                 return Some(!p.negated);
+            }
+            if budget.exhausted {
+                return None;
             }
         }
         None
@@ -501,11 +578,16 @@ impl Rules {
     /// Whether `path`, an entry of the folder these rules belong to (or
     /// below it, with no ignored folder on the way), is ignored.
     pub fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
-        self.0
-            .iter()
-            .rev()
-            .find_map(|f| f.decide(path, is_dir))
-            .unwrap_or(false)
+        let mut budget = Budget::new();
+        for f in self.0.iter().rev() {
+            if let Some(ignored) = f.decide(path, is_dir, &mut budget) {
+                return ignored;
+            }
+            if budget.exhausted {
+                return false;
+            }
+        }
+        false
     }
 }
 
@@ -763,6 +845,61 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn matching_work_for_one_path_is_limited_across_nested_files() {
+        let root = tree("work-limit");
+        // The first line would ignore the file, but every later line is
+        // checked before it because the last matching line wins.
+        let mut text = String::from("*.log\n");
+        let pattern = "*".to_string() + &"a".repeat(400) + "b\n";
+        for _ in 0..100 {
+            text.push_str(&pattern);
+        }
+        write(&root, ".gitignore", &text);
+        write(&root, "sub/.gitignore", &text[6..]);
+        let name = "a".repeat(200) + ".log";
+        let rules = root_rules(&root);
+        let ign = Ignorer::new(&root);
+        assert!(!rules.is_ignored(&root.join(&name), false));
+        assert!(!ign.is_ignored(&root.join(&name), false));
+        assert!(!ign.is_ignored(&root.join("sub").join(&name), false));
+
+        // Ordinary files in the same folder still use every rule.
+        assert!(rules.is_ignored(&root.join("short.log"), false));
+        assert!(!rules.is_ignored(&root.join("short.md"), false));
+
+        // A deeper rule that matches right away still decides the result.
+        write(&root, "sub/.gitignore", "*.log\n");
+        ign.clear_cached(&root);
+        assert!(ign.is_ignored(&root.join("sub").join(&name), false));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn matching_work_limit_covers_path_segments_and_classes() {
+        let root = tree("work-limit-segments");
+        let class: String = (0..1000)
+            .map(|i| char::from_u32(0x4e00 + i).unwrap())
+            .collect();
+        let mut text = String::from("*.log\n");
+        for _ in 0..40 {
+            text.push_str(&format!("**/*[{}]z\n", class));
+        }
+        write(&root, ".gitignore", &text);
+        let rules = root_rules(&root);
+        let deep = root
+            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .join("cccccccccccccccccccccccccccccccccccccccc.log");
+        assert!(!rules.is_ignored(&deep, false));
+
+        // With fewer rules the same path is decided by the remaining rules.
+        write(&root, ".gitignore", &format!("*.log\n**/*[{}]z\n", class));
+        let rules = root_rules(&root);
+        assert!(rules.is_ignored(&deep, false));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

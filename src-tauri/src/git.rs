@@ -178,8 +178,7 @@ fn read_safe_directories(probe: impl Fn(&[&str]) -> Option<String>) -> Vec<Strin
 /// the code-executing sub-keys and force `filter.<x>.required=false` so a
 /// still-referenced-but-disabled filter can't make the command fail.
 /// Enumeration failure is an error (fail-closed). Public for reuse by fetch.
-/// Returned as (key, value) pairs to be applied via GIT_CONFIG_COUNT env vars,
-/// which prevents subsection names containing '=' from being misparsed.
+/// Returned as (key, value) pairs to be applied via apply_config_env.
 pub(crate) fn local_exec_neutralisers(root: &Path) -> Result<Vec<(String, String)>, String> {
     local_exec_neutralisers_within(root, READ_GIT_TIMEOUT)
 }
@@ -340,6 +339,7 @@ pub(crate) fn repo_config_key_runs_commands(key: &str) -> bool {
             | "gpg.program"
             | "gpg.ssh.defaultkeycommand"
             | "uploadpack.packobjectshook"
+            | "gc.recentobjectshook"
     ) {
         return true;
     }
@@ -425,10 +425,29 @@ pub(crate) fn rebase_value_is_interactive(value: &str) -> bool {
     matches!(v.as_str(), "interactive" | "i" | "true-interactive")
 }
 
-/// Apply config overrides via GIT_CONFIG_COUNT/KEY/VALUE env vars. Key and
-/// value are transported separately, so a subsection name containing '=' is
-/// carried verbatim and cannot be misparsed as a key/value split.
-fn apply_config_env(cmd: &mut Command, overrides: &[(String, String)]) {
+/// Encode config overrides for GIT_CONFIG_PARAMETERS, which Git 2.20 and
+/// later read. Keys containing '=' use the separate key/value form added in
+/// Git 2.31; older Git stops on that form instead of reading a different key.
+pub(crate) fn git_config_parameters(overrides: &[(String, String)]) -> String {
+    fn quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+    overrides
+        .iter()
+        .map(|(key, value)| {
+            if key.contains('=') {
+                format!("{}={}", quote(key), quote(value))
+            } else {
+                quote(&format!("{key}={value}"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Apply config overrides via GIT_CONFIG_COUNT/KEY/VALUE and also via
+/// GIT_CONFIG_PARAMETERS for Git versions before 2.31.
+pub(crate) fn apply_config_env(cmd: &mut Command, overrides: &[(String, String)]) {
     if overrides.is_empty() {
         return;
     }
@@ -437,6 +456,19 @@ fn apply_config_env(cmd: &mut Command, overrides: &[(String, String)]) {
         cmd.env(format!("GIT_CONFIG_KEY_{i}"), key);
         cmd.env(format!("GIT_CONFIG_VALUE_{i}"), value);
     }
+    let existing = match cmd
+        .get_envs()
+        .find(|(k, _)| *k == std::ffi::OsStr::new("GIT_CONFIG_PARAMETERS"))
+    {
+        Some((_, v)) => v.map(|v| v.to_os_string()),
+        None => std::env::var_os("GIT_CONFIG_PARAMETERS"),
+    };
+    let mut params = existing.unwrap_or_default();
+    if !params.is_empty() {
+        params.push(" ");
+    }
+    params.push(git_config_parameters(overrides));
+    cmd.env("GIT_CONFIG_PARAMETERS", params);
 }
 
 /// Deadline for every read-only git invocation.
@@ -1626,6 +1658,40 @@ mod tests {
     }
 
     #[test]
+    fn git_config_overrides_apply_without_git_config_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let overrides = vec![
+            ("filter.demo.clean".to_string(), String::new()),
+            ("filter.demo.required".to_string(), "false".to_string()),
+            ("diff.o'brien.textconv".to_string(), String::new()),
+            ("filter.x=y.clean".to_string(), String::new()),
+        ];
+        let mut cmd = crate::proc::command(git_bin());
+        cmd.current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            // Leave out the machine's own Git settings.
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_CONFIG_PARAMETERS");
+        apply_config_env(&mut cmd, &overrides);
+        // Git before 2.31 ignores these variables.
+        cmd.env_remove("GIT_CONFIG_COUNT");
+        for i in 0..overrides.len() {
+            cmd.env_remove(format!("GIT_CONFIG_KEY_{i}"));
+            cmd.env_remove(format!("GIT_CONFIG_VALUE_{i}"));
+        }
+        cmd.args(["config", "--get-regexp", r"^(filter|diff)\."]);
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        assert_eq!(
+            text,
+            "filter.demo.clean \nfilter.demo.required false\ndiff.o'brien.textconv \nfilter.x=y.clean \n"
+        );
+    }
+
+    #[test]
     fn git_neutralises_filter_name_with_equals() {
         use std::fs;
 
@@ -1656,17 +1722,10 @@ mod tests {
 
         let marker = base.join("marker");
         let marker_script = base.join("script.sh");
-        fs::write(
+        crate::user_run::write_exec_script(
             &marker_script,
-            format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
-        )
-        .unwrap();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&marker_script, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            &format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
+        );
 
         crate::proc::command(&git)
             .current_dir(&repo)
@@ -1809,7 +1868,6 @@ mod tests {
     fn filter_name_that_is_not_utf8_stops_the_git_call() {
         use std::fs;
         use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
 
         let git = git_bin();
         let base =
@@ -1831,12 +1889,10 @@ mod tests {
         }
         let marker = base.join("marker");
         let script = base.join("filter.sh");
-        fs::write(
+        crate::user_run::write_exec_script(
             &script,
-            format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
+        );
         let mut cfg = fs::OpenOptions::new()
             .append(true)
             .open(repo.join(".git").join("config"))
@@ -1917,15 +1973,10 @@ mod tests {
         let included = base.join("included.gitconfig");
         let marker = base.join("marker");
         let marker_script = base.join("script.sh");
-        fs::write(
+        crate::user_run::write_exec_script(
             &marker_script,
-            format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&marker_script, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            &format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
+        );
 
         fs::write(
             &included,
@@ -2020,15 +2071,10 @@ mod tests {
 
         let marker = base.join("marker");
         let marker_script = base.join("script.sh");
-        fs::write(
+        crate::user_run::write_exec_script(
             &marker_script,
-            format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&marker_script, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            &format!("#!/bin/sh\ntouch {}\ncat\n", marker.display()),
+        );
 
         let set_ext_status = crate::proc::command(&git)
             .current_dir(&repo)
@@ -2178,18 +2224,13 @@ mod tests {
 
         let marker = base.join("uploadpack-ran");
         let marker_script = base.join("uploadpack.sh");
-        fs::write(
+        crate::user_run::write_exec_script(
             &marker_script,
-            format!(
+            &format!(
                 "#!/bin/sh\ntouch {}\nexec git-upload-pack \"$@\"\n",
                 marker.display()
             ),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&marker_script, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         crate::proc::command(&git)
             .current_dir(&clone)
@@ -2243,7 +2284,6 @@ mod tests {
         name: &str,
     ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
 
         let git = git_bin();
         let base = std::env::temp_dir().join(format!("sparkdown_{name}_{}", std::process::id()));
@@ -2266,8 +2306,10 @@ mod tests {
         let marker = base.join("marker");
         let hook = repo.join(".git/hooks/post-index-change");
         fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::user_run::write_exec_script(
+            &hook,
+            &format!("#!/bin/sh\ntouch {}\n", marker.display()),
+        );
 
         fs::write(repo.join("a.txt"), "initial\n").unwrap();
         for args in [vec!["add", "a.txt"], vec!["commit", "-q", "-m", "initial"]] {

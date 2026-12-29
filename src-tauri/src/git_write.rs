@@ -321,13 +321,7 @@ fn user_git_inner(
                 neutralisers.push((key, value));
             }
         }
-        if !neutralisers.is_empty() {
-            cmd.env("GIT_CONFIG_COUNT", neutralisers.len().to_string());
-            for (i, (key, value)) in neutralisers.iter().enumerate() {
-                cmd.env(format!("GIT_CONFIG_KEY_{i}"), key);
-                cmd.env(format!("GIT_CONFIG_VALUE_{i}"), value);
-            }
-        }
+        crate::git::apply_config_env(&mut cmd, &neutralisers);
     }
     let mut child = cmd.spawn().map_err(|e| {
         GitActionError::new(GitErrorKind::Other, "Couldn't run git.", e.to_string())
@@ -1105,21 +1099,27 @@ fn repo_config_exec_entries(root: &Path, extra: ExtraEnv) -> Result<Vec<RepoComm
         .env("PATH", crate::context::login_shell_path())
         .env("LC_ALL", "C")
         .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .args(READ_GIT_OVERRIDES)
         .args(["config", "--show-scope", "--includes", "--null", "--list"]);
     for (k, v) in extra {
         cmd.env(k, v);
     }
-    let output = cmd.output().map_err(|_| ())?;
-    if !output.status.success() {
-        return Err(());
-    }
+    // Included files can take any length of time to read; stop at a deadline
+    // and treat that like any other failed listing.
+    let stdout =
+        match crate::mcp::run_command_bytes_with_timeout(cmd, root, Duration::from_secs(20), None)
+            .map_err(|_| ())?
+        {
+            crate::mcp::RawOutcome::Exited {
+                code: Some(0),
+                stdout,
+                ..
+            } => stdout,
+            _ => return Err(()),
+        };
     let mut keys = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut parts = output.stdout.split(|b| *b == 0);
+    let mut parts = stdout.split(|b| *b == 0);
     while let Some(scope_b) = parts.next() {
         if scope_b.is_empty() {
             continue;
@@ -1339,7 +1339,8 @@ pub(crate) fn fetch_impl(root: &str, extra: ExtraEnv) -> Result<FetchOutcome, Gi
     // Fixed overrides after the neutralisers. Transports are an allow list:
     // everything is refused except the ones named here, so a transport name
     // spelled in another case is refused too.
-    let fixed: [(&str, &str); 9] = [
+    // A background fetch does not start automatic repository maintenance.
+    let fixed: [(&str, &str); 12] = [
         ("credential.interactive", "false"),
         ("core.fsmonitor", "false"),
         ("core.hooksPath", "/dev/null"),
@@ -1349,22 +1350,17 @@ pub(crate) fn fetch_impl(root: &str, extra: ExtraEnv) -> Result<FetchOutcome, Gi
         ("protocol.ssh.allow", "always"),
         ("protocol.git.allow", "always"),
         ("protocol.file.allow", "always"),
+        ("gc.auto", "0"),
+        ("maintenance.auto", "false"),
+        ("gc.recentObjectsHook", ""),
     ];
-    cmd.env(
-        "GIT_CONFIG_COUNT",
-        (neutralisers.len() + fixed.len()).to_string(),
+    let mut overrides = neutralisers;
+    overrides.extend(
+        fixed
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string())),
     );
-    for (i, (key, value)) in neutralisers.iter().enumerate() {
-        cmd.env(format!("GIT_CONFIG_KEY_{i}"), key);
-        cmd.env(format!("GIT_CONFIG_VALUE_{i}"), value);
-    }
-    for (i, (key, value)) in fixed.iter().enumerate() {
-        cmd.env(format!("GIT_CONFIG_KEY_{}", neutralisers.len() + i), key);
-        cmd.env(
-            format!("GIT_CONFIG_VALUE_{}", neutralisers.len() + i),
-            value,
-        );
-    }
+    crate::git::apply_config_env(&mut cmd, &overrides);
     cmd.args([
         "fetch",
         "--quiet",
@@ -2363,8 +2359,68 @@ pub(crate) fn accept_conflict_with(
     })
 }
 
+/// Removes the temporary folder that held a conflict copy.
+struct ConflictCopyDir(PathBuf);
+
+impl Drop for ConflictCopyDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn conflict_copy_dir() -> Result<ConflictCopyDir, String> {
+    for _ in 0..16 {
+        let dir = std::env::temp_dir().join(format!(
+            "sparkdown-conflict-{}",
+            crate::windows::random_hex()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(ConflictCopyDir(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("couldn't make a temp folder: {e}")),
+        }
+    }
+    Err("couldn't make a temp folder".into())
+}
+
+/// Read a regular work-tree file without following a link at its last component.
+fn read_conflict_file(abs: &Path) -> Result<Vec<u8>, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut f = opts
+        .open(abs)
+        .map_err(|e| format!("couldn't read the file: {e}"))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("couldn't read the file: {e}"))?;
+    if !meta.is_file() {
+        return Err("it is not a regular file".into());
+    }
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)
+        .map_err(|e| format!("couldn't read the file: {e}"))?;
+    Ok(bytes)
+}
+
 /// Copy the current work-tree file (or an index stage, if the file is gone)
-/// to a temp path and move that copy to the Trash.
+/// to a temp path and move that copy to the Trash. A link is copied as a link.
 fn backup_conflict_copy(
     top: &Path,
     extra: ExtraEnv,
@@ -2372,14 +2428,23 @@ fn backup_conflict_copy(
     trasher: Trasher,
     log: &mut Vec<String>,
 ) -> Result<bool, String> {
+    enum Copy {
+        Bytes(Vec<u8>),
+        Link(PathBuf),
+    }
     let abs = top.join(path);
-    let contents: Option<Vec<u8>> = match abs.symlink_metadata() {
+    let current = match abs.symlink_metadata() {
         Ok(m) if m.is_dir() => return Err("it is a folder".into()),
-        Ok(_) => std::fs::read(&abs).ok(),
-        Err(_) => None,
+        Ok(m) if m.file_type().is_symlink() => Some(Copy::Link(
+            std::fs::read_link(&abs).map_err(|e| format!("couldn't read the link: {e}"))?,
+        )),
+        Ok(m) if m.is_file() => Some(Copy::Bytes(read_conflict_file(&abs)?)),
+        Ok(_) => return Err("it is not a regular file".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("couldn't read the file: {e}")),
     };
-    let bytes = if let Some(b) = contents {
-        b
+    let copy = if let Some(c) = current {
+        c
     } else {
         let mut found = None;
         for stage in [2_u8, 3, 1] {
@@ -2392,7 +2457,7 @@ fn backup_conflict_copy(
             }
         }
         match found {
-            Some(b) => b,
+            Some(b) => Copy::Bytes(b),
             None => return Ok(false),
         }
     };
@@ -2400,19 +2465,33 @@ fn backup_conflict_copy(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("conflict");
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!(
-        "sparkdown-conflict-{}-{}-{}-{}",
-        std::process::id(),
-        stamp,
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        name
-    ));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("couldn't write a copy: {e}"))?;
+    let dir = conflict_copy_dir()?;
+    let tmp = dir.0.join(name);
+    let write_bytes = |bytes: &[u8]| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&tmp)?.write_all(bytes)
+    };
+    let written = match &copy {
+        Copy::Bytes(bytes) => write_bytes(bytes),
+        Copy::Link(target) => {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, &tmp)
+            }
+            #[cfg(not(unix))]
+            {
+                write_bytes(target.as_os_str().as_encoded_bytes())
+            }
+        }
+    };
+    written.map_err(|e| format!("couldn't write a copy: {e}"))?;
     match trasher(&tmp) {
         Ok(()) => {
             log.push(format!("kept a copy of {path} in the Trash"));
@@ -2826,18 +2905,80 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn repo_config_listing_ends_when_an_included_file_does_not_answer() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let sb = sandbox();
+        let env: Vec<(String, String)> = sb
+            .env()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let fifo = sb.work.join(".git").join("pipe");
+        let status = crate::proc::command("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+        // Write the file directly: Git itself would wait on the included file.
+        let config = sb.work.join(".git").join("config");
+        let original = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{original}\n[include]\n\tpath = pipe\n")).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let work = sb.work.clone();
+        let worker = std::thread::spawn(move || {
+            let env: Vec<(&str, &str)> =
+                env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let _ = tx.send(repo_config_exec_entries(&work, &env).map(|keys| keys.len()));
+        });
+        let first = rx.recv_timeout(Duration::from_secs(25));
+        let finished = first.is_ok();
+        let mut result = first.ok();
+        if !finished {
+            // Let a listing that is still waiting finish, so the test can end.
+            for _ in 0..50 {
+                if let Ok(mut f) = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                {
+                    let _ = f.write_all(b"# end\n");
+                }
+                if let Ok(r) = rx.recv_timeout(Duration::from_millis(100)) {
+                    result = Some(r);
+                    break;
+                }
+            }
+        }
+        if result.is_some() {
+            let _ = worker.join();
+        }
+        assert!(finished);
+        assert_eq!(result, Some(Err(())));
+
+        // An ordinary included file is still read.
+        let included = sb.work.join(".git").join("included");
+        fs::write(&included, "[core]\n\teditor = true\n").unwrap();
+        fs::write(
+            &config,
+            format!("{original}\n[include]\n\tpath = included\n"),
+        )
+        .unwrap();
+        let env = sb.env();
+        let keys = repo_config_exec_entries(&sb.work, &env).unwrap();
+        assert!(keys.iter().any(|k| k.key == "core.editor"));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn status_query_turns_off_a_filter_from_the_user_global_config() {
-        use std::os::unix::fs::PermissionsExt;
         let sb = sandbox();
         let base = sb.work.parent().unwrap().to_path_buf();
         let marker = base.join("filter-ran");
         let script = base.join("fake-lfs.sh");
-        fs::write(
+        crate::user_run::write_exec_script(
             &script,
-            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.to_string_lossy()),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.to_string_lossy()),
+        );
         // A file that .gitattributes sends through the "lfs" filter,
         // committed before any such filter exists.
         fs::write(sb.work.join(".gitattributes"), "*.md filter=lfs\n").unwrap();
@@ -3066,16 +3207,10 @@ mod tests {
         let sb = sandbox();
         let env = sb.env();
         let hook = sb.work.join(".git/hooks/pre-commit");
-        fs::write(
+        crate::user_run::write_exec_script(
             &hook,
             "#!/bin/sh\necho 'pre-commit hook says no' >&2\nexit 1\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         fs::write(sb.work.join("a.md"), "a\n").unwrap();
         let e = commit_impl(&root(&sb), "x", None, &env).unwrap_err();
         assert_eq!(e.kind, GitErrorKind::Hook, "{e:?}");
@@ -3838,6 +3973,24 @@ mod tests {
     }
 
     #[test]
+    fn gc_recent_objects_hook_stops_background_fetch_and_asks_before_pull_or_push() {
+        let sb = sandbox();
+        let env = sb.env();
+        set_local(&sb, "gc.recentObjectsHook", "true");
+        assert_eq!(fetch_impl(&root(&sb), &env).unwrap(), FetchOutcome::Skipped);
+        let pulled = pull_impl(&root(&sb), &env).unwrap();
+        let pushed = push_impl(&root(&sb), &env).unwrap();
+        for r in [&pulled, &pushed] {
+            let names: Vec<String> = r
+                .needs_confirmation
+                .as_ref()
+                .map(|c| c.keys.iter().map(|k| k.key.clone()).collect())
+                .unwrap_or_default();
+            assert_eq!(names, vec!["gc.recentobjectshook".to_string()]);
+        }
+    }
+
+    #[test]
     fn pull_and_push_ask_on_additional_command_keys() {
         // The repo-command gate must fire for merge drivers, editor commands
         // reachable through interactive rebase, signing programs, trailer
@@ -3949,18 +4102,13 @@ mod tests {
 
         let _ = fs::remove_file(&marker);
         let helper = sb.work.join("receive-and-mark");
-        fs::write(
+        crate::user_run::write_exec_script(
             &helper,
-            format!(
+            &format!(
                 "#!/bin/sh\ntouch {}\nexec git-receive-pack \"$@\"\n",
                 marker.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = fs::metadata(&helper).unwrap().permissions();
-        perm.set_mode(0o755);
-        fs::set_permissions(&helper, perm).unwrap();
+        );
         set_local(&sb, "remote.origin.receivepack", &helper.to_string_lossy());
         sb.commit_in(&sb.work, "p.md", "p\n", "local");
         let _ = fs::remove_file(&marker);
@@ -4472,6 +4620,68 @@ mod tests {
             fs::read_to_string(sb.work.join("README.md")).unwrap(),
             "edit\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflict_copy_keeps_a_link_itself_in_a_private_folder() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let sb = sandbox();
+        let t = FakeTrash::new(&sb);
+        let env = sb.env();
+        let target = sb.bare.parent().unwrap().join("outside.md");
+        fs::write(&target, "outside text\n").unwrap();
+        symlink(&target, sb.work.join("link.md")).unwrap();
+        let mut log = Vec::new();
+        let seen = std::cell::RefCell::new(None);
+        let trasher = |p: &Path| {
+            let parent = p.parent().unwrap();
+            let mode = fs::metadata(parent).unwrap().permissions().mode() & 0o777;
+            *seen.borrow_mut() = Some((parent.to_path_buf(), mode));
+            t.trash(p)
+        };
+        let kept = backup_conflict_copy(&sb.work, &env, "link.md", &trasher, &mut log);
+        assert_eq!(kept, Ok(true));
+        let names = t.names();
+        assert_eq!(names.len(), 1);
+        let trashed = t.dir.join(format!("0-{}", names[0]));
+        assert!(fs::symlink_metadata(&trashed)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&trashed).unwrap(), target);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "outside text\n");
+        let (parent, mode) = seen.borrow().clone().unwrap();
+        assert_eq!(mode, 0o700);
+        assert!(!parent.exists());
+
+        // A dangling link is kept as well.
+        fs::remove_file(sb.work.join("link.md")).unwrap();
+        symlink("missing.md", sb.work.join("link.md")).unwrap();
+        let kept = backup_conflict_copy(&sb.work, &env, "link.md", &|p| t.trash(p), &mut log);
+        assert_eq!(kept, Ok(true));
+        let names = t.names();
+        assert_eq!(
+            fs::read_link(t.dir.join(format!("1-{}", names[1]))).unwrap(),
+            PathBuf::from("missing.md")
+        );
+
+        // A regular file keeps its content and is readable only by its owner.
+        fs::write(sb.work.join("plain.md"), "plain text\n").unwrap();
+        let file_mode = std::cell::Cell::new(0);
+        let kept = backup_conflict_copy(
+            &sb.work,
+            &env,
+            "plain.md",
+            &|p| {
+                file_mode.set(fs::metadata(p).unwrap().permissions().mode() & 0o777);
+                t.trash(p)
+            },
+            &mut log,
+        );
+        assert_eq!(kept, Ok(true));
+        assert_eq!(file_mode.get(), 0o600);
+        assert_eq!(t.content(2, &t.names()[2]), "plain text\n");
     }
 
     #[test]

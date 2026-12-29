@@ -940,22 +940,19 @@ mod tests {
         tag: &str,
         lines: &str,
     ) -> (tempfile::TempDir, Result<HostKeyScan, String>) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let script = bin.join("ssh-keyscan");
-        std::fs::write(
+        crate::user_run::write_exec_script(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh
 cat <<'EOF'
 {lines}EOF
 "
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let kh = dir.path().join("known_hosts");
         std::fs::write(&kh, "").unwrap();
         let old_path = std::env::var_os("PATH").unwrap_or_default();

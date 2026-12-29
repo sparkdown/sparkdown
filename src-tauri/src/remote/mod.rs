@@ -624,6 +624,14 @@ pub async fn remote_connect(
         // file bridge.
         // The local end is this window's own socket (#64), so remote agents
         // reach this window's folder only.
+        // Drop the previous machine's editor snapshot before the new forward
+        // starts; the frontend publishes the new one after the switch.
+        {
+            use tauri::Manager;
+            if let Some(state) = app.try_state::<Arc<crate::mcp::McpState>>() {
+                state.clear_window_snapshot(&label);
+            }
+        }
         #[cfg(unix)]
         let local = crate::mcp::running_socket_path()
             .and_then(|_| crate::mcp::window_socket(&app, &label))
@@ -1123,13 +1131,15 @@ pub fn write_file(path: &str, content: &str) -> Result<(), AppError> {
 /// - A symlinked target is resolved first (`readlink`, max 40 hops), so the
 ///   link stays a link and its target gets the new contents.
 /// - The temp file lives in the target's directory (same filesystem, so the
-///   final `mv -f` is a rename). It is created exclusively with `set -C`
-///   (O_EXCL) and not used if it is a symlink, so `cp` and `cat` only ever
-///   write the new file in that directory. For an existing file the already-created temp is overwritten by
+///   final `mv -f` is a rename). Its name carries a fresh random id for
+///   each save, and it is created exclusively with `set -C` (O_EXCL) under
+///   `umask 077`; nothing already at that name is removed first. Before
+///   each later open, `$t` must still be a regular file, not a symlink,
+///   and owned by this user (`sd_ok`), so `cp` and `cat` only ever write
+///   the new file in that directory. For an existing file the already-created temp is overwritten by
 ///   `cp -p`, which duplicates the original's mode bits without GNU-only
 ///   `stat`/`chmod --reference`; `cat` then replaces the contents. New
-///   files get the default umask, same as `cat >`. `[ ! -L "$t" ]` is
-///   checked again right before each later open of `$t`.
+///   files keep the temp file's owner-only mode (0600).
 /// - Length check: `len` is the exact payload size. If the SSH channel
 ///   closes early (network drop, ServerAlive kill, our write timeout), the
 ///   remote `cat` sees EOF and exits 0 with a short file; without a check
@@ -1144,7 +1154,7 @@ pub fn write_file(path: &str, content: &str) -> Result<(), AppError> {
 ///   `/tmp`), size-checked, and only then copied in place with
 ///   `cat stage > target`. The network can no longer truncate the target.
 ///   Against a local error (disk full) during that last copy, the original
-///   is first copied to a second private file (`.sparkdown-backup-$$`, same
+///   is first copied to a second private file (in a new private folder, same
 ///   `set -C` / `umask 077`, its size checked against the original); if the
 ///   in-place copy fails or the result is not `len` bytes, the original is
 ///   restored from that backup (`cat backup > target`, a partial new file
@@ -1174,38 +1184,45 @@ pub(crate) fn remote_write_script(path: &str, parent: &str, len: usize) -> Strin
          done\n\
          sd_sz() {{ wc -c < \"$1\" | tr -d ' \\t'; }}\n\
          sd_full() {{ [ \"$(sd_sz \"$1\")\" -eq \"$N\" ]; }}\n\
+         sd_ok() {{ [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ -O \"$1\" ]; }}\n\
          if [ ! -L \"$f\" ]; then\n\
-         t=\"$(dirname -- \"$f\")/.$(basename -- \"$f\").sparkdown-tmp-$$\"\n\
-         rm -f -- \"$t\"\n\
-         if (set -C; : > \"$t\") 2>/dev/null && [ ! -L \"$t\" ]; then\n\
-         if {{ if [ -e \"$f\" ]; then cp -p -- \"$f\" \"$t\"; fi; }} 2>/dev/null; then\n\
-         if [ ! -L \"$t\" ] && cat > \"$t\" && sd_full \"$t\" && [ ! -L \"$t\" ] && mv -f -- \"$t\" \"$f\"; then exit 0; fi\n\
+         t=\"$(dirname -- \"$f\")/.$(basename -- \"$f\").sparkdown-tmp-{save_id}\"\n\
+         if (set -C; umask 077; : > \"$t\") 2>/dev/null && sd_ok \"$t\"; then\n\
+         if {{ if [ -e \"$f\" ]; then cp -p -- \"$f\" \"$t\"; fi; }} 2>/dev/null && sd_ok \"$t\"; then\n\
+         if cat > \"$t\" && sd_full \"$t\" && sd_ok \"$t\" && mv -f -- \"$t\" \"$f\"; then exit 0; fi\n\
          rm -f -- \"$t\"; exit 1\n\
          fi\n\
-         fi\n\
          rm -f -- \"$t\"\n\
          fi\n\
-         s=\"${{TMPDIR:-/tmp}}/.sparkdown-stage-$$\"\n\
-         b=\"${{TMPDIR:-/tmp}}/.sparkdown-backup-$$\"\n\
-         (set -C; umask 077; : > \"$s\") 2>/dev/null || exit 1\n\
-         if ! {{ cat > \"$s\" && sd_full \"$s\"; }}; then rm -f -- \"$s\"; exit 1; fi\n\
+         fi\n\
+         d=\"${{TMPDIR:-/tmp}}/.sparkdown-save-{save_id}\"\n\
+         (umask 077; mkdir -- \"$d\") 2>/dev/null || exit 1\n\
+         s=\"$d/.sparkdown-stage-file\"\n\
+         b=\"$d/.sparkdown-backup-file\"\n\
+         sd_clean() {{ rm -f -- \"$s\" \"$b\"; rmdir -- \"$d\"; }}\n\
+         (set -C; umask 077; : > \"$s\") 2>/dev/null || {{ sd_clean; exit 1; }}\n\
+         if ! {{ cat > \"$s\" && sd_full \"$s\"; }}; then sd_clean; exit 1; fi\n\
          had=0\n\
          if [ -e \"$f\" ]; then\n\
          had=1\n\
-         (set -C; umask 077; : > \"$b\") 2>/dev/null || {{ rm -f -- \"$s\"; exit 1; }}\n\
+         (set -C; umask 077; : > \"$b\") 2>/dev/null || {{ sd_clean; exit 1; }}\n\
          if ! {{ cat -- \"$f\" > \"$b\" && [ \"$(sd_sz \"$f\")\" -eq \"$(sd_sz \"$b\")\" ]; }}; then\n\
-         rm -f -- \"$s\" \"$b\"; exit 1\n\
+         sd_clean; exit 1\n\
          fi\n\
          fi\n\
-         if cat -- \"$s\" > \"$f\" && sd_full \"$f\"; then rm -f -- \"$s\" \"$b\"; exit 0; fi\n\
+         if cat -- \"$s\" > \"$f\" && sd_full \"$f\"; then sd_clean; exit 0; fi\n\
          rm -f -- \"$s\"\n\
          if [ \"$had\" = 1 ]; then\n\
-         if cat -- \"$b\" > \"$f\" && [ \"$(sd_sz \"$f\")\" -eq \"$(sd_sz \"$b\")\" ]; then rm -f -- \"$b\"\n\
+         if cat -- \"$b\" > \"$f\" && [ \"$(sd_sz \"$f\")\" -eq \"$(sd_sz \"$b\")\" ]; then sd_clean\n\
          else echo \"sparkdown: write failed; original kept in $b\" >&2; fi\n\
-         elif [ ! -L \"$f\" ]; then rm -f -- \"$f\"; fi\n\
+         else\n\
+         if [ ! -L \"$f\" ]; then rm -f -- \"$f\"; fi\n\
+         sd_clean\n\
+         fi\n\
          exit 1\n\
          )",
         path = shell_quote(path),
+        save_id = crate::windows::random_hex(),
         parent = shell_quote(parent),
     )
 }
@@ -2412,6 +2429,20 @@ mod tests {
     use super::TEST_SESSION_LOCK as TEST_LOCK;
 
     #[test]
+    fn remote_connect_clears_the_editor_snapshot_before_starting_the_forward() {
+        let source = include_str!("mod.rs");
+        let start = source.find("pub async fn remote_connect(").unwrap();
+        let body = &source[start..];
+        let end = body.find("\n}\n").unwrap();
+        let body = &body[..end];
+        let clear = body.find(concat!("clear_window_", "snapshot(&label)"));
+        let forward = body
+            .find(concat!("mcp_forward_", "start(&session"))
+            .unwrap();
+        assert!(clear.is_some_and(|at| at < forward));
+    }
+
+    #[test]
     fn a_panic_while_holding_the_session_lock_does_not_fail_later_lockers() {
         let lock = std::sync::Arc::new(SessionLock::new());
         let holder = lock.clone();
@@ -2514,7 +2545,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn agent_cli_marker_write_does_not_follow_an_existing_link() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("sd-marker-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let bin = root.join("bin");
@@ -2524,15 +2554,10 @@ mod tests {
         let target = root.join("target.txt");
         std::fs::write(&target, "keep me\n").unwrap();
         let wrapper = bin.join("mkdir");
-        std::fs::write(
-            &wrapper,
-            format!(
+        crate::user_run::write_exec_script(&wrapper, &format!(
                 "#!/bin/sh\n/bin/mkdir \"$@\" || exit $?\nfor a; do d=$a; done\nln -s {} \"$d/t\"\n",
                 target.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ));
         let script_path = root.join("agent-cli.sh");
         std::fs::write(&script_path, remote_agent_cli_script("sleep 4", "sleep", 1)).unwrap();
         let path = format!(
@@ -2705,9 +2730,7 @@ Host *.example.com
     fn probe_with_shell(shell_name: &str) -> String {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join(shell_name);
-        std::fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$2\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::user_run::write_exec_script(&fake, "#!/bin/sh\nprintf '%s\\n' \"$2\"\n");
         let out = crate::proc::command("sh")
             .arg("-c")
             .arg(detect_agent_probe(&["claude", "grok"]))
@@ -2724,13 +2747,7 @@ Host *.example.com
     fn launch_with_shell(shell_name: &str, launch: &str) -> (Option<i32>, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join(shell_name);
-        std::fs::write(
-            &fake,
-            "#!/bin/sh\n[ \"$1\" = -l ] && echo LOGIN && exit 0\nprintf 'BODY:%s\\n' \"$2\" >&2\n[ \"${0##*/}\" = fish ] && exit 0\neval \"$2\"\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::user_run::write_exec_script(&fake, "#!/bin/sh\n[ \"$1\" = -l ] && echo LOGIN && exit 0\nprintf 'BODY:%s\\n' \"$2\" >&2\n[ \"${0##*/}\" = fish ] && exit 0\neval \"$2\"\n");
         let out = crate::proc::command("sh")
             .arg("-c")
             .arg(format!(
@@ -3562,7 +3579,6 @@ Host *.example.com
     #[cfg(unix)]
     #[test]
     fn remote_agent_cli_script_runs_times_out_and_reports() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("sd-remote-cli-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3574,16 +3590,11 @@ Host *.example.com
         // that exits instantly makes that likely; real agents run far longer.
         // So `ok` and `fail` first wait until this run's watchdog (a sibling
         // process of the agent that already has a running `sleep`) is up.
-        std::fs::write(
-            &agent,
-            "#!/bin/sh\n\
+        crate::user_run::write_exec_script(&agent, "#!/bin/sh\n\
              wait_watchdog() { n=0; while [ $n -lt 100 ]; do\n\
              for c in $(pgrep -P $PPID); do [ \"$c\" = \"$$\" ] && continue; pgrep -x -P \"$c\" sleep >/dev/null 2>&1 && return; done\n\
              sleep 0.1; n=$((n + 1)); done; }\n\
-             case \"$1\" in ok) wait_watchdog; echo added;; fail) wait_watchdog; echo 'Error: bad config' >&2; exit 3;; hang) sleep 60;; esac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+             case \"$1\" in ok) wait_watchdog; echo added;; fail) wait_watchdog; echo 'Error: bad config' >&2; exit 3;; hang) sleep 60;; esac\n");
         let run = |arg: &str, secs: u64| {
             let script = remote_agent_cli_script(&format!("fakeagent {arg}"), "fakeagent", secs);
             let out = crate::proc::command("/bin/sh")
@@ -3661,19 +3672,27 @@ Host *.example.com
             "{s}"
         );
         assert!(s.contains("mkdir -p -- '/home/u' || exit 1"), "{s}");
-        assert!(s.contains(".sparkdown-tmp-$$"), "{s}");
-        // The in-directory temp is created exclusively (set -C) and not
-        // used if it is a symlink.
-        assert!(s.contains("(set -C; : > \"$t\")"), "{s}");
-        assert!(s.contains("[ ! -L \"$t\" ]"), "{s}");
+        // The in-directory temp has a fresh random id in its name for each
+        // save, is created exclusively (set -C) with owner-only mode, and
+        // nothing already at that name is removed first.
+        assert!(s.contains(".sparkdown-tmp-"), "{s}");
+        assert!(!s.contains(".sparkdown-tmp-$$"), "{s}");
+        assert!(
+            s.contains("(set -C; umask 077; : > \"$t\") 2>/dev/null && sd_ok \"$t\""),
+            "{s}"
+        );
+        // Before any later open, `$t` must be a regular, non-symlink file
+        // owned by this user.
+        assert!(
+            s.contains("sd_ok() { [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ -O \"$1\" ]; }"),
+            "{s}"
+        );
         // For an existing file, `cp -p` into the already-created temp
         // duplicates mode bits (POSIX, no GNU-only `stat`/`--reference`).
         assert!(s.contains("cp -p -- \"$f\" \"$t\""), "{s}");
         // The temp must still be a regular file at each later open/rename.
         assert!(
-            s.contains(
-                "[ ! -L \"$t\" ] && cat > \"$t\" && sd_full \"$t\" && [ ! -L \"$t\" ] && mv -f -- \"$t\" \"$f\""
-            ),
+            s.contains("cat > \"$t\" && sd_full \"$t\" && sd_ok \"$t\" && mv -f -- \"$t\" \"$f\""),
             "{s}"
         );
         // The size check sits between the receive and the rename.
@@ -3685,19 +3704,17 @@ Host *.example.com
         assert!(s.contains("rm -f -- \"$t\"; exit 1"), "{s}");
         // Fallback: staged + checked before the in-place copy; never a bare
         // `cat > "$f"` straight from stdin.
-        assert!(s.contains("${TMPDIR:-/tmp}/.sparkdown-stage-$$"), "{s}");
+        assert!(s.contains("${TMPDIR:-/tmp}/.sparkdown-save-"), "{s}");
         assert!(s.contains("cat > \"$s\" && sd_full \"$s\"; }"), "{s}");
         assert!(!s.contains("cat > \"$f\""), "{s}");
         // The original is backed up (private, no-clobber) before the
         // in-place copy, and the copy is size-checked; on failure it is
         // restored from the backup.
-        assert!(s.contains("${TMPDIR:-/tmp}/.sparkdown-backup-$$"), "{s}");
+        assert!(s.contains(r#"b="$d/.sparkdown-backup-file""#), "{s}");
         assert!(s.contains("(set -C; umask 077; : > \"$b\")"), "{s}");
         assert!(s.contains("cat -- \"$f\" > \"$b\""), "{s}");
         assert!(
-            s.contains(
-                "cat -- \"$s\" > \"$f\" && sd_full \"$f\"; then rm -f -- \"$s\" \"$b\"; exit 0"
-            ),
+            s.contains("cat -- \"$s\" > \"$f\" && sd_full \"$f\"; then sd_clean; exit 0"),
             "{s}"
         );
         assert!(s.contains("cat -- \"$b\" > \"$f\""), "{s}");
@@ -3759,7 +3776,9 @@ Host *.example.com
             .filter_map(Result::ok)
             .filter(|e| {
                 let n = e.file_name().to_string_lossy().into_owned();
-                n.contains("sparkdown-tmp") || n.contains("sparkdown-stage")
+                n.contains("sparkdown-tmp")
+                    || n.contains("sparkdown-stage")
+                    || n.contains("sparkdown-save-")
             })
             .count()
     }
@@ -3770,6 +3789,73 @@ Host *.example.com
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.canonicalize().unwrap()
+    }
+
+    /// The in-folder temp file gets a fresh name for each save, is created
+    /// owner-only, and a file already sitting at the earlier process-id name
+    /// is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn remote_write_primary_temp_uses_a_fresh_owner_only_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fresh_test_dir("remote-write-primary-temp");
+        let target = dir.join("doc.md");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        // Each save names a different temp file.
+        let first = remote_write_script(target.to_str().unwrap(), dir.to_str().unwrap(), 1);
+        let second = remote_write_script(target.to_str().unwrap(), dir.to_str().unwrap(), 1);
+        let temp_name = |s: &str| {
+            let start = s.find(".sparkdown-tmp-").unwrap();
+            let rest = &s[start..];
+            rest[..rest.find('"').unwrap()].to_string()
+        };
+        assert_ne!(temp_name(&first), temp_name(&second));
+        assert!(!first.contains(".sparkdown-tmp-$$"), "{first}");
+
+        // A file at the earlier process-id name stays as it was.
+        let prelude = format!(
+            "printf 'keep' > '{}/.doc.md.sparkdown-tmp-'$$",
+            dir.display()
+        );
+        let out = run_write_script_with(&target, 12, b"new contents", None, &prelude);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640);
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".doc.md.sparkdown-tmp-")
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"keep");
+
+        // A new file gets the temp file's owner-only mode.
+        let fresh = dir.join("fresh.md");
+        let out = run_write_script(&fresh, 5, b"hello", None);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"hello");
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(write_leftovers(&dir), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A link already sitting at the in-folder temp name is never written
@@ -4047,7 +4133,13 @@ Host *.example.com
         assert!(!out.status.success());
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("original kept in"), "{err}");
-        let kept: Vec<_> = std::fs::read_dir(&stage)
+        let kept_dirs: Vec<_> = std::fs::read_dir(&stage)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(kept_dirs.len(), 1, "{kept_dirs:?}");
+        let kept: Vec<_> = std::fs::read_dir(&kept_dirs[0])
             .unwrap()
             .filter_map(Result::ok)
             .map(|e| e.path())
@@ -4057,27 +4149,27 @@ Host *.example.com
         assert_eq!(std::fs::read(&kept[0]).unwrap(), b"the original body");
         let mode = std::fs::metadata(&kept[0]).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        std::fs::remove_file(&kept[0]).unwrap();
+        std::fs::remove_dir_all(&kept_dirs[0]).unwrap();
 
-        // A pre-existing backup name (squatter / stale file) is not
-        // clobbered: the write fails before the target is touched.
+        // Existing files under the earlier process-id names are left alone,
+        // and the write still succeeds.
         std::fs::write(&target, "the original body").unwrap();
-        // Hook: pre-create the backup file for this shell's $$.
-        let squat = r#"touch "$TMPDIR/.sparkdown-backup-$$""#;
-        let out = run_write_script_with(&target, 12, b"new contents", Some(&stage), squat);
-        assert!(!out.status.success());
-        assert_eq!(std::fs::read(&target).unwrap(), b"the original body");
-        // Only the squatter's file remains; our stage file is gone.
+        let existing = r#"touch "$TMPDIR/.sparkdown-stage-$$" "$TMPDIR/.sparkdown-backup-$$""#;
+        let out = run_write_script_with(&target, 12, b"new contents", Some(&stage), existing);
+        assert!(out.status.success());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
         let left: Vec<_> = std::fs::read_dir(&stage)
             .unwrap()
             .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .map(|e| e.path())
             .collect();
-        assert_eq!(left.len(), 1, "{left:?}");
-        assert!(left[0].starts_with(".sparkdown-backup-"), "{left:?}");
+        assert_eq!(left.len(), 2, "{left:?}");
+        for e in &left {
+            assert_eq!(std::fs::metadata(e).unwrap().len(), 0);
+            std::fs::remove_file(e).unwrap();
+        }
 
         // Normal fallback still works and cleans up.
-        let _ = std::fs::remove_file(stage.join(&left[0]));
         let out = run_write_script(&target, 12, b"new contents", Some(&stage));
         assert!(
             out.status.success(),
@@ -4088,6 +4180,51 @@ Host *.example.com
         assert_eq!(write_leftovers(&stage), 0);
 
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_write_fallback_stages_files_in_a_new_private_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fresh_test_dir("remote-write-private-folder");
+        let stage = dir.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let target = dir.join("t.md");
+        std::fs::write(&target, "the original body").unwrap();
+        // Leave the backup in place so the folder used for the save can be read.
+        let hook = r#"cp() { return 1; }; cat() { case "$2" in *sparkdown-stage-*|*sparkdown-backup-*) printf 'x'; return 1 ;; esac; command cat "$@"; }"#;
+        let out = run_write_script_with(&target, 12, b"new contents", Some(&stage), hook);
+        let entries: Vec<_> = std::fs::read_dir(&stage)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(!out.status.success());
+        assert_eq!(entries.len(), 1);
+        let folder = &entries[0];
+        let meta = std::fs::symlink_metadata(folder).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        let backup = folder.join(".sparkdown-backup-file");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"the original body");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(backup.to_str().unwrap()));
+        std::fs::remove_dir_all(folder).unwrap();
+
+        // Each save uses a different folder name.
+        let first = remote_write_script(target.to_str().unwrap(), dir.to_str().unwrap(), 1);
+        let second = remote_write_script(target.to_str().unwrap(), dir.to_str().unwrap(), 1);
+        assert_ne!(first, second);
+
+        let out = run_write_script_with(
+            &target,
+            12,
+            b"new contents",
+            Some(&stage),
+            "cp() { return 1; };",
+        );
+        assert!(out.status.success());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
+        assert_eq!(std::fs::read_dir(&stage).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4381,15 +4518,10 @@ Host *.example.com
         std::fs::create_dir(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
         let fake_shell = tmp.path().join("fake-shell");
-        std::fs::write(
+        crate::user_run::write_exec_script(
             &fake_shell,
             "#!/bin/sh\nprintf '%s|%s' \"$1\" \"$(pwd -P)\"\n",
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         let (cmd, mode) = terminal_command(Some(dir.to_str().unwrap()), None, None).unwrap();
         assert_eq!(mode, "shell");
         let outer = cmd
@@ -4844,6 +4976,73 @@ Host *.example.com
         let (ok, out, err) = run_shim_against_stand_in(Some("tok-a"), "tok-a");
         assert!(ok, "shim failed: {err}");
         assert!(out.contains("stand_in_marker"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shim_passes_the_window_token_to_python_through_the_environment() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        if !have_python3() {
+            return;
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("sd-shim-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let sock = dir.path().join("w.sock");
+        let shim = dir.path().join("shim.sh");
+        let args_file = dir.path().join("args");
+        std::fs::write(&shim, REMOTE_SHIM_SCRIPT).unwrap();
+        crate::exec_script::write_exec_script(
+            &bin.join("python3"),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$SD_ARGS_FILE\"\nPATH=\"$SD_ORIGINAL_PATH\"\nexport PATH\nexec python3 \"$@\"\n",
+        );
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return String::new();
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut w = stream.try_clone().unwrap();
+            let mut first = String::new();
+            let _ = BufReader::new(stream).read_line(&mut first);
+            let _ = writeln!(
+                w,
+                "{}",
+                serde_json::json!({ "sparkdown_ack": { "ok": true } })
+            );
+            first
+        });
+        let original = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin.clone()];
+        paths.extend(std::env::split_paths(&original));
+        let out = crate::proc::command("sh")
+            .arg(&shim)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("SD_ORIGINAL_PATH", &original)
+            .env("SD_ARGS_FILE", &args_file)
+            .env("SPARKDOWN_MCP", &sock)
+            .env("SPARKDOWN_MCP_WINDOW_TOKEN", "window-token-example")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let _ = std::os::unix::net::UnixStream::connect(&sock);
+        let first = server.join().unwrap();
+        let args = std::fs::read_to_string(&args_file).unwrap_or_default();
+        let hello: serde_json::Value = serde_json::from_str(&first).unwrap_or_default();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            hello["sparkdown_hello"]["token"].as_str(),
+            Some("window-token-example")
+        );
+        assert!(!args.contains("window-token-example"));
     }
 
     #[cfg(unix)]

@@ -1440,6 +1440,11 @@ pub(crate) fn remote_filter_neutralizers_env(
         result.push_str(&format!("GIT_CONFIG_KEY_{}={} ", i, shell_quote(key)));
         result.push_str(&format!("GIT_CONFIG_VALUE_{}={} ", i, shell_quote(value)));
     }
+    // Git before 2.31 reads GIT_CONFIG_PARAMETERS only.
+    result.push_str(&format!(
+        "GIT_CONFIG_PARAMETERS={} ",
+        shell_quote(&crate::git::git_config_parameters(&pairs))
+    ));
     result
 }
 
@@ -2047,16 +2052,13 @@ mod exec_tests {
 
     #[cfg(unix)]
     fn fake_git(dir: &Path, stderr_line: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("fakebin");
         std::fs::create_dir_all(&bin).unwrap();
         let script = bin.join("git");
-        std::fs::write(
+        crate::user_run::write_exec_script(
             &script,
-            format!("#!/bin/sh\necho '{stderr_line}' >&2\nexit 128\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho '{stderr_line}' >&2\nexit 128\n"),
+        );
         bin
     }
 
@@ -2211,6 +2213,31 @@ mod exec_tests {
         assert!(run(""), "control: the driver runs without the overrides");
         assert!(!run(&env), "the driver must not run with the overrides");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_driver_overrides_apply_without_git_config_count() {
+        let dir = scratch_dir("remote-config-parameters");
+        let filters: BTreeSet<String> = ["demo".to_string(), "x=y".to_string()].into();
+        let diffs: BTreeSet<String> = ["text".to_string()].into();
+        let env = remote_filter_neutralizers_env(&filters, &diffs);
+        // Drop the variables that Git before 2.31 ignores.
+        let params = env
+            .split_once("GIT_CONFIG_PARAMETERS=")
+            .map(|(_, rest)| format!("GIT_CONFIG_PARAMETERS={rest}"))
+            .unwrap_or_default();
+        let out = local_exec(&format!(
+            "cd {} && env -u GIT_CONFIG_COUNT {}git config --get-regexp '^(filter|diff)\\.'",
+            shell_quote(dir.to_str().unwrap()),
+            params
+        ))
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status, 0);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("filter.demo.required false"));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("filter.x=y.clean"));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("diff.text.textconv"));
     }
 
     #[test]

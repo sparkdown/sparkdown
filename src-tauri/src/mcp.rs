@@ -134,6 +134,19 @@ impl McpState {
         }
     }
 
+    /// Clear a window's editor snapshot when the window moves to another
+    /// machine, keeping its sharing setting until the frontend publishes again.
+    pub fn clear_window_snapshot(&self, label: &str) {
+        if let Ok(mut g) = self.snapshots.lock() {
+            if let Some(snap) = g.get_mut(label) {
+                *snap = Snapshot {
+                    enabled: snap.enabled,
+                    ..Snapshot::default()
+                };
+            }
+        }
+    }
+
     /// "Share editor context with agents" was switched off: drop every
     /// window's cached text and mark each snapshot off, so a window that
     /// does not publish again still answers with the refusal.
@@ -4088,6 +4101,28 @@ mod tests {
         assert!(state.snapshot_of("other").tabs.is_empty());
     }
 
+    #[test]
+    fn clearing_a_window_snapshot_keeps_sharing_setting_and_other_windows() {
+        let state = McpState::new();
+        let mut local = snap();
+        local.enabled = false;
+        publish_for(&state, "w-a", local);
+        publish_for(&state, "w-b", snap());
+
+        state.clear_window_snapshot("w-a");
+
+        let after = state.snapshot_of("w-a");
+        assert_eq!(after.workspace_root, None);
+        assert_eq!(after.active_path, None);
+        assert_eq!(after.selection, None);
+        assert_eq!(after.tabs.len(), 0);
+        assert!(!after.enabled);
+        assert_eq!(
+            state.snapshot_of("w-b").tabs[0].content.as_deref(),
+            Some("live text")
+        );
+    }
+
     fn snap() -> Snapshot {
         Snapshot {
             workspace_root: Some("/w".into()),
@@ -6444,7 +6479,7 @@ mod tests {
 /// in, so tests can check where each probe spawns its child.
 #[cfg(all(test, unix))]
 pub(crate) mod cwd_probe {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -6517,15 +6552,13 @@ pub(crate) mod cwd_probe {
         pub(crate) fn new(tag: &str) -> Self {
             let dir = scratch_dir(tag);
             let script = dir.join("shell");
-            std::fs::write(
+            crate::user_run::write_exec_script(
                 &script,
-                format!(
+                &format!(
                     "#!/bin/sh\n{{ {REPORT_SCRIPT}; }} > \"$0.cwd\"\n\
                      printf '\\n__SD_PATH__%s\\n' \"$(pwd -P)\"\n"
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             Self { dir, script }
         }
 

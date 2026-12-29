@@ -24,7 +24,9 @@ tok="${SPARKDOWN_MCP_WINDOW_TOKEN:-}"
 
 py_bridge=$(cat <<'PY'
 import json, os, socket, sys, threading
-sock_path, token = sys.argv[1], sys.argv[2]
+sock_path = sys.argv[1]
+# Read the window token from the environment, where the terminal provides it.
+token = os.environ.pop("SPARKDOWN_MCP_WINDOW_TOKEN", "")
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sock_path)
 sf = s.makefile("rwb", buffering=0)
@@ -120,7 +122,7 @@ PY
 if [ -n "$sock" ] && [ -S "$sock" ] && [ -n "$tok" ]; then
   if command -v python3 >/dev/null 2>&1; then
     cd / 2>/dev/null || true
-    exec python3 -I -c "$py_bridge" "$sock" "$tok"
+    exec python3 -I -c "$py_bridge" "$sock"
   fi
   echo "sparkdown mcp-shim: need python3 to reach $sock" >&2
   exit 1
