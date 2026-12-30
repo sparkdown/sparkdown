@@ -63,7 +63,7 @@ jobs:
     # Pinned: ubuntu-latest moved to 26.04, which has no webkit2gtk-driver
     # (see e2e.yml); verify-ui needs WebKitWebDriver.
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 240
     permissions:
       contents: read
       statuses: write
