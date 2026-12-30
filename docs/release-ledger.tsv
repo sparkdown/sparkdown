@@ -1,1 +1,2 @@
 date	actor	decision	evidence
+2026-12-30T02:29:45-06:00	Release gate workflow	release gate PASS for e6c390a6436d	commit e6c390a6436dcc9252a5aec94357b8673a7189d8 ; tree 6d2300df6820f7e5e044f3d3c3c83687f74181dc ; run https://github.com/sparkdown/sparkdown/actions/runs/52692925935 ; PASS
