@@ -26,7 +26,7 @@ only the canonical, Open Graph and Twitter URLs are absolute.
   links, looks up that release's `SparkDown_<version>_aarch64.dmg` on the GitHub
   API and writes its size in decimal MB (1 MB = 1,000,000 bytes, one decimal).
   The text in the source is the fallback, used when the lookup fails; keep it
-  equal to the current DMG (v0.4.9 is about **4.4 MB**).
+  equal to the current DMG (v0.4.10 is about **4.4 MB**).
 - Platforms: Apple Silicon, macOS 10.15+ (`tauri.conf.json`
   `minimumSystemVersion`); Linux x86_64 `.deb` and AppImage; Windows is a
   preview (one line in Download, pointing at `docs/windows.md`); AUR
