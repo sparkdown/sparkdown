@@ -91,4 +91,33 @@ python3 "$RN" --changelog "$T/bad.md" --check 2>/dev/null && fail "accepted a ba
 printf '# Changelog\n\n## [9.9.9] — 2026-12-07\n\n### Highlights\n\n- a\n- b\n- c\n\n## [9.9.9] — 2026-12-07\n\n### Highlights\n\n- a\n- b\n- c\n' > "$T/bad.md"
 python3 "$RN" --changelog "$T/bad.md" --check 2>/dev/null && fail "accepted a version listed twice"
 python3 "$RN" --changelog "$T/good.md" 7.7.7 body 2>/dev/null && fail "printed notes for a missing version"
+# The prepared app version and its changelog entry agree.
+python3 - "$RN" <<'PY' || fail "the current version and its changelog entry do not agree"
+import json, re, subprocess, sys
+from pathlib import Path
+
+def is_new_enough(v):
+    parts = tuple(int(x) for x in v.split("."))
+    return parts >= (0, 4, 10)
+
+version = json.loads(Path("src-tauri/tauri.conf.json").read_text())["version"]
+if not is_new_enough(version):
+    print(f"app version {version} is older than 0.4.10", file=sys.stderr)
+    sys.exit(1)
+text = Path("CHANGELOG.md").read_text()
+m = re.search(r"^## \[" + re.escape(version) + r"\] — (\S.*)$", text, re.M)
+if not m or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", m.group(1)):
+    print(f"CHANGELOG.md has no dated entry for {version}", file=sys.stderr)
+    sys.exit(1)
+for v in {"0.4.10", version}:
+    r = subprocess.run([sys.executable, sys.argv[1], v, "body"], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stderr, file=sys.stderr)
+        sys.exit(1)
+r = subprocess.run([sys.executable, "scripts/check-release-versions.py", version], capture_output=True, text=True)
+if r.returncode != 0:
+    print(r.stderr, file=sys.stderr)
+    sys.exit(1)
+PY
+
 echo "release-notes tests: OK"

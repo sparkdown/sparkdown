@@ -12,17 +12,34 @@ the What's new page on sparkdown.dev are made from that section by
 `scripts/release-notes.py`. Dates are the release date in America/Chicago
 (Central Time).
 
-## [0.4.10] — unreleased
+## [0.4.10] — 2026-12-29
 
 ### Highlights
 
-- **Quit and Close Folder on Windows** no longer treat an idle terminal as still running when a leftover system process still lists the shell's process id as its parent.
-- Closing a folder or quitting asks only when the shell has really started a program.
-- Creation times come from the system process list, so a real job is still seen even when opening that process would fail.
+- **Windows terminals:** Quit and Close Folder no longer treat an idle terminal as still running a program.
+- **Git and remote files:** Git actions stop waiting when repository settings can't be read, and remote saves use a new temporary file each time.
+- **Large folders and update notes:** ignore rules and update note headings are read with less work, keeping the app responsive.
+- **Agents:** a window that switches between this computer and a remote host clears the previous editor contents before sharing the new ones.
+
+### Changed
+
+- **Git ignore rules:** SparkDown reads `.gitignore` only when it is a regular file of at most 1 MiB, and skips a rule longer than 4096 characters. Matching stops after a set amount of work for each path, and that path then shows as not ignored.
+- **Git commands from a repository:** when a repository sets `gc.recentObjectsHook`, SparkDown asks before Pull or Push, as it does for other repository commands, and background fetch does not start automatic repository maintenance.
+- **First connection to a remote host:** the dialog shows one host key, preferring ed25519, and that is the key SparkDown remembers.
+- **Dependencies:** updated the editor, Markdown and build packages, and the packages the desktop app uses on Linux, macOS and Windows.
 
 ### Fixed
 
 - **Quit and Close Folder on Windows:** an idle terminal could bring up a prompt that named a system process (for example after a process id was reused). SparkDown now counts only processes that were started by that shell, by comparing creation times from the system process list (without opening each process) (#321).
+- **Remote saves:** each save writes to a new temporary file, including when the save falls back to the host's temporary folder. These files are readable only by the owner, and an existing file that is saved keeps its permissions.
+- **Git settings that don't answer:** reading repository settings before a background fetch or a Git action now stops after 20 seconds instead of waiting indefinitely.
+- **Git filters and diff settings:** status checks and the checks before Commit, Discard and Pull now handle filter and diff settings consistently, including with Git versions before 2.31 and in remote folders. Those checks don't run your own filter and diff programs; the actions you confirm still do. A remote repository whose filter or diff name can't be read stops the Git action and reports an error.
+- **Copies of conflicted links:** when you resolve a conflict on a symbolic link, the copy keeps the link itself, in a temporary folder only you can read.
+- **Agents after switching to a remote host:** the editor contents from the previous local folder are cleared before the remote connection starts. An agent connected to one window lists only that window, and the remote agent connection receives its window token through the environment.
+- **Update notes:** long lines in update notes are read in a single pass, so the update check no longer stops responding while reading them.
+- **Slow ignore rules:** patterns with brackets are compiled once, so building the file list and watching a folder take less time when a folder has many or long rules.
+- **Agent context cleanup:** cleanup removes editor context only from a folder that belongs to you and isn't a link (#286, #290, #296). On Windows, a folder still being removed is tried again, and all the folders share one time limit, so starting, quitting or closing a window doesn't stall.
+- **Starting agent tools:** a program or shell that was just written and is still busy is started again for up to about a second, instead of failing with "Text file busy" (#285).
 
 ## [0.4.9] — 2026-12-08
 
