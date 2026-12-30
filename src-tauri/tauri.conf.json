@@ -1,6 +1,6 @@
 {
   "productName": "SparkDown",
-  "version": "0.4.9",
+  "version": "0.4.10",
   "identifier": "com.sparkdown.editor",
   "build": {
     "beforeBuildCommand": "npm run build",
