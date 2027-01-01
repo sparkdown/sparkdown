@@ -18,7 +18,7 @@ import { LOCAL_ORIGIN } from '../tabs';
 import { onWindowFocusChange } from '../window-events';
 import type { Command } from '../commands';
 import { EVENTS } from '../event-names';
-import { effectiveView } from '../view-mode';
+import { availableViews, defaultViewFromConfig, effectiveView } from '../view-mode';
 import {
   debounce,
   isMarkdownFile,
@@ -761,6 +761,11 @@ export class DiffController {
     if (outcome === 'done' && activeQueueRel && discardSet.has(activeQueueRel)) {
       const stillChanged = !!this.changesView?.change(activeQueueRel);
       if (!stillChanged) {
+        // Keep a tab or view switch the user made while git_discard and refresh ran.
+        const now = this.ctx.tabs.activeTab();
+        const originalOpen = !!activeTab && !!this.ctx.tabs.getTab(activeTab.id);
+        if (originalOpen && (now?.id !== activeTab.id || !isDiff(now))) return;
+
         const next =
           (nextAfterRevert && this.changesView?.change(nextAfterRevert) ? nextAfterRevert : null) ??
           this.changesView?.startFile() ??
@@ -768,9 +773,9 @@ export class DiffController {
         if (next && this.changesView) {
           this.changesView.open('diff', next);
         } else {
-          const now = this.ctx.tabs.activeTab();
-          if (now && isDiff(now) && !this.queuePathForTab(now)) {
-            this.hideDiffPane();
+          const current = this.ctx.tabs.activeTab();
+          if (current && isDiff(current) && !this.queuePathForTab(current)) {
+            this.leaveDiffView(current);
           }
         }
       } else {
@@ -778,6 +783,15 @@ export class DiffController {
         if (now && isDiff(now)) void this.showDiffForTab(now);
       }
     }
+  }
+
+  /** Leave Diff for the default editor view and restore the panes. */
+  private leaveDiffView(tab: Tab): void {
+    const preferred = defaultViewFromConfig(this.ctx.config);
+    const mode = availableViews(tab.path, this.hasChanges(tab))[preferred] ? preferred : 'edit';
+    this.ctx.tabs.setActiveViewMode(mode);
+    this.ctx.bus.emit(EVENTS.TAB_SAVE_STATE, { tabId: tab.id });
+    this.deps.applyTabSwitch(tab);
   }
 
   /**
