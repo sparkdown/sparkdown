@@ -486,7 +486,7 @@ export class ChangesView {
     this.onOpen(path, status, openHowFor(status));
   }
 
-  /** #172: right-click a file row → Discard Changes… */
+  /** Right-click a file row → Accept / Mark as pending and Revert / Discard Changes… */
   private onContextMenu(e: MouseEvent): void {
     const row = (e.target as HTMLElement).closest<HTMLElement>('.change-row');
     const path = row?.dataset.path;
@@ -496,11 +496,17 @@ export class ChangesView {
       e.preventDefault();
       return;
     }
-    if (!row || !path || !this.opts.onDiscard) return;
+    if (!row || !path) return;
     e.preventDefault();
     const reason = this.opts.discardDisabledReason?.() ?? null;
     const change = this.change(path);
-    const items = [];
+    const reviewed = this.isReviewed(path);
+    const items = [
+      {
+        label: reviewed ? 'Mark as pending' : 'Accept (mark reviewed)',
+        onClick: () => this.toggleReviewed(path),
+      },
+    ];
     if (change?.status === 'conflicted' && this.opts.onAcceptConflict) {
       const blocked = this.opts.acceptDisabledReason?.() ?? null;
       items.push(
@@ -514,10 +520,12 @@ export class ChangesView {
         },
       );
     }
-    items.push({
-      label: reason ? 'Discard Changes… (not available in remote sessions)' : 'Discard Changes…',
-      onClick: () => this.requestDiscard([path]),
-    });
+    if (this.opts.onDiscard) {
+      items.push({
+        label: reason ? 'Revert / Discard Changes… (not available in remote sessions)' : 'Revert / Discard Changes…',
+        onClick: () => this.requestDiscard([path]),
+      });
+    }
     showContextMenu(e.clientX, e.clientY, items);
   }
 
@@ -698,7 +706,7 @@ export class ChangesView {
       // `escapeReviewText` so a U+202E in the name cannot show one extension
       // while the row opens / discards another.
       `<div class="${rowCls}" role="option" aria-selected="false" data-path="${escapeAttr(c.path)}" data-status="${c.status}" title="${escapeReviewText(title)}">` +
-      `<span class="change-check" role="checkbox" aria-checked="${reviewed}" aria-label="Reviewed" title="${reviewed ? 'Mark as pending' : 'Mark reviewed (Space)'}">${reviewed ? CHECK_SVG : ''}</span>` +
+      `<span class="change-check" role="checkbox" aria-checked="${reviewed}" aria-label="Reviewed" title="${reviewed ? 'Accepted — mark as pending' : 'Accept and mark reviewed (Space)'}">${reviewed ? CHECK_SVG : ''}</span>` +
       `<span class="change-badge change-${c.status}">${STATUS_LETTER[c.status]}</span>` +
       `<span class="change-file"><b class="change-name">${escapeReviewText(name)}</b>` +
       (dir ? `<em class="change-dir">${escapeReviewText(dir)}</em>` : '') +
@@ -732,7 +740,7 @@ export class ChangesView {
   private renderDiscardButton(c: GitChange): string {
     if (!this.opts.onDiscard) return '';
     const reason = this.opts.discardDisabledReason?.() ?? null;
-    const title = reason ?? 'Discard Changes… (Shift+F10 on the selected file)';
+    const title = reason ?? 'Revert / Discard Changes… (Shift+F10 on the selected file)';
     return (
       `<button type="button" class="change-discard" tabindex="-1" title="${escapeHtml(title)}" aria-label="${escapeReviewText(`Discard changes in ${c.path}`)}"${reason ? ' aria-disabled="true"' : ''}>` +
       DISCARD_SVG +
