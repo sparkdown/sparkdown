@@ -245,6 +245,19 @@ not_root() { [ "$(id -u)" != 0 ] || { echo "the Rust tests must not run as root:
 step cargo-not-root not_root
 step cargo-test    in_rust cargo test
 
+worker_npm_ci() {
+  # check-fix-tests.py runs the vitest files a checked commit changed, and a
+  # *.test.ts under worker/ runs there with the checkout's worker/node_modules
+  # linked into its worktree. Install those packages, as frontend/ is installed
+  # above. A commit without worker/package-lock.json has nothing to install.
+  if [ ! -f "$REPO/worker/package-lock.json" ]; then
+    echo "no worker/package-lock.json in this commit; nothing to install"
+    return 0
+  fi
+  (cd "$REPO/worker" && npm ci --no-fund)
+}
+step worker-npm-ci worker_npm_ci
+
 # --- 5. fix commits have a test that fails on the parent -----------------------
 # The gate's own copy of the check is used, so older commits are checked too.
 fix_tests() {
