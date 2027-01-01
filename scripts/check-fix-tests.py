@@ -583,8 +583,9 @@ def _flow_step(text, state):
                 if rest and not rest.startswith("#"):
                     raise _YamlStop("text after flow")
                 return True
-        elif c == "#" and (i == 0 or text[i - 1] == " "):
-            pass
+        elif c == "#" and (i == 0 or text[i - 1].isspace()):
+            # A comment runs to the end of the line; nothing in it changes the flow collection.
+            break
         i += 1
     return False
 

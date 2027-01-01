@@ -3985,6 +3985,44 @@ class WorkflowPinUpdateTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assert_exempt(out, self.r.sh("git", "rev-parse", "HEAD"))
 
+    def test_a_uses_line_after_a_comment_inside_a_flow_collection_needs_a_test(self):
+        cases = [
+            ("sequence comment", "[", "]", "# ]"),
+            ("mapping comment", "{", "}", "# }"),
+            ("inline sequence comment", "[", "]", 'x, # ] [ { \' "'),
+            ("inline mapping comment", "{", "}", 'x: y, # } [ { \' "'),
+        ]
+        for label, opening, closing, comment in cases:
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                body = "\n".join([
+                    "      - name: x",
+                    f"        with: {opening}",
+                    f"          {comment}",
+                    "        uses: actions/checkout@SHA # v1",
+                    f"          {closing}",
+                    "      - uses: dtolnay/rust-toolchain@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                    "",
+                ])
+                old = self.steps_with(body, self.SHA_A)
+                new = self.steps_with(body, self.SHA_B)
+                self.assert_pair_needs_a_test(old, new)
+
+    def test_a_pin_update_after_a_closed_flow_collection_with_comments_is_exempt(self):
+        body = "\n".join([
+            "      - name: x",
+            "        with: [",
+            '          # ] } [ { "',
+            '          "quoted # value", plain#value]',
+            "      - uses: dtolnay/rust-toolchain@SHA # master",
+            "",
+        ])
+        old = self.steps_with(body, self.SHA_A)
+        new = self.steps_with(body, self.SHA_B)
+        code, out = self.check_pair(old, new)
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, self.r.sh("git", "rev-parse", "HEAD"))
+
     def test_workflow_uses_lines_names_only_step_and_job_uses_entries(self):
         text = self.steps_with(
             "      - run: |\n          uses: actions/checkout@SHA\n"
