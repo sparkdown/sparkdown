@@ -241,6 +241,7 @@ const APP_SHELL = `
             <div id="diff-mode-toggle"><button id="diff-mode-reading"></button><button id="diff-mode-full"></button></div>
             <button id="diff-prev" hidden></button>
             <button id="diff-next" hidden></button>
+            <button id="diff-revert" hidden>Revert</button>
             <button id="diff-review" hidden><span class="diff-review-label"></span></button>
           </div>
           <div id="diff-body"></div>
@@ -4079,6 +4080,138 @@ describe('App integration', () => {
         key($('changes-list'), 'Enter', { shiftKey: true });
         await vi.waitFor(() => expect($('diff-view').classList.contains('hidden')).toBe(true));
         expect(activeTitle()).toBe('a.md');
+      });
+
+      it('diff header shows Accept and Revert per file; Revert confirms, uses Trash for untracked, and advances queue', async () => {
+        vfs.set('/repo/a.md', '# A\nagent edit');
+        vfs.set('/repo/new-agent.md', '# New file from agent');
+        gitChanges.push(
+          { path: 'a.md', status: 'modified', staged: false },
+          { path: 'new-agent.md', status: 'untracked', staged: false },
+        );
+        const app = await startApp();
+        await app.openFolder('/repo');
+        await settle();
+
+        $('act-changes').click();
+        await vi.waitFor(() => expect(activeTitle()).toBe('a.md'));
+        expect($('diff-review').hidden).toBe(false);
+        expect($('diff-revert').hidden).toBe(false);
+        expect($('diff-review').querySelector('.diff-review-label')?.textContent).toBe('Accept');
+        expect($('diff-revert').getAttribute('aria-label')).toBe('Revert changes in a.md');
+
+        // Accept marks the file reviewed via ReviewState, and clicking again unmarks it.
+        $('diff-review').click();
+        expect($('diff-review').classList.contains('reviewed')).toBe(true);
+        expect($('diff-review').querySelector('.diff-review-label')?.textContent).toBe('Accepted');
+        expect($('changes-badge').textContent).toBe('1');
+        $('diff-review').click();
+        expect($('diff-review').classList.contains('reviewed')).toBe(false);
+        expect($('diff-review').querySelector('.diff-review-label')?.textContent).toBe('Accept');
+        expect($('changes-badge').textContent).toBe('2');
+
+        // Revert opens the confirmation dialog; Cancel leaves the file intact.
+        $('diff-revert').click();
+        await vi.waitFor(() => expect(document.querySelector('.discard-dialog')).not.toBeNull());
+        expect(document.querySelector('.discard-list')?.textContent).toContain('a.md');
+        document.querySelector<HTMLButtonElement>('.discard-cancel')!.click();
+        await settle();
+        expect(invokeCalls.some((c) => c.cmd === 'git_discard')).toBe(false);
+        expect(rows().map((r) => r.path)).toEqual(['a.md', 'new-agent.md']);
+
+        // Confirming Revert restores a.md and advances the diff pane to the next pending file (new-agent.md).
+        $('diff-revert').click();
+        await vi.waitFor(() => expect(document.querySelector('.discard-dialog')).not.toBeNull());
+        document.querySelector<HTMLButtonElement>('.discard-ok')!.click();
+        await vi.waitFor(() => expect(activeTitle()).toBe('new-agent.md'));
+        expect(rows().map((r) => r.path)).toEqual(['new-agent.md']);
+
+        // Reverting the last untracked file shows the Trash notice, removes it, and hides the diff pane.
+        $('diff-revert').click();
+        await vi.waitFor(() => expect(document.querySelector('.discard-dialog')).not.toBeNull());
+        expect(document.querySelector('.discard-dialog')?.textContent).toContain('Trash');
+        document.querySelector<HTMLButtonElement>('.discard-ok')!.click();
+        await vi.waitFor(() => expect($('diff-view').classList.contains('hidden')).toBe(true));
+        expect(vfs.has('/repo/new-agent.md')).toBe(false);
+        expect($('changes-badge').hidden).toBe(true);
+      });
+
+      it('reverting the last tracked file leaves Diff mode so editor and Diff reopen stay in sync', async () => {
+        vfs.set('/repo/a.md', '# A\nagent edit');
+        gitChanges.push({ path: 'a.md', status: 'modified', staged: false });
+        const app = await startApp();
+        await app.openFolder('/repo');
+        await settle();
+
+        $('act-changes').click();
+        await vi.waitFor(() => expect(activeTitle()).toBe('a.md'));
+        expect(pressedView()).toBe('diff');
+
+        $('diff-revert').click();
+        await vi.waitFor(() => expect(document.querySelector('.discard-dialog')).not.toBeNull());
+        document.querySelector<HTMLButtonElement>('.discard-ok')!.click();
+        await vi.waitFor(() => expect($('diff-view').classList.contains('hidden')).toBe(true));
+        expect(activeTitle()).toBe('a.md');
+        expect(pressedView()).not.toBe('diff');
+        expect($('editor-area').classList.contains('hidden')).toBe(false);
+
+        // If the file changes again later, Diff reopens cleanly from the view control.
+        gitChanges.push({ path: 'a.md', status: 'modified', staged: false });
+        $('btn-changes-refresh').click();
+        await vi.waitFor(() => expect(viewDisabled('diff')).toBe(false));
+        viewBtn('diff').click();
+        await vi.waitFor(() => expect($('diff-view').classList.contains('hidden')).toBe(false));
+        expect(pressedView()).toBe('diff');
+      });
+
+      it('a finished revert does not override a tab switch made while discard was running', async () => {
+        vfs.set('/repo/a.md', '# A\nagent edit');
+        vfs.set('/repo/b.ts', 'b agent');
+        vfs.set('/repo/c.md', '# C\nagent edit');
+        gitChanges.push(
+          { path: 'a.md', status: 'modified', staged: false },
+          { path: 'b.ts', status: 'modified', staged: false },
+          { path: 'c.md', status: 'modified', staged: false },
+        );
+        const app = await startApp();
+        await app.openFolder('/repo');
+        await app.openFile('/repo/a.md');
+        await app.openFile('/repo/c.md');
+        await settle();
+        const tab = (title: string) =>
+          [...document.querySelectorAll<HTMLElement>('.tab')].find(
+            (t) => t.querySelector('.tab-title')?.textContent === title,
+          )!;
+        tab('a.md').click();
+        await settle();
+        $('act-changes').click();
+        await vi.waitFor(() => expect(pressedView()).toBe('diff'));
+        expect(activeTitle()).toBe('a.md');
+
+        const realDiscard = api.gitDiscard;
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const spy = vi.spyOn(api, 'gitDiscard').mockImplementation(async (...args) => {
+          await held;
+          return realDiscard(...args);
+        });
+        try {
+          $('diff-revert').click();
+          await vi.waitFor(() => expect(document.querySelector('.discard-dialog')).not.toBeNull());
+          document.querySelector<HTMLButtonElement>('.discard-ok')!.click();
+          await vi.waitFor(() => expect(spy).toHaveBeenCalled());
+          tab('c.md').click();
+          await settle();
+          expect(activeTitle()).toBe('c.md');
+          release();
+          await vi.waitFor(() => expect(rows().map((r) => r.path)).toEqual(['b.ts', 'c.md']));
+          await settle();
+          expect(activeTitle()).toBe('c.md');
+        } finally {
+          spy.mockRestore();
+        }
       });
     });
 

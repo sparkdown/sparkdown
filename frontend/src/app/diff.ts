@@ -18,7 +18,7 @@ import { LOCAL_ORIGIN } from '../tabs';
 import { onWindowFocusChange } from '../window-events';
 import type { Command } from '../commands';
 import { EVENTS } from '../event-names';
-import { effectiveView } from '../view-mode';
+import { availableViews, defaultViewFromConfig, effectiveView } from '../view-mode';
 import {
   debounce,
   isMarkdownFile,
@@ -62,6 +62,7 @@ interface DiffDom {
   meta: HTMLElement | null;
   prev: HTMLButtonElement | null;
   next: HTMLButtonElement | null;
+  revert: HTMLButtonElement | null;
   review: HTMLElement | null;
   reading: HTMLElement | null;
   full: HTMLElement | null;
@@ -127,6 +128,7 @@ export class DiffController {
     meta: null,
     prev: null,
     next: null,
+    revert: null,
     review: null,
     reading: null,
     full: null,
@@ -150,6 +152,7 @@ export class DiffController {
       meta: $('diff-meta'),
       prev: $('diff-prev') as HTMLButtonElement | null,
       next: $('diff-next') as HTMLButtonElement | null,
+      revert: $('diff-revert') as HTMLButtonElement | null,
       review: $('diff-review'),
       reading: $('diff-mode-reading'),
       full: $('diff-mode-full'),
@@ -225,6 +228,7 @@ export class DiffController {
     this.dom.layoutSplit?.addEventListener('click', () => this.setDiffLayout('split'));
     this.dom.prev?.addEventListener('click', () => this.stepFile(-1));
     this.dom.next?.addEventListener('click', () => this.stepFile(1));
+    this.dom.revert?.addEventListener('click', () => this.revertActiveFile());
     this.dom.review?.addEventListener('click', () => this.toggleActiveReviewed());
     this.dom.body?.addEventListener('click', (e) => {
       const el = e.target as HTMLElement;
@@ -536,10 +540,16 @@ export class DiffController {
     cv.markReviewedAndNext(rel);
   }
 
-  /** The header's Mark reviewed / Mark as pending. */
+  /** The header's Accept / Mark as pending. */
   private toggleActiveReviewed(): void {
     const rel = this.queuePathForTab(this.ctx.tabs.activeTab());
     if (rel) this.changesView?.toggleReviewed(rel);
+  }
+
+  /** Revert the active file in the diff view through the shared discard + Trash flow. */
+  revertActiveFile(): void {
+    const rel = this.queuePathForTab(this.ctx.tabs.activeTab());
+    if (rel) void this.discard([rel]);
   }
 
   /** Review commands for the palette (commands.ts). */
@@ -566,9 +576,16 @@ export class DiffController {
         id: 'changes.markReviewedAndNext',
         title: 'Changes: Mark reviewed and go to next',
         shortcut: 'Space',
-        keywords: 'review done check',
+        keywords: 'accept review done check',
         run: () => this.markReviewedAndNext(),
         enabled: has,
+      },
+      {
+        id: 'changes.revertFile',
+        title: 'Changes: Revert current file',
+        keywords: 'revert discard undo reset diff',
+        run: () => this.revertActiveFile(),
+        enabled: () => !!this.queuePathForTab(this.ctx.tabs.activeTab()),
       },
       {
         id: 'changes.markAllReviewed',
@@ -703,7 +720,22 @@ export class DiffController {
   }
 
   private async runDiscardFlow(paths: string[]): Promise<void> {
-    await runDiscard(this.changesView?.getRepoRoot() ?? null, paths, {
+    const activeTab = this.ctx.tabs.activeTab();
+    const wasViewingDiff = !!activeTab && isDiff(activeTab);
+    const activeQueueRel = wasViewingDiff ? this.queuePathForTab(activeTab) : null;
+    const discardSet = new Set(paths);
+    let nextAfterRevert: string | null = null;
+    if (activeQueueRel && discardSet.has(activeQueueRel) && this.changesView) {
+      const order = this.changesView.navOrder();
+      const idx = order.findIndex((c) => c.path === activeQueueRel);
+      const rotated = idx >= 0 ? [...order.slice(idx + 1), ...order.slice(0, idx)] : order;
+      nextAfterRevert =
+        rotated.find((c) => !discardSet.has(c.path) && !this.changesView!.isReviewed(c.path))?.path ??
+        rotated.find((c) => !discardSet.has(c.path))?.path ??
+        null;
+    }
+
+    const outcome = await runDiscard(this.changesView?.getRepoRoot() ?? null, paths, {
       isRemote: () => this.isRemote(),
       preview: (root, p) => api.gitDiscardPreview(root, p),
       discard: (root, items, confirmed) => api.gitDiscard(root, items, confirmed),
@@ -725,6 +757,41 @@ export class DiffController {
       },
       report: this.deps.gitReporter,
     });
+
+    if (outcome === 'done' && activeQueueRel && discardSet.has(activeQueueRel)) {
+      const stillChanged = !!this.changesView?.change(activeQueueRel);
+      if (!stillChanged) {
+        // Keep a tab or view switch the user made while git_discard and refresh ran.
+        const now = this.ctx.tabs.activeTab();
+        const originalOpen = !!activeTab && !!this.ctx.tabs.getTab(activeTab.id);
+        if (originalOpen && (now?.id !== activeTab.id || !isDiff(now))) return;
+
+        const next =
+          (nextAfterRevert && this.changesView?.change(nextAfterRevert) ? nextAfterRevert : null) ??
+          this.changesView?.startFile() ??
+          null;
+        if (next && this.changesView) {
+          this.changesView.open('diff', next);
+        } else {
+          const current = this.ctx.tabs.activeTab();
+          if (current && isDiff(current) && !this.queuePathForTab(current)) {
+            this.leaveDiffView(current);
+          }
+        }
+      } else {
+        const now = this.ctx.tabs.activeTab();
+        if (now && isDiff(now)) void this.showDiffForTab(now);
+      }
+    }
+  }
+
+  /** Leave Diff for the default editor view and restore the panes. */
+  private leaveDiffView(tab: Tab): void {
+    const preferred = defaultViewFromConfig(this.ctx.config);
+    const mode = availableViews(tab.path, this.hasChanges(tab))[preferred] ? preferred : 'edit';
+    this.ctx.tabs.setActiveViewMode(mode);
+    this.ctx.bus.emit(EVENTS.TAB_SAVE_STATE, { tabId: tab.id });
+    this.deps.applyTabSwitch(tab);
   }
 
   /**
@@ -916,7 +983,7 @@ export class DiffController {
    *  reviewed only for a file in the review queue. */
   private syncDiffHeader(): void {
     const tab = this.ctx.tabs.activeTab();
-    const { title, meta: metaEl, prev, next, review } = this.dom;
+    const { title, meta: metaEl, prev, next, revert, review } = this.dom;
     if (!tab || !title) return;
     // Neutralize the name / folder so a U+202E (or any other
     // bidi/invisible format character) in the file name cannot make the
@@ -943,19 +1010,30 @@ export class DiffController {
 
     const cv = this.changesView;
     const queueRel = this.queuePathForTab(tab);
-    for (const el of [prev, next, review]) if (el) el.hidden = !queueRel;
+    for (const el of [prev, next, revert, review]) if (el) el.hidden = !queueRel;
     if (!cv || !queueRel) return;
     const order = cv.navOrder();
     const idx = order.findIndex((c) => c.path === queueRel);
     if (prev) prev.disabled = idx <= 0;
     if (next) next.disabled = idx === -1 || idx >= order.length - 1;
+    if (revert) {
+      const remote = this.isRemote();
+      if (remote) {
+        revert.setAttribute('aria-disabled', 'true');
+        revert.title = REMOTE_DISCARD_REASON;
+      } else {
+        revert.removeAttribute('aria-disabled');
+        revert.title = 'Revert file changes…';
+      }
+      revert.setAttribute('aria-label', `Revert changes in ${neutralizeUnicodeControls(queueRel)}`);
+    }
     if (review) {
       const reviewed = cv.isReviewed(queueRel);
       review.classList.toggle('reviewed', reviewed);
       review.setAttribute('aria-pressed', String(reviewed));
-      review.title = reviewed ? 'Mark as pending' : 'Mark reviewed (Space)';
+      review.title = reviewed ? 'Accepted — mark as pending' : 'Accept and mark reviewed (Space)';
       const label = review.querySelector('.diff-review-label');
-      const text = reviewed ? 'Reviewed' : 'Mark reviewed';
+      const text = reviewed ? 'Accepted' : 'Accept';
       if (label) label.textContent = text;
       else review.textContent = text;
     }

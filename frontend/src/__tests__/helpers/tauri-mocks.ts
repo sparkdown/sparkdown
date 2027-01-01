@@ -431,6 +431,34 @@ async function mockInvoke(cmd: string, args?: Record<string, unknown>): Promise<
         binary: false,
         fingerprint: changePrints[c.path] ?? `${c.status}:fp`,
       }));
+    case 'git_discard_preview': {
+      const paths = (args?.paths as string[]) ?? [];
+      return paths
+        .map((p) => gitChanges.find((c) => c.path === p))
+        .filter((c): c is { path: string; status: string; staged: boolean } => !!c)
+        .map((c) => ({
+          path: c.path,
+          action: c.status === 'untracked' || c.status === 'added' ? 'delete' : 'revert',
+          detail: c.status === 'untracked' ? 'untracked file' : 'modified',
+          fingerprint: changePrints[c.path] ?? `${c.status}:fp`,
+        }));
+    }
+    case 'git_discard': {
+      const root = String(args?.root ?? '').replace(/\/$/, '');
+      const items = (args?.items as Array<{ path: string; action: 'revert' | 'delete' }>) ?? [];
+      const discarded: string[] = [];
+      const trashed: string[] = [];
+      for (const it of items) {
+        const idx = gitChanges.findIndex((c) => c.path === it.path);
+        if (idx >= 0) gitChanges.splice(idx, 1);
+        discarded.push(it.path);
+        if (it.action === 'delete') {
+          trashed.push(it.path);
+          vfs.delete(`${root}/${it.path}`);
+        }
+      }
+      return { discarded, trashed, failed: [] };
+    }
     case 'review_state_load':
       return { ...(reviewStore[args?.workspace as string] ?? {}) };
     case 'review_state_save':

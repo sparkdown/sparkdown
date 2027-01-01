@@ -375,9 +375,15 @@
   background: var(--bg-tertiary);
 }
 
-.diff-btn:disabled {
+.diff-btn:disabled,
+.diff-btn[aria-disabled='true'] {
   color: var(--text-subtle);
   cursor: default;
+}
+
+.diff-btn.diff-revert:hover:not(:disabled):not([aria-disabled='true']) {
+  border-color: var(--danger, #d64545);
+  color: var(--danger, #d64545);
 }
 
 .diff-btn.primary {

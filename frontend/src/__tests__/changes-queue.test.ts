@@ -350,4 +350,32 @@ describe('ChangesView Discard entry points (#172)', () => {
     expect(btn.title).toBe('Not in remote sessions');
     expect(btn.getAttribute('aria-disabled')).toBe('true');
   });
+
+  it('context menu offers Accept (mark reviewed) and Revert / Discard Changes per file', async () => {
+    const { cv, listEl, asked } = withDiscard();
+    gitChangeStats.mockResolvedValue(
+      files.map(([path]) => ({ path, adds: 1, dels: 0, binary: false, fingerprint: `fp:${path}` })),
+    );
+    await cv.refresh();
+    const row = listEl.querySelector<HTMLElement>('.change-row[data-path="src/mcp.rs"]')!;
+    row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }));
+    const labels = [...document.querySelectorAll<HTMLElement>('.sd-ctxmenu-item')].map((el) => el.textContent);
+    expect(labels).toEqual(['Accept (mark reviewed)', 'Revert / Discard Changes…']);
+
+    // Clicking Accept marks the file reviewed using ReviewState.
+    document.querySelectorAll<HTMLElement>('.sd-ctxmenu-item')[0]!.dispatchEvent(
+      new MouseEvent('mousedown', { bubbles: true, cancelable: true }),
+    );
+    expect(cv.isReviewed('src/mcp.rs')).toBe(true);
+
+    // Reopening the context menu now offers Mark as pending + Revert; clicking Revert calls onDiscard.
+    const rowAfter = listEl.querySelector<HTMLElement>('.change-row[data-path="src/mcp.rs"]')!;
+    rowAfter.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }));
+    const labelsAfter = [...document.querySelectorAll<HTMLElement>('.sd-ctxmenu-item')].map((el) => el.textContent);
+    expect(labelsAfter).toEqual(['Mark as pending', 'Revert / Discard Changes…']);
+    document.querySelectorAll<HTMLElement>('.sd-ctxmenu-item')[1]!.dispatchEvent(
+      new MouseEvent('mousedown', { bubbles: true, cancelable: true }),
+    );
+    expect(asked).toEqual([['src/mcp.rs']]);
+  });
 });
