@@ -143,7 +143,15 @@ same suite run as a refactor, when **all** hold:
    sides (`- uses: ...` or `uses: ...`) that names an action as `owner/repo` or `owner/repo/subpath` pinned to a full
    40-character lowercase hex commit SHA, with an optional trailing comment (`# v5.0.1`);
 3. on such a line only the SHA and the comment may differ: the indentation, the `- `, the spacing and the action
-   name stay as they are, and the SHA itself must change. At least one pin must change in each changed file.
+   name stay as they are, and the SHA itself must change. At least one pin must change in each changed file;
+4. in both the parent version and the commit version, that line is a real mapping entry `jobs.<id>.steps[*].uses`
+   (a step) or `jobs.<id>.uses` (a job that calls a reusable workflow). The check reads the block structure of each
+   version with a small reader in `scripts/check-fix-tests.py` (Python standard library only). A `uses:` line that
+   sits inside a block scalar (`|`, `|-`, `|+`), a folded scalar (`>`, `>-`, `>+`), a quoted scalar that spans lines,
+   a flow collection, a comment, or the continuation lines of a plain scalar, and a `uses:` key under any other key
+   (`env:`, `with:`, `run:` and so on), is not such an entry. A file that uses a construct that reader does not
+   follow (an anchor, an alias, a tag, a quoted key, a tab used for indentation, more than one document) gets no
+   exemption.
 
 A changed `run:`, `env:`, `permissions:`, `name:`, trigger or `with:` line, a line added or removed, a ref that is a
 tag, a branch or a short SHA, a quoted value, a local (`./...`) or `docker://` action, a different action name, or a

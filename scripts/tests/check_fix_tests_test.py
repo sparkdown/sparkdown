@@ -3887,5 +3887,127 @@ class WorkflowPinUpdateTest(unittest.TestCase):
             self.assertFalse(cft.WORKFLOW_PATH_RE.match(path), path)
 
 
+    # ---- YAML context of the changed "uses:" line
+
+    def commit_workflow_pair(self, old, new):
+        """Commit old as .github/workflows/ci.yml, then new on top; return the first commit (the parent of the change)."""
+        self.r.write(".github/workflows/ci.yml", old)
+        parent = self.r.commit("chore: workflow fixture")
+        self.r.write(".github/workflows/ci.yml", new)
+        self.r.commit("build(deps): bump the pin")
+        return parent
+
+    def check_pair(self, old, new):
+        parent = self.commit_workflow_pair(old, new)
+        return self.r.check("--range", f"{parent}..HEAD", "--suite-cmd", self.SUITE)
+
+    def assert_pair_needs_a_test(self, old, new):
+        self.assertNotEqual(old, new)
+        self.assertTrue(cft.pin_lines_only(old, new), "the line rule alone would accept this pair")
+        code, out = self.check_pair(old, new)
+        self.assertEqual(code, 1, out)
+        self.assertIn("adds or changes no test", out)
+        self.assertNotIn("EXEMPT: no test required", out)
+        self.assertNotIn("workflow action pin update", out)
+
+    def steps_with(self, body, sha):
+        return ("name: CI\n"
+                "on: [push]\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+                + body.replace("SHA", sha))
+
+    def test_a_uses_line_inside_a_run_block_scalar_needs_a_test(self):
+        for header in ("|", "|-", "|+"):
+            with self.subTest(header):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                body = f"      - run: {header}\n          echo start\n          uses: actions/checkout@SHA # v1\n"
+                self.assert_pair_needs_a_test(self.steps_with(body, self.SHA_A), self.steps_with(body, self.SHA_B))
+
+    def test_a_uses_line_inside_a_folded_run_scalar_needs_a_test(self):
+        for header in (">", ">-", ">+"):
+            with self.subTest(header):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                body = f"      - run: {header}\n          echo start\n          uses: actions/checkout@SHA # v1\n"
+                self.assert_pair_needs_a_test(self.steps_with(body, self.SHA_A), self.steps_with(body, self.SHA_B))
+
+    def test_a_uses_line_inside_an_env_block_scalar_needs_a_test(self):
+        body = ("      - run: echo start\n"
+                "        env:\n"
+                "          SCRIPT: |\n"
+                "            uses: actions/checkout@SHA # v1\n")
+        self.assert_pair_needs_a_test(self.steps_with(body, self.SHA_A), self.steps_with(body, self.SHA_B))
+
+    def test_a_uses_line_in_a_plain_scalar_continuation_needs_a_test(self):
+        for body in ("      - run: echo start\n          uses: actions/checkout@SHA # v1\n",
+                     "      - name: start\n        run: echo start\n          uses: actions/checkout@SHA # v1\n"):
+            with self.subTest(body):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.assert_pair_needs_a_test(self.steps_with(body, self.SHA_A), self.steps_with(body, self.SHA_B))
+
+    def test_a_uses_line_inside_a_quoted_scalar_or_under_another_key_needs_a_test(self):
+        cases = {
+            "double quoted scalar": "      - run: \"echo start\n          uses: actions/checkout@SHA # v1\n          \"\n",
+            "single quoted scalar": "      - run: 'echo start\n          uses: actions/checkout@SHA # v1\n          '\n",
+            "with": "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n        with:\n          uses: actions/checkout@SHA # v1\n",
+            "env": "      - run: echo start\n        env:\n          uses: actions/checkout@SHA # v1\n",
+            "nested under run": "      - run:\n          uses: actions/checkout@SHA # v1\n",
+            "job env": None,
+        }
+        for label, body in cases.items():
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                if body is None:
+                    old = "jobs:\n  test:\n    env:\n      uses: actions/checkout@SHA # v1\n    steps:\n      - run: x\n".replace("SHA", self.SHA_A)
+                    new = old.replace(self.SHA_A, self.SHA_B)
+                else:
+                    old, new = self.steps_with(body, self.SHA_A), self.steps_with(body, self.SHA_B)
+                self.assert_pair_needs_a_test(old, new)
+
+    def test_a_step_uses_and_a_reusable_workflow_job_uses_are_exempt(self):
+        step = self.steps_with("      - name: toolchain\n        uses: dtolnay/rust-toolchain@SHA # master\n", self.SHA_A)
+        parent = self.commit_workflow_pair(step, step.replace(self.SHA_A, self.SHA_B))
+        code, out = self.r.check("--range", f"{parent}..HEAD", "--suite-cmd", self.SUITE)
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, self.r.sh("git", "rev-parse", "HEAD"))
+
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        job = ("name: Call\n"
+               "on: [push]\n"
+               "jobs:\n"
+               "  call:\n"
+               "    uses: octo/repo/.github/workflows/reuse.yml@SHA # v1\n")
+        parent = self.commit_workflow_pair(job.replace("SHA", self.SHA_A), job.replace("SHA", self.SHA_B))
+        code, out = self.r.check("--range", f"{parent}..HEAD", "--suite-cmd", self.SUITE)
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, self.r.sh("git", "rev-parse", "HEAD"))
+
+    def test_workflow_uses_lines_names_only_step_and_job_uses_entries(self):
+        text = self.steps_with(
+            "      - run: |\n          uses: actions/checkout@SHA\n"
+            "      - run: >-\n          uses: actions/checkout@SHA\n"
+            "      - run: echo\n          uses: actions/checkout@SHA\n"
+            "      - name: toolchain\n        uses: dtolnay/rust-toolchain@SHA\n"
+            "      - uses: actions/checkout@SHA\n        with:\n          uses: actions/checkout@SHA\n",
+            self.SHA_A)
+        lines = text.split("\n")
+        got = sorted(cft.workflow_uses_lines(text))
+        self.assertEqual([lines[i].strip() for i in got],
+                         ["- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+                          "uses: dtolnay/rust-toolchain@" + self.SHA_A,
+                          "- uses: actions/checkout@" + self.SHA_A])
+        job = "jobs:\n  call:\n    uses: octo/repo/.github/workflows/reuse.yml@" + self.SHA_A + "\n"
+        self.assertEqual(cft.workflow_uses_lines(job), {2})
+        for f in sorted(__import__("glob").glob(os.path.join(ROOT, ".github", "workflows", "*.yml"))):
+            with open(f) as fh:
+                body = fh.read()
+            found = cft.workflow_uses_lines(body)
+            uses = [i for i, line in enumerate(body.split("\n")) if cft.uses_pin(line)]
+            self.assertTrue(set(uses) <= found, f)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

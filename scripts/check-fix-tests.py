@@ -481,7 +481,8 @@ def deps_subject_bump(repo, unit):
 # (*.yml or *.yaml), both files have the same number of lines, and every line that differs is a "uses:" line on both
 # sides that names the same action (owner/repo, or owner/repo/subpath) pinned to a full 40-hex commit SHA, where only
 # the SHA and the optional trailing comment ("# v5.0.1") differ. The indentation, the "- " and the spacing stay as
-# they are. Any other changed line (run:, env:, permissions:, name:, a trigger, a tag or branch ref, a quoted value,
+# they are. The line must also be a real mapping entry jobs.<id>.steps[*].uses or jobs.<id>.uses in both versions
+# (see workflow_uses_lines), not a "uses:" line inside a scalar, a comment or another key. Any other changed line (run:, env:, permissions:, name:, a trigger, a tag or branch ref, a quoted value,
 # a local or docker action), a line added or removed, a file added, deleted or renamed, a mode change, or any other
 # path makes it an ordinary change. It goes through the refactor exemption (the full suite on the parent and on the
 # commit) whatever its subject says, so a squash commit on main is judged like the pull request was.
@@ -492,6 +493,314 @@ USES_PIN_RE = re.compile(
     r"(?P<action>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)"
     r"@(?P<sha>[0-9a-f]{40})"
     r"(?P<comment>[ ]+#[^\r\n]*)?")
+
+
+BLOCK_HEADER_RE = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ ]+#.*)?$")
+KEY_RE = re.compile(r"(?P<key>[A-Za-z0-9_][A-Za-z0-9_.\-/]*)[ ]*:(?:[ ]+(?P<val>.*))?$")
+
+
+class _YamlStop(Exception):
+    pass
+
+
+def _indent(line):
+    n = 0
+    while n < len(line) and line[n] == " ":
+        n += 1
+    if n < len(line) and line[n] == "\t":
+        raise _YamlStop("tab")
+    return n
+
+
+def _blank_or_comment(s):
+    t = s.strip()
+    return t == "" or t.startswith("#")
+
+
+def _value_kind(val):
+    v = (val or "").strip()
+    if v == "" or v.startswith("#"):
+        return "empty"
+    if BLOCK_HEADER_RE.match(v):
+        return "block"
+    if v[0] in "'\"":
+        return "quote"
+    if v[0] in "[{":
+        return "flow"
+    if v[0] in "&*!%@" or v[0] == "`":
+        raise _YamlStop("unsupported node")
+    return "plain"
+
+
+def _quote_end(text, quote):
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            if c == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                return i + 1
+        else:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                return i + 1
+        i += 1
+    return None
+
+
+def _flow_step(text, state):
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        q = state[1]
+        if q:
+            if q == "'":
+                if c == "'":
+                    if i + 1 < n and text[i + 1] == "'":
+                        i += 2
+                        continue
+                    state[1] = None
+            else:
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == '"':
+                    state[1] = None
+            i += 1
+            continue
+        if c in "'\"":
+            state[1] = c
+        elif c in "[{":
+            state[0] += 1
+        elif c in "]}":
+            state[0] -= 1
+            if state[0] <= 0:
+                rest = text[i + 1:].strip()
+                if rest and not rest.startswith("#"):
+                    raise _YamlStop("text after flow")
+                return True
+        elif c == "#" and (i == 0 or text[i - 1] == " "):
+            pass
+        i += 1
+    return False
+
+
+def _explicit(val, parent):
+    m = re.match(r"^[|>](?:([1-9])[+-]?|[+-]([1-9]))?", val.strip())
+    d = (m.group(1) or m.group(2)) if m else None
+    return parent + int(d) if d else None
+
+
+def _allowed(path):
+    if len(path) == 3 and path[0] == "jobs" and isinstance(path[1], str) and path[2] == "uses":
+        return True
+    return (len(path) == 5 and path[0] == "jobs" and isinstance(path[1], str) and path[2] == "steps"
+            and isinstance(path[3], int) and path[4] == "uses")
+
+
+def _workflow_uses_lines(text):
+    lines = text.split("\n")
+    found = set()
+    stack = []          # frames
+    pending = None      # (path, key_indent) when the last entry had an empty value
+    cont = None
+    started = False
+
+    def value_after(val, node_indent, path):
+        nonlocal pending, cont
+        kind = _value_kind(val)
+        if kind == "empty":
+            pending = (path, node_indent)
+        elif kind == "block":
+            cont = ["block", node_indent, _explicit(val, node_indent)]
+        elif kind == "quote":
+            v = val.strip()
+            end = _quote_end(v[1:], v[0])
+            if end is None:
+                cont = ["quote", v[0]]
+            else:
+                rest = v[1 + end:].strip()
+                if rest and not rest.startswith("#"):
+                    raise _YamlStop("text after quote")
+        elif kind == "flow":
+            state = [0, None]
+            if not _flow_step(val.strip(), state):
+                cont = ["flow", state]
+        else:
+            cont = ["plain", node_indent]
+
+    i = 0
+    while i < len(lines):
+        raw = lines[i].rstrip("\r")
+        if cont is not None:
+            k = cont[0]
+            if k == "block":
+                if raw.strip() == "":
+                    i += 1
+                    continue
+                ind = _indent(raw)
+                if ind > cont[1]:
+                    if cont[2] is None:
+                        cont[2] = ind
+                    elif ind < cont[2]:
+                        raise _YamlStop("block indent")
+                    i += 1
+                    continue
+                cont = None
+            elif k == "plain":
+                if raw.strip() == "":
+                    i += 1
+                    continue
+                ind = _indent(raw)
+                if ind > cont[1]:
+                    i += 1
+                    continue
+                cont = None
+            elif k == "quote":
+                end = _quote_end(raw, cont[1])
+                if end is None:
+                    i += 1
+                    continue
+                rest = raw[end:].strip()
+                if rest and not rest.startswith("#"):
+                    raise _YamlStop("text after quote")
+                cont = None
+                i += 1
+                continue
+            elif k == "flow":
+                if _flow_step(raw, cont[1]):
+                    cont = None
+                i += 1
+                continue
+
+        if _blank_or_comment(raw):
+            i += 1
+            continue
+        if raw.startswith("%"):
+            raise _YamlStop("directive")
+        if raw.strip() in ("---", "..."):
+            if raw.strip() == "---" and not started:
+                i += 1
+                continue
+            raise _YamlStop("marker")
+
+        ind = _indent(raw)
+        body = raw[ind:]
+        is_seq = body == "-" or body.startswith("- ")
+
+        if not started:
+            stack.append({"kind": "seq" if is_seq else "map", "indent": ind, "path": (), "count": 0})
+            started = True
+        else:
+            opened = False
+            if pending is not None:
+                p_path, p_indent = pending
+                pending = None
+                if ind > p_indent or (ind == p_indent and is_seq):
+                    stack.append({"kind": "seq" if is_seq else "map", "indent": ind, "path": p_path, "count": 0})
+                    opened = True
+            if not opened:
+                while stack:
+                    top = stack[-1]
+                    if ind > top["indent"]:
+                        break
+                    if ind == top["indent"] and ((top["kind"] == "seq") == is_seq or (top["kind"] == "map" and is_seq)):
+                        if top["kind"] == "map" and is_seq:
+                            break
+                        break
+                    stack.pop()
+                if not stack:
+                    raise _YamlStop("dedent")
+                top = stack[-1]
+                if ind != top["indent"]:
+                    raise _YamlStop("indent mismatch %d" % i)
+                if is_seq and top["kind"] == "map":
+                    raise _YamlStop("seq without owner")
+                if not is_seq and top["kind"] == "seq":
+                    raise _YamlStop("key at seq indent")
+
+        top = stack[-1]
+        if is_seq:
+            if top["kind"] != "seq" or top["indent"] != ind:
+                raise _YamlStop("seq")
+            idx = top["count"]
+            top["count"] += 1
+            item_path = top["path"] + (idx,)
+            after = body[1:]
+            if after.strip() == "" or after.strip().startswith("#"):
+                pending = (item_path, ind)
+                i += 1
+                continue
+            sp = len(after) - len(after.lstrip(" "))
+            if sp == 0:
+                raise _YamlStop("dash")
+            col = ind + 1 + sp
+            item = after[sp:]
+            if item == "-" or item.startswith("- "):
+                raise _YamlStop("nested dash")
+            m = KEY_RE.match(item)
+            if m:
+                stack.append({"kind": "map", "indent": col, "path": item_path, "count": 0})
+                key = m.group("key")
+                path = item_path + (key,)
+                if key == "uses" and _allowed(path):
+                    found.add(i)
+                value_after(m.group("val"), col, path)
+            else:
+                kind = _value_kind(item)
+                if kind == "block":
+                    cont = ["block", ind, None]
+                elif kind == "quote":
+                    end = _quote_end(item[1:], item[0])
+                    if end is None:
+                        cont = ["quote", item[0]]
+                elif kind == "flow":
+                    state = [0, None]
+                    if not _flow_step(item, state):
+                        cont = ["flow", state]
+                else:
+                    cont = ["plain", ind]
+            i += 1
+            continue
+
+        if top["kind"] != "map" or top["indent"] != ind:
+            raise _YamlStop("map entry %d" % i)
+        m = KEY_RE.match(body)
+        if not m:
+            raise _YamlStop("not a key line %d: %r" % (i, body))
+        key = m.group("key")
+        path = top["path"] + (key,)
+        if key == "uses" and _allowed(path):
+            found.add(i)
+        value_after(m.group("val"), ind, path)
+        i += 1
+    return found
+
+
+def workflow_uses_lines(text):
+    """Line numbers (0-based) of the block mapping entries "uses:" at jobs.<id>.uses or jobs.<id>.steps[<n>].uses.
+    A "uses:" line inside a block scalar (|, |-, |+, >, >-, >+), a quoted scalar that spans lines, a flow collection,
+    a plain scalar that continues on the next line, or under any other key is not included. A file that uses a
+    construct this reader does not follow (an anchor, an alias, a tag, a quoted or complex key, a tab for
+    indentation, a second document) gives an empty set."""
+    try:
+        return _workflow_uses_lines(text)
+    except _YamlStop:
+        return set()
+
+
+def pin_lines_in_uses_entries(old, new):
+    """True when every line that differs between old and new is a "uses:" entry of a step or of a job that calls a
+    reusable workflow, in both versions (see workflow_uses_lines)."""
+    old_ok, new_ok = workflow_uses_lines(old), workflow_uses_lines(new)
+    for i, (x, y) in enumerate(zip(old.split("\n"), new.split("\n"))):
+        if x != y and (i not in old_ok or i not in new_ok):
+            return False
+    return True
 
 
 def uses_pin(line):
@@ -548,6 +857,8 @@ def workflow_pin_update(repo, unit):
             return False
         old, new = show(repo, unit.parent, c.path), show(repo, unit.sha, c.path)
         if old is None or new is None or not pin_lines_only(old, new):
+            return False
+        if not pin_lines_in_uses_entries(old, new):
             return False
     return True
 
