@@ -3515,5 +3515,377 @@ class DepsSubjectCommitTest(PullRequestBumpTest):
         self.assertNotIn("EXEMPT: no test required", rest)
 
 
+class WorkflowPinUpdateTest(unittest.TestCase):
+    """A change whose every changed path is a modified workflow file under .github/workflows/ and whose every changed
+    line is a "uses:" line pinned to a 40-hex commit SHA, naming the same action before and after, with only the SHA
+    and the optional trailing comment changed, gets the full suite on the parent and on the commit. Any other changed
+    line, a line added or removed, another file, a new or deleted workflow, or a failing suite keeps the normal rule."""
+
+    SHA_A = "683b588c487a69d01f6c6ddf40f036ff682cc2c8"
+    SHA_B = "d915a31d3cb64096b97269d1c7dd6373c82e7d31"
+    NODE_A = "949feb2413d6458794dcd2491c4babbbce0c15c1"
+    NODE_B = "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
+    SUITE = "exit 0"
+    CI = """\
+        name: CI
+        on:
+          push:
+            branches: [main]
+          pull_request:
+        permissions:
+          contents: read
+        jobs:
+          test:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+                with:
+                  persist-credentials: false
+              - uses: dtolnay/rust-toolchain@SHA_A # master
+                with:
+                  toolchain: stable
+              - uses: dtolnay/rust-toolchain@SHA_A # stable
+              - run: cargo test
+                env:
+                  RUST_BACKTRACE: 1
+        """
+    E2E = """\
+        name: E2E
+        on: [push]
+        jobs:
+          e2e:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/setup-node@NODE_A # v7.1.0
+                with:
+                  node-version: "22.22.2"
+              - run: npm test
+        """
+    RELEASE = """\
+        name: Release
+        on: [push]
+        jobs:
+          release:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              - name: Release
+                uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+                with:
+                  draft: false
+        """
+
+    def setUp(self):
+        self.r = Repo()
+        self.addCleanup(self.r.close)
+        self.ci = self.CI.replace("SHA_A", self.SHA_A)
+        self.e2e = self.E2E.replace("NODE_A", self.NODE_A)
+        self.r.write(".github/workflows/ci.yml", self.ci)
+        self.r.write(".github/workflows/e2e.yml", self.e2e)
+        self.r.write(".github/workflows/release.yaml", self.RELEASE)
+        self.r.write("scripts/lib.sh", "add() { echo $(( $1 + $2 )); }\n")
+        self.base = self.r.commit("base")
+
+    def run_range(self, suite=None, *extra):
+        return self.r.check("--range", f"{self.base}..HEAD", "--suite-cmd", suite or self.SUITE, *extra)
+
+    def bump_ci(self, message="build(deps): bump dtolnay/rust-toolchain", text=None, extra=None):
+        self.r.write(".github/workflows/ci.yml", text if text is not None else self.ci.replace(self.SHA_A, self.SHA_B))
+        for path, body in (extra or {}).items():
+            self.r.write(path, body)
+        return self.r.commit(message)
+
+    def assert_exempt(self, out, sha):
+        self.assertIn("workflow action pin update: running the full suite", out)
+        self.assertIn(f"REFACTOR EXEMPT: no test required for {sha[:9]}", out)
+        self.assertIn("refactor-exempt", out)
+        self.assertNotIn("adds or changes no test", out)
+
+    def assert_needs_a_test(self, suite=None):
+        code, out = self.run_range(suite=suite)
+        self.assertEqual(code, 1, out)
+        self.assertIn("adds or changes no test", out)
+        self.assertNotIn("EXEMPT: no test required", out)
+        self.assertNotIn("workflow action pin update", out)
+        return out
+
+    # ---- exempt
+
+    def test_a_pin_update_in_one_workflow_is_exempt(self):
+        sha = self.bump_ci()
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+        self.assertEqual(out.splitlines()[-1], f"REFACTOR EXEMPT {sha} build(deps): bump dtolnay/rust-toolchain -- the suite passes on the parent and on the commit")
+
+    def test_the_same_action_in_several_workflows_and_lines_is_exempt(self):
+        self.r.write(".github/workflows/ci.yml", self.ci.replace(self.SHA_A, self.SHA_B))
+        self.r.write(".github/workflows/e2e.yml", self.e2e + f"      - uses: dtolnay/rust-toolchain@{self.SHA_A} # master\n")
+        self.base = self.r.commit("base 2")
+        self.r.write(".github/workflows/e2e.yml", self.e2e + f"      - uses: dtolnay/rust-toolchain@{self.SHA_B} # master\n")
+        sha = self.r.commit("build(deps): bump dtolnay/rust-toolchain")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_a_changed_version_comment_is_exempt(self):
+        self.r.write(".github/workflows/e2e.yml", self.e2e.replace(self.NODE_A + " # v7.1.0", self.NODE_B + " # v7.2.0"))
+        sha = self.r.commit("build(deps): bump actions/setup-node from 7.1.0 to 7.2.0")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_a_comment_that_stays_while_the_sha_moves_is_exempt(self):
+        # One workflow names the same action with a comment that does not follow the version.
+        self.r.write(".github/workflows/e2e.yml", self.e2e.replace("# v7.1.0", "# v6.4.0"))
+        self.base = self.r.commit("base 2")
+        self.r.write(".github/workflows/e2e.yml", self.e2e.replace("# v7.1.0", "# v6.4.0").replace(self.NODE_A, self.NODE_B))
+        sha = self.r.commit("build(deps): bump actions/setup-node")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_a_uses_line_without_a_dash_is_exempt(self):
+        self.r.write(".github/workflows/release.yaml", self.RELEASE.replace(
+            "8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4", "4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1"))
+        sha = self.r.commit("build(deps): bump softprops/action-gh-release from 3.0.4 to 3.1.1")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_a_subpath_action_is_exempt(self):
+        old = self.ci + "      - uses: github/codeql-action/init@0123456789abcdef0123456789abcdef01234567 # v3\n"
+        self.r.write(".github/workflows/ci.yml", old)
+        self.base = self.r.commit("base 2")
+        self.r.write(".github/workflows/ci.yml", old.replace("0123456789abcdef0123456789abcdef01234567 # v3", "89abcdef0123456789abcdef0123456789abcdef # v3.1"))
+        sha = self.r.commit("build(deps): bump github/codeql-action/init")
+        code, out = self.run_range()
+        self.assertEqual(code, 0, out)
+        self.assert_exempt(out, sha)
+
+    def test_any_subject_but_a_trailer_gets_the_pin_update_path(self):
+        for message in ("ci: update the toolchain pin", "chore(deps): bump the toolchain", "fix(ci): bump the toolchain"):
+            with self.subTest(message):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                sha = self.bump_ci(message)
+                code, out = self.run_range()
+                self.assertEqual(code, 0, out)
+                self.assert_exempt(out, sha)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        self.bump_ci("build(deps): bump the toolchain\n\nFixes-Test: whatever")
+        self.assert_needs_a_test()
+
+    def test_a_named_commit_is_not_exempt(self):
+        sha = self.bump_ci()
+        code, out = self.r.check("--commit", sha, "--suite-cmd", self.SUITE)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("workflow action pin update", out)
+
+    def test_a_pull_request_of_pin_updates_is_exempt_as_a_whole(self):
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.r.write(".github/workflows/ci.yml", self.ci.replace(self.SHA_A, self.SHA_B))
+        self.r.commit("build(deps): bump dtolnay/rust-toolchain")
+        self.r.write(".github/workflows/e2e.yml", self.e2e.replace(self.NODE_A + " # v7.1.0", self.NODE_B + " # v7.2.0"))
+        head = self.r.commit("build(deps): bump actions/setup-node")
+        code, out = self.r.check("--base-ref", "main", "--head", "HEAD", "--pr-title", "build(deps): bump the actions",
+                                 "--suite-cmd", self.SUITE)
+        self.assertEqual(code, 0, out)
+        _, _, rest = out.partition("== pull request")
+        self.assertTrue(rest, out)
+        self.assertIn(f"REFACTOR EXEMPT: no test required for {head[:9]}", rest)
+        self.assertNotIn("adds or changes no test", out)
+
+    def test_the_plan_installs_the_tools_for_a_pin_update(self):
+        self.r.write("frontend/package.json", '{"name": "f", "version": "1.0.0"}\n')
+        self.base = self.r.commit("base 2")
+        self.bump_ci()
+        out_file = os.path.join(self.r.work, "gha-output")
+        code, out = self.r.check("--range", f"{self.base}..HEAD", "--plan", env={"GITHUB_OUTPUT": out_file})
+        self.assertEqual(code, 0, out)
+        with open(out_file) as f:
+            self.assertIn("node_dirs=frontend", f.read())
+
+    # ---- refused: the suite
+
+    def test_a_pin_update_is_refused_when_the_suite_fails_on_the_parent(self):
+        self.bump_ci()
+        code, out = self.run_range(suite="exit 1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("refactor exemption refused: the suite did not pass on the parent", out)
+        self.assertNotIn("EXEMPT: no test required", out)
+
+    def test_a_pin_update_is_refused_when_the_suite_fails_on_the_commit(self):
+        self.bump_ci()
+        # Passes on the parent (the old pin), fails on the commit (the new pin).
+        suite = "! grep -q " + self.SHA_B + " .github/workflows/ci.yml"
+        code, out = self.run_range(suite=suite)
+        self.assertEqual(code, 1, out)
+        self.assertIn("suite on the parent", out)
+        self.assertIn("refactor exemption refused: the suite did not pass on the commit", out)
+        self.assertNotIn("EXEMPT: no test required", out)
+
+    # ---- refused: another changed line
+
+    def assert_ci_edit_needs_a_test(self, cases):
+        for label, text in cases:
+            with self.subTest(label):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.assertNotEqual(text, self.ci, label)
+                self.bump_ci(text=text)
+                self.assert_needs_a_test()
+
+    def test_a_pin_update_with_a_changed_run_line_needs_a_test(self):
+        bumped = self.ci.replace(self.SHA_A, self.SHA_B)
+        self.assert_ci_edit_needs_a_test([
+            ("run", bumped.replace("- run: cargo test", "- run: cargo test --all")),
+        ])
+
+    def test_a_pin_update_with_a_changed_env_line_needs_a_test(self):
+        bumped = self.ci.replace(self.SHA_A, self.SHA_B)
+        self.assert_ci_edit_needs_a_test([
+            ("env", bumped.replace("RUST_BACKTRACE: 1", "RUST_BACKTRACE: full")),
+        ])
+
+    def test_a_pin_update_with_changed_permissions_needs_a_test(self):
+        bumped = self.ci.replace(self.SHA_A, self.SHA_B)
+        self.assert_ci_edit_needs_a_test([
+            ("permissions", bumped.replace("contents: read", "contents: write")),
+        ])
+
+    def test_a_pin_update_with_a_changed_name_trigger_or_input_needs_a_test(self):
+        bumped = self.ci.replace(self.SHA_A, self.SHA_B)
+        self.assert_ci_edit_needs_a_test([
+            ("name", bumped.replace("name: CI", "name: CI 2")),
+            ("trigger", bumped.replace("branches: [main]", "branches: [main, dev]")),
+            ("with", bumped.replace("toolchain: stable", "toolchain: beta")),
+            ("with of the pinned step", bumped.replace("persist-credentials: false", "persist-credentials: true")),
+        ])
+
+    def test_an_added_or_removed_line_needs_a_test(self):
+        bumped = self.ci.replace(self.SHA_A, self.SHA_B)
+        self.assert_ci_edit_needs_a_test([
+            ("added step", bumped.replace("              - run: cargo test\n", "              - run: cargo test\n              - run: cargo fmt --check\n")),
+            ("added blank line", bumped + "\n"),
+            ("removed line", bumped.replace("                  persist-credentials: false\n", "")),
+            ("removed comment line", bumped.replace("        permissions:\n", "")),
+        ])
+
+    def test_a_ref_that_is_not_a_40_hex_sha_needs_a_test(self):
+        bumped = self.ci.replace(self.SHA_A, self.SHA_B)
+        self.assert_ci_edit_needs_a_test([
+            ("tag before", self.ci.replace("dtolnay/rust-toolchain@" + self.SHA_A + " # master", "dtolnay/rust-toolchain@master # master").replace(self.SHA_A, self.SHA_B)),
+            ("tag after", bumped.replace("dtolnay/rust-toolchain@" + self.SHA_B + " # stable", "dtolnay/rust-toolchain@stable # stable")),
+            ("short sha after", bumped.replace("dtolnay/rust-toolchain@" + self.SHA_B + " # stable", "dtolnay/rust-toolchain@" + self.SHA_B[:12] + " # stable")),
+            ("41 hex after", bumped.replace("dtolnay/rust-toolchain@" + self.SHA_B + " # stable", "dtolnay/rust-toolchain@" + self.SHA_B + "a # stable")),
+            ("uppercase sha after", bumped.replace("dtolnay/rust-toolchain@" + self.SHA_B + " # stable", "dtolnay/rust-toolchain@" + self.SHA_B.upper() + " # stable")),
+            ("major tag before and after", self.ci.replace("@" + self.SHA_A, "@v1").replace("dtolnay/rust-toolchain@v1 # stable", "dtolnay/rust-toolchain@v2 # stable")),
+        ])
+
+    def test_a_changed_action_needs_a_test(self):
+        bumped = self.ci.replace(self.SHA_A, self.SHA_B)
+        self.assert_ci_edit_needs_a_test([
+            ("another action", bumped.replace("dtolnay/rust-toolchain@" + self.SHA_B + " # stable", "actions/checkout@" + self.SHA_B + " # stable")),
+            ("a subpath added", bumped.replace("dtolnay/rust-toolchain@" + self.SHA_B + " # stable", "dtolnay/rust-toolchain/setup@" + self.SHA_B + " # stable")),
+            ("quoted", bumped.replace("uses: dtolnay/rust-toolchain@" + self.SHA_B + " # stable", 'uses: "dtolnay/rust-toolchain@' + self.SHA_B + '" # stable')),
+            ("local action", bumped.replace("uses: dtolnay/rust-toolchain@" + self.SHA_B + " # stable", "uses: ./.github/actions/toolchain # stable")),
+        ])
+
+    def test_changed_indentation_or_spacing_needs_a_test(self):
+        bumped = self.ci.replace(self.SHA_A, self.SHA_B)
+        self.assert_ci_edit_needs_a_test([
+            ("indentation", bumped.replace("      - uses: dtolnay/rust-toolchain@" + self.SHA_B + " # stable", "        - uses: dtolnay/rust-toolchain@" + self.SHA_B + " # stable")),
+            ("spacing after uses:", bumped.replace("uses: dtolnay/rust-toolchain@" + self.SHA_B + " # stable", "uses:  dtolnay/rust-toolchain@" + self.SHA_B + " # stable")),
+            ("dash removed", bumped.replace("      - uses: dtolnay/rust-toolchain@" + self.SHA_B + " # stable", "        uses: dtolnay/rust-toolchain@" + self.SHA_B + " # stable")),
+        ])
+
+    def test_a_comment_only_change_needs_a_test(self):
+        self.bump_ci(text=self.ci.replace(self.SHA_A + " # master", self.SHA_A + " # stable"))
+        self.assert_needs_a_test()
+
+    def test_another_file_next_to_a_pin_update_needs_a_test(self):
+        for path, body in (
+            ("scripts/lib.sh", "add() { echo x; }\n"),
+            (".github/dependabot.yml", "version: 2\n"),
+            (".github/workflows/sub/ci.yml", self.ci),
+            (".github/workflows/notes.md", "notes\n"),
+            (".github/actions/toolchain/action.yml", "runs:\n  using: composite\n"),
+        ):
+            with self.subTest(path):
+                self.r.sh("git", "reset", "-q", "--hard", self.base)
+                self.bump_ci(extra={path: body})
+                code, out = self.run_range()
+                self.assertEqual(code, 1, out)
+                self.assertNotIn("EXEMPT: no test required", out)
+                self.assertNotIn("workflow action pin update", out)
+
+    def test_a_new_or_deleted_workflow_needs_a_test(self):
+        self.bump_ci(extra={".github/workflows/new.yml": self.e2e})
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("workflow action pin update", out)
+        self.r.sh("git", "reset", "-q", "--hard", self.base)
+        os.remove(os.path.join(self.r.dir, ".github/workflows/e2e.yml"))
+        self.bump_ci()
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("workflow action pin update", out)
+
+    def test_a_renamed_workflow_needs_a_test(self):
+        self.r.sh("git", "mv", ".github/workflows/e2e.yml", ".github/workflows/e2e2.yml")
+        self.bump_ci()
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("workflow action pin update", out)
+
+    def test_a_mode_change_needs_a_test(self):
+        self.r.write(".github/workflows/ci.yml", self.ci.replace(self.SHA_A, self.SHA_B))
+        os.chmod(os.path.join(self.r.dir, ".github/workflows/ci.yml"), 0o755)
+        self.r.commit("build(deps): bump dtolnay/rust-toolchain")
+        self.assertEqual(self.r.sh("git", "ls-tree", "HEAD", ".github/workflows/ci.yml").split()[0], "100755")
+        self.assert_needs_a_test()
+
+    def test_a_workflow_symlink_needs_a_test(self):
+        os.remove(os.path.join(self.r.dir, ".github/workflows/e2e.yml"))
+        os.symlink("ci.yml", os.path.join(self.r.dir, ".github/workflows/e2e.yml"))
+        self.base = self.r.commit("ci: link e2e to ci")
+        os.remove(os.path.join(self.r.dir, ".github/workflows/e2e.yml"))
+        self.r.write(".github/workflows/e2e.yml", self.ci.replace(self.SHA_A, self.SHA_B))
+        self.r.commit("ci: replace the link")
+        code, out = self.run_range()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("workflow action pin update", out)
+
+    def test_a_pull_request_with_a_pin_update_and_a_run_change_needs_a_test_as_a_whole(self):
+        self.r.sh("git", "checkout", "-q", "-b", "topic")
+        self.bump_ci()
+        self.r.write(".github/workflows/e2e.yml", self.e2e.replace("- run: npm test", "- run: npm run test"))
+        self.r.commit("ci: change the e2e command")
+        code, out = self.r.check("--base-ref", "main", "--head", "HEAD", "--pr-title", "build(deps): bump the actions",
+                                 "--suite-cmd", self.SUITE)
+        self.assertEqual(code, 1, out)
+        _, _, rest = out.partition("== pull request")
+        self.assertTrue(rest, out)
+        self.assertNotIn("EXEMPT: no test required", rest)
+
+    # ---- the line rules on their own
+
+    def test_pin_lines_only_answers_for_each_case(self):
+        a = "      - uses: actions/checkout@" + self.SHA_A + " # v1\n"
+        b = "      - uses: actions/checkout@" + self.SHA_B + " # v2\n"
+        self.assertTrue(cft.pin_lines_only(a, b))
+        self.assertTrue(cft.pin_lines_only("        uses: actions/checkout@" + self.SHA_A + "\n", "        uses: actions/checkout@" + self.SHA_B + "\n"))
+        self.assertFalse(cft.pin_lines_only(a, a))
+        self.assertFalse(cft.pin_lines_only(a, b + "      - run: x\n"))
+        self.assertFalse(cft.pin_lines_only(a + "      - run: x\n", b + "      - run: y\n"))
+        self.assertFalse(cft.pin_lines_only("      - uses: actions/checkout@v1\n", "      - uses: actions/checkout@v2\n"))
+        self.assertIsNone(cft.uses_pin("      - uses: ./local@" + self.SHA_A))
+        self.assertIsNone(cft.uses_pin("      - uses: docker://alpine@" + self.SHA_A))
+        self.assertEqual(cft.uses_pin("      - uses: github/codeql-action/init@" + self.SHA_A + " # v3")[2], "github/codeql-action/init")
+        for path in (".github/workflows/ci.yml", ".github/workflows/release.yaml"):
+            self.assertTrue(cft.WORKFLOW_PATH_RE.match(path), path)
+        for path in (".github/workflows/sub/ci.yml", ".github/dependabot.yml", ".github/workflows/ci.yml.bak", "workflows/ci.yml"):
+            self.assertFalse(cft.WORKFLOW_PATH_RE.match(path), path)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

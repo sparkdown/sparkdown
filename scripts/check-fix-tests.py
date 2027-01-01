@@ -477,6 +477,81 @@ def deps_subject_bump(repo, unit):
     return unit.label == "commit" and bool(DEPS_SUBJECT_RE.match(subject)) and manifest_lockfile_only(repo, unit)
 
 
+# A workflow action pin update: every changed path is a modified workflow file directly under .github/workflows/
+# (*.yml or *.yaml), both files have the same number of lines, and every line that differs is a "uses:" line on both
+# sides that names the same action (owner/repo, or owner/repo/subpath) pinned to a full 40-hex commit SHA, where only
+# the SHA and the optional trailing comment ("# v5.0.1") differ. The indentation, the "- " and the spacing stay as
+# they are. Any other changed line (run:, env:, permissions:, name:, a trigger, a tag or branch ref, a quoted value,
+# a local or docker action), a line added or removed, a file added, deleted or renamed, a mode change, or any other
+# path makes it an ordinary change. It goes through the refactor exemption (the full suite on the parent and on the
+# commit) whatever its subject says, so a squash commit on main is judged like the pull request was.
+WORKFLOW_PIN_KIND = "workflow action pin update"
+WORKFLOW_PATH_RE = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$")
+USES_PIN_RE = re.compile(
+    r"(?P<head>[ ]*(?:-[ ]+)?)uses:(?P<gap>[ ]+)"
+    r"(?P<action>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)"
+    r"@(?P<sha>[0-9a-f]{40})"
+    r"(?P<comment>[ ]+#[^\r\n]*)?")
+
+
+def uses_pin(line):
+    """(head, gap, action, sha, comment) of a line that is a "uses:" step pinned to a 40-hex commit SHA, or None."""
+    m = USES_PIN_RE.fullmatch(line)
+    if not m:
+        return None
+    action = m.group("action")
+    if any(part in ("", ".", "..") for part in action.split("/")):
+        return None
+    return m.group("head"), m.group("gap"), action, m.group("sha"), m.group("comment") or ""
+
+
+def pin_lines_only(old, new):
+    """True when old and new have the same lines except for "uses:" pin lines, and at least one pin (its SHA)
+    changed. Lines are compared one by one, so a line added, removed or moved shows up as a changed line."""
+    a, b = old.split("\n"), new.split("\n")
+    if len(a) != len(b):
+        return False
+    moved = False
+    for x, y in zip(a, b):
+        if x == y:
+            continue
+        px, py = uses_pin(x), uses_pin(y)
+        if px is None or py is None:
+            return False
+        if (px[0], px[1], px[2]) != (py[0], py[1], py[2]):
+            return False
+        if px[3] == py[3]:
+            return False
+        moved = True
+    return moved
+
+
+def regular_file_modes(repo, unit, path):
+    """True when path is a regular file (mode 100644) on both sides of the unit."""
+    for rev in (unit.parent, unit.sha):
+        out = git(repo, "ls-tree", "-z", rev, "--", path)
+        entry = out.split("\0")[0]
+        if not entry.startswith("100644 blob "):
+            return False
+    return True
+
+
+def workflow_pin_update(repo, unit):
+    """True when every changed path of the unit is a modified workflow file under .github/workflows/ whose only
+    changes are action pin updates (see pin_lines_only)."""
+    if not unit.changes:
+        return False
+    for c in unit.changes:
+        if c.special or has_control_chars(c.path) or c.status != "M" or not WORKFLOW_PATH_RE.match(c.path):
+            return False
+        if not regular_file_modes(repo, unit, c.path):
+            return False
+        old, new = show(repo, unit.parent, c.path), show(repo, unit.sha, c.path)
+        if old is None or new is None or not pin_lines_only(old, new):
+            return False
+    return True
+
+
 def gate_support_reason(path):
     """Why a path is not covered by the test-only exemption although it may sit among tests: a fixture or helper
     (scripts/tests/fixtures/gate-pass/ holds the recorded answers that check-gate-pass.py is tested against),
@@ -1371,7 +1446,7 @@ def exemption_candidate(repo, unit):
     subject = unit.message.splitlines()[0] if unit.message.strip() else ""
     if unit.forced or unit.old_rule or trailer(unit.message, "Fixes-Test") is not None:
         return False
-    if REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit) or dependabot_bump(repo, unit) or pull_request_bump(repo, unit) or deps_subject_bump(repo, unit):
+    if REFACTOR_SUBJECT_RE.match(subject) or is_dependency_bump(repo, unit) or dependabot_bump(repo, unit) or pull_request_bump(repo, unit) or deps_subject_bump(repo, unit) or workflow_pin_update(repo, unit):
         return True
     return (not FIX_SUBJECT_RE.match(subject) and bool(unit.changes) and not test_only_blockers(
         unit.changes, lambda path: rust_file_changes_only_in_test_mods(repo, unit.parent, unit.sha, path)))
@@ -1413,6 +1488,9 @@ def check_unit(runner, unit, say):
         # A single commit by a person with a dependency-bump subject, when it is a manifest and lockfile change only.
         if (not refactor_path and deps_subject_bump(runner.repo, unit)
                 and refactor_exempt(runner, unit, say, COMMIT_BUMP_KIND)):
+            return "refactor"
+        # A workflow file whose only changes are action pin updates (the SHA, and the comment after it).
+        if not refactor_path and workflow_pin_update(runner.repo, unit) and refactor_exempt(runner, unit, say, WORKFLOW_PIN_KIND):
             return "refactor"
     if not unit.forced and fixes_test is None and not unit.old_rule and not FIX_SUBJECT_RE.match(subject):
         if test_only_exempt(runner, unit, say):
