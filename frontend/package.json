@@ -49,7 +49,7 @@
     "dompurify": "^3.5.1",
     "highlight.js": "^11.11.1",
     "marked": "^18.4.1",
-    "mermaid": "^12.4.1"
+    "mermaid": "^13.0.0"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.0",
