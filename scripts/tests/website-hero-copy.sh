@@ -64,12 +64,13 @@ with open(sys.argv[1], encoding="utf-8") as f:
 title = "SparkDown: fast, native Markdown workspace for local and SSH folders"
 h1 = "Open any folder of Markdown. Local or over SSH."
 lede = "SparkDown is a small, native, open-source Markdown editor for technical docs, RFCs, and repo notes. No vaults, no Electron, no accounts. Includes live Mermaid diagrams, PDF export, Git, a split terminal, and a reading diff that folds formatting noise."
-facts = "For macOS (Apple Silicon), Windows, and Linux. 4.2 MB macOS DMG, 3.5 MB Windows installer, 5.1 MB Linux .deb (plus self-contained AppImage). Free and open source (MIT). Files stay on disk, no app telemetry, no AI API calls."
+facts = "For macOS (Apple Silicon), Windows, and Linux. 4.4 MB macOS DMG, 3.7 MB Windows installer, 5.3 MB Linux .deb (plus self-contained AppImage). Free and open source (MIT). Files stay on disk, no app telemetry, no AI API calls."
 
 def values(key):
     return [" ".join(v.split()) for v in page.values[key]]
 
 checks = [
+    ("hero DMG size marker", re.findall(r'<p class="facts line">For macOS[^\n]*?(<span data-dmg-size>[^<]*</span>) macOS DMG', open(sys.argv[1], encoding="utf-8").read()), ["<span data-dmg-size>4.4 MB</span>"]),
     ("h1 markup", page.heading_elements, []),
     ("h1 alignment", re.findall(r'<h1\b[^>]*class="([^"]*)"', open(sys.argv[1], encoding="utf-8").read()), ["diff-head line"]),
     ("title", values("title"), [title]),
