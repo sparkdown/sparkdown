@@ -5,16 +5,20 @@
 #
 #   gh workflow run release-gate.yml --repo sparkdown/sparkdown --ref main -f sha=<main's tip, 40 chars>
 #
-# It runs scripts/release-gate.sh --release <sha> (from a fresh clone of that
-# commit, verify-ui included when the commit has verify-sparkdown), uploads
-# the logs, and posts the commit status release-gate/strict on <sha> with the
-# run URL. The status is "success" only when the gate printed GATE: ALL PASS
-# and this is a release run: started from main with <sha> as main's tip, so
-# the workflow and gate that ran are the ones in <sha>. On a release PASS the
-# ledger job adds a row (commit, tree, run URL, PASS) to
-# docs/release-ledger.tsv on the release-gate-ledger branch, never on main, so
-# main does not move after the gate. scripts/check-gate-pass.py (release.sh)
-# checks the status, its creator, the run and the row.
+# The workflow runs the same sharded graph for both strict release runs and PR
+# proof runs:
+#   1. gate-core: clones <sha>, runs all build/test/audit/fix-tests/smoke checks
+#      and journey j17 (reusing the warm Cargo target), exports the release
+#      binary, and writes a digest-pinned shard manifest.
+#   2. verify-ui (3 parallel shards): downloads and verifies the manifest digest
+#      and binary SHA-256, checks SCENARIOS_PIN, runs its assigned verify.py
+#      journeys, scans shard logs, and uploads shard results + evidence.
+#   3. gate-finalize: requires success on gate-core and verify-ui, rebuilds the
+#      full journey catalog from <sha>, verifies exact-once coverage across j17
+#      plus all 3 shards, scans all collected logs, prints GATE: ALL PASS, and
+#      posts the final release-gate/strict or release-gate/proof status.
+#   4. ledger: on a release PASS only, appends a row to docs/release-ledger.tsv
+#      on the release-gate-ledger branch (never on main).
 #
 # A dispatch that is not a release run (another ref, or <sha> is not main's
 # tip) still runs the gate, and posts release-gate/strict "failure" on <sha>:
@@ -39,6 +43,8 @@ on:
       - .github/workflows/release-gate.yml
       - .github/workflows/release-gate-ledger.yml
       - scripts/release-gate.sh
+      - scripts/release-gate-shards.py
+      - scripts/release-gate-journey-weights.json
       - scripts/check-gate-pass.py
       - scripts/check-fix-tests.py
       - scripts/release.sh
@@ -58,8 +64,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  gate:
-    name: Release gate --release (ubuntu-24.04, Xvfb)
+  gate-core:
+    name: Release gate core + j17 (ubuntu-24.04, Xvfb)
     # Pinned: ubuntu-latest moved to 26.04, which has no webkit2gtk-driver
     # (see e2e.yml); verify-ui needs WebKitWebDriver.
     runs-on: ubuntu-24.04
@@ -71,6 +77,10 @@ jobs:
       result: ${{ steps.gate.outputs.result }}
       tree: ${{ steps.target.outputs.tree }}
       release_run: ${{ steps.target.outputs.release_run }}
+      why: ${{ steps.target.outputs.why }}
+      target_ok: ${{ steps.target.outputs.ok }}
+      manifest_sha256: ${{ steps.plan.outputs.manifest_sha256 }}
+      bad: ${{ steps.gate.outputs.bad }}
     env:
       # The commit the gate runs on, and the commit the status goes on.
       TARGET_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.sha || github.event.pull_request.base.sha }}
@@ -111,6 +121,7 @@ jobs:
           fi
           echo "release_run=$release_run" >> "$GITHUB_OUTPUT"
           echo "why=$why" >> "$GITHUB_OUTPUT"
+          echo "ok=yes" >> "$GITHUB_OUTPUT"
       - name: Post pending status
         env:
           GH_TOKEN: ${{ github.token }}
@@ -130,7 +141,7 @@ jobs:
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev \
             webkit2gtk-driver xvfb openbox xdotool wmctrl imagemagick dbus-x11 fonts-dejavu-core \
             at-spi2-core libatk-adaptor python3-gi gir1.2-atspi-2.0 tmux xclip openssh-server openssh-client python3-pil
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.2
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
@@ -146,7 +157,7 @@ jobs:
           key: tauri-driver-${{ runner.os }}-v2
       - name: tauri-driver
         run: command -v tauri-driver || cargo install tauri-driver --locked
-      - name: Run scripts/release-gate.sh --release
+      - name: Run scripts/release-gate.sh --release --verify-only j17
         id: gate
         env:
           CARGO_BUILD_JOBS: "4"
@@ -154,16 +165,24 @@ jobs:
           # Plain output: verify-sparkdown and the summary read the runners' text.
           NO_COLOR: "1"
           CARGO_TERM_COLOR: never
+          GATE_RUN_ID: ${{ github.run_id }}
+          GATE_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           # The default shell is bash -e; the gate's exit code is read below.
           set +e -uo pipefail
           mkdir -p "$GATE_WORK"
           export VERIFY_NODE22="$(command -v node)"
           # The gate clones $TARGET_SHA from GitHub into $GATE_WORK and runs
-          # every step on that clone; the scripts come from this checkout.
-          WORK="$GATE_WORK" bash scripts/release-gate.sh --release "$TARGET_SHA" 2>&1 | tee "$GATE_WORK/gate.out"
+          # core checks plus j17 (reusing the warm Cargo target); remaining
+          # journeys run in parallel verify-ui shards.
+          WORK="$GATE_WORK" bash scripts/release-gate.sh \
+            --release \
+            --verify-only j17 \
+            --export-binary "$GATE_WORK/sparkdown-bin" \
+            --core-meta-out "$GATE_WORK/core-meta.json" \
+            "$TARGET_SHA" 2>&1 | tee "$GATE_WORK/gate.out"
           rc=$?
-          if [ "$rc" -eq 0 ] && grep -q '^GATE: ALL PASS' "$GATE_WORK/gate.out"; then
+          if [ "$rc" -eq 0 ] && grep -q '^GATE: CORE PASS' "$GATE_WORK/gate.out"; then
             echo "result=PASS" >> "$GITHUB_OUTPUT"
           else
             echo "result=FAIL" >> "$GITHUB_OUTPUT"
@@ -171,32 +190,344 @@ jobs:
           bad=$(grep -E '^(FAIL|PEND) ' "$GATE_WORK/gate.out" | awk '{print $1 " " $3}' | paste -sd' ' | cut -c1-110)
           echo "bad=$bad" >> "$GITHUB_OUTPUT"
           {
-            echo "### Release gate on $TARGET_SHA"
+            echo "### Release gate core on $TARGET_SHA"
             echo
             echo '~~~'
             sed -n '/GATE SUMMARY/,$p' "$GATE_WORK/gate.out"
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
-      - name: Upload gate logs
+      - name: Build shard manifest and archive release binary
+        id: plan
+        run: |
+          set -euo pipefail
+          digest=$(python3 scripts/release-gate-shards.py plan \
+            --repo "$GATE_WORK/repo" \
+            --binary "$GATE_WORK/sparkdown-bin" \
+            --weights scripts/release-gate-journey-weights.json \
+            --shards 3 \
+            --core-journeys j17 \
+            --pin-from scripts/release-gate.sh \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --out "$GATE_WORK/shard-manifest.json" \
+            --digest-out "$GATE_WORK/shard-manifest.sha256")
+          echo "manifest_sha256=$digest" >> "$GITHUB_OUTPUT"
+          tar -cf "$GATE_WORK/sparkdown-bin.tar" -C "$GATE_WORK" sparkdown-bin
+          cat "$GATE_WORK/shard-manifest.json"
+      - name: Upload release binary and shard manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-gate-bin-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/gate-work/sparkdown-bin.tar
+            ${{ runner.temp }}/gate-work/shard-manifest.json
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload core results and logs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-gate-core-results-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/gate-work/gate.out
+            ${{ runner.temp }}/gate-work/core-meta.json
+            ${{ runner.temp }}/gate-work/shard-manifest.json
+            ${{ runner.temp }}/gate-work/logs
+            ${{ runner.temp }}/gate-work/verify-evidence
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload core logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-gate-core-failure-logs-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/gate-work/gate.out
+            ${{ runner.temp }}/gate-work/core-meta.json
+            ${{ runner.temp }}/gate-work/logs
+            ${{ runner.temp }}/gate-work/verify-evidence
+          retention-days: 3
+          if-no-files-found: warn
+
+  verify-ui:
+    name: Verify UI shard ${{ matrix.shard }}/3 (ubuntu-24.04, Xvfb)
+    needs: gate-core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      TARGET_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.sha || github.event.pull_request.base.sha }}
+      EXPECTED_TREE: ${{ needs.gate-core.outputs.tree }}
+      MANIFEST_SHA256: ${{ needs.gate-core.outputs.manifest_sha256 }}
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout target commit
+        run: |
+          set -euo pipefail
+          SHARD_WORK="$RUNNER_TEMP/shard-work"
+          echo "SHARD_WORK=$SHARD_WORK" >> "$GITHUB_ENV"
+          mkdir -p "$SHARD_WORK/logs" "$SHARD_WORK/bin"
+          if ! git cat-file -e "$TARGET_SHA^{commit}" 2>/dev/null; then
+            git fetch -q origin "$TARGET_SHA"
+          fi
+          git clone --quiet --no-checkout . "$SHARD_WORK/repo"
+          git -C "$SHARD_WORK/repo" -c advice.detachedHead=false checkout --quiet --detach "$TARGET_SHA"
+          [ "$(git -C "$SHARD_WORK/repo" rev-parse HEAD)" = "$TARGET_SHA" ]
+          [ "$(git -C "$SHARD_WORK/repo" rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE" ]
+      - name: Install UI system packages
+        run: |
+          bash scripts/ci-apt-install.sh 3 300 \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev \
+            webkit2gtk-driver xvfb openbox xdotool wmctrl imagemagick dbus-x11 fonts-dejavu-core \
+            at-spi2-core libatk-adaptor python3-gi gir1.2-atspi-2.0 tmux xclip openssh-server openssh-client python3-pil
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.22.2
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/tauri-driver
+          key: tauri-driver-${{ runner.os }}-v2
+      - name: tauri-driver
+        run: |
+          set -euo pipefail
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v tauri-driver || cargo install tauri-driver --locked
+      - name: Download release binary and shard manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-gate-bin-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shard-work/bundle
+      - name: Verify shard inputs and run verify-ui shard
+        env:
+          VERIFY_SSHD: /usr/sbin/sshd
+          NO_COLOR: "1"
+          CI: "true"
+        run: |
+          set -uo pipefail
+          for v in GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN NPM_TOKEN NODE_AUTH_TOKEN \
+                   TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD TAURI_PRIVATE_KEY TAURI_KEY_PASSWORD \
+                   APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_API_KEY APPLE_API_ISSUER \
+                   WINDOWS_CERTIFICATE WINDOWS_CERTIFICATE_PASSWORD SSH_AUTH_SOCK; do
+            unset "$v"
+          done
+          tar -xf "$SHARD_WORK/bundle/sparkdown-bin.tar" -C "$SHARD_WORK/bin"
+          BIN="$SHARD_WORK/bin/sparkdown-bin"
+          chmod +x "$BIN"
+          ONLY_IDS=$(python3 scripts/release-gate-shards.py verify-shard-inputs \
+            --manifest "$SHARD_WORK/bundle/shard-manifest.json" \
+            --expected-manifest-sha256 "$MANIFEST_SHA256" \
+            --repo "$SHARD_WORK/repo" \
+            --binary "$BIN" \
+            --shard "$SHARD" \
+            --pin-from scripts/release-gate.sh \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}") || exit 1
+          if [ -z "$ONLY_IDS" ]; then
+            echo "::error::empty journey assignment for shard $SHARD"
+            exit 1
+          fi
+          echo "shard $SHARD assigned journeys: $ONLY_IDS"
+          export VERIFY_NODE22="$(command -v node)"
+          SKILL="$SHARD_WORK/repo/.cursor/skills/verify-sparkdown"
+          EV="$SHARD_WORK/verify-evidence"
+          rm -rf "$EV"; mkdir -p "$EV"
+          if ! (cd "$SKILL/scripts" && python3 harness.py up); then
+            (cd "$SKILL/scripts" && python3 harness.py down)
+            exit 1
+          fi
+          (cd "$SKILL/scripts" && python3 verify.py --bin "$BIN" --evidence "$EV" --repo "$SHARD_WORK/repo" --only "$ONLY_IDS") \
+            2>&1 | tee "$SHARD_WORK/logs/verify-ui-shard-$SHARD.log"
+          verify_rc=${PIPESTATUS[0]}
+          (cd "$SKILL/scripts" && python3 harness.py down)
+          python3 scripts/scan-secrets.py "$SHARD_WORK/logs/verify-ui-shard-$SHARD.log" \
+            > "$SHARD_WORK/logs/secret-scan-shard-$SHARD.log" 2>&1
+          scan_rc=$?
+          BIN_SHA256=$(sha256sum "$BIN" | awk '{print $1}')
+          SCEN_SHA256=$(cd "$SKILL/scripts" && python3 verify.py --print-scenarios-hash)
+          python3 scripts/release-gate-shards.py record-shard \
+            --shard "$SHARD" \
+            --manifest-sha256 "$MANIFEST_SHA256" \
+            --commit "$TARGET_SHA" \
+            --tree "$EXPECTED_TREE" \
+            --binary-sha256 "$BIN_SHA256" \
+            --scenarios-sha256 "$SCEN_SHA256" \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --assigned "$ONLY_IDS" \
+            --exit-code "$verify_rc" \
+            --secret-scan-exit-code "$scan_rc" \
+            --out "$SHARD_WORK/shard-meta.json"
+          if [ "$verify_rc" -ne 0 ] || [ "$scan_rc" -ne 0 ]; then
+            echo "shard $SHARD failed (verify_rc=$verify_rc, scan_rc=$scan_rc)"
+            exit 1
+          fi
+      - name: Upload shard results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-gate-shard-${{ matrix.shard }}-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/shard-work/shard-meta.json
+            ${{ runner.temp }}/shard-work/logs
+            ${{ runner.temp }}/shard-work/verify-evidence
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload shard logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-gate-shard-${{ matrix.shard }}-failure-logs-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/shard-work/shard-meta.json
+            ${{ runner.temp }}/shard-work/logs
+            ${{ runner.temp }}/shard-work/verify-evidence
+          retention-days: 3
+          if-no-files-found: warn
+
+  gate-finalize:
+    name: Finalize release gate and post status
+    needs: [gate-core, verify-ui]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      statuses: write
+    outputs:
+      result: ${{ steps.finalize.outputs.result }}
+      tree: ${{ needs.gate-core.outputs.tree }}
+      release_run: ${{ needs.gate-core.outputs.release_run }}
+    env:
+      TARGET_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.sha || github.event.pull_request.base.sha }}
+      STATUS_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.sha || github.event.pull_request.head.sha }}
+      CONTEXT: ${{ github.event_name == 'workflow_dispatch' && 'release-gate/strict' || 'release-gate/proof' }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download core results
+        if: needs.gate-core.result == 'success' && needs.verify-ui.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-gate-core-results-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/finalize-work/core
+      - name: Download shard 1 results
+        if: needs.gate-core.result == 'success' && needs.verify-ui.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-gate-shard-1-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/finalize-work/shards/shard-1
+      - name: Download shard 2 results
+        if: needs.gate-core.result == 'success' && needs.verify-ui.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-gate-shard-2-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/finalize-work/shards/shard-2
+      - name: Download shard 3 results
+        if: needs.gate-core.result == 'success' && needs.verify-ui.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-gate-shard-3-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/finalize-work/shards/shard-3
+      - name: Verify exact-once coverage and scan collected logs
+        id: finalize
+        env:
+          CORE_JOB_RESULT: ${{ needs.gate-core.result }}
+          UI_JOB_RESULT: ${{ needs.verify-ui.result }}
+          EXPECTED_TREE: ${{ needs.gate-core.outputs.tree }}
+          MANIFEST_SHA256: ${{ needs.gate-core.outputs.manifest_sha256 }}
+          CORE_BAD: ${{ needs.gate-core.outputs.bad }}
+        run: |
+          set +e -uo pipefail
+          FINALIZE_WORK="$RUNNER_TEMP/finalize-work"
+          mkdir -p "$FINALIZE_WORK"
+          OUT="$FINALIZE_WORK/finalize.out"
+          : > "$OUT"
+          if [ "$CORE_JOB_RESULT" != success ] || [ "$UI_JOB_RESULT" != success ]; then
+            {
+              echo "gate-core=$CORE_JOB_RESULT verify-ui=$UI_JOB_RESULT"
+              echo "GATE: FAILED"
+            } | tee -a "$OUT"
+            bad="$CORE_BAD"
+            [ -z "$bad" ] && bad="gate-core=$CORE_JOB_RESULT verify-ui=$UI_JOB_RESULT"
+            echo "result=FAIL" >> "$GITHUB_OUTPUT"
+            echo "bad=$(printf '%s' "$bad" | cut -c1-110)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git cat-file -e "$TARGET_SHA^{commit}" 2>/dev/null; then
+            git fetch -q origin "$TARGET_SHA"
+          fi
+          git clone --quiet --no-checkout . "$FINALIZE_WORK/repo"
+          git -C "$FINALIZE_WORK/repo" -c advice.detachedHead=false checkout --quiet --detach "$TARGET_SHA"
+          OUTCOMES=$(printf '{"gate-core":"%s","verify-ui":"%s"}' "$CORE_JOB_RESULT" "$UI_JOB_RESULT")
+          python3 scripts/release-gate-shards.py finalize \
+            --manifest "$FINALIZE_WORK/core/shard-manifest.json" \
+            --expected-manifest-sha256 "$MANIFEST_SHA256" \
+            --repo "$FINALIZE_WORK/repo" \
+            --expected-commit "$TARGET_SHA" \
+            --expected-tree "$EXPECTED_TREE" \
+            --pin-from scripts/release-gate.sh \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --core-result-file "$FINALIZE_WORK/core/core-meta.json" \
+            --core-evidence-dir "$FINALIZE_WORK/core/verify-evidence" \
+            --shards-dir "$FINALIZE_WORK/shards" \
+            --job-outcomes "$OUTCOMES" 2>&1 | tee -a "$OUT"
+          fin_rc=${PIPESTATUS[0]}
+          python3 scripts/scan-secrets.py \
+            "$FINALIZE_WORK/core/gate.out" \
+            "$FINALIZE_WORK/core/logs" \
+            "$FINALIZE_WORK/shards/shard-1/logs" \
+            "$FINALIZE_WORK/shards/shard-2/logs" \
+            "$FINALIZE_WORK/shards/shard-3/logs" 2>&1 | tee -a "$OUT"
+          scan_rc=${PIPESTATUS[0]}
+          if [ "$fin_rc" -eq 0 ] && [ "$scan_rc" -eq 0 ]; then
+            echo "GATE: ALL PASS" | tee -a "$OUT"
+            echo "result=PASS" >> "$GITHUB_OUTPUT"
+            echo "bad=" >> "$GITHUB_OUTPUT"
+          else
+            echo "GATE: FAILED" | tee -a "$OUT"
+            echo "result=FAIL" >> "$GITHUB_OUTPUT"
+            echo "bad=finalize_rc=$fin_rc scan_rc=$scan_rc" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "### Release gate finalization on $TARGET_SHA"
+            echo
+            echo '~~~'
+            cat "$OUT"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload finalized gate summary
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-gate-${{ github.event_name == 'workflow_dispatch' && inputs.sha || 'proof' }}-attempt-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/gate-work/gate.out
-            ${{ runner.temp }}/gate-work/logs
-            ${{ runner.temp }}/gate-work/verify-evidence
+            ${{ runner.temp }}/finalize-work/finalize.out
+            ${{ runner.temp }}/finalize-work/core/gate.out
+            ${{ runner.temp }}/finalize-work/core/shard-manifest.json
+          retention-days: 3
           if-no-files-found: warn
       - name: Post final status
-        if: always() && steps.target.outcome == 'success'
+        if: always() && needs.gate-core.outputs.target_ok == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ steps.gate.outputs.result }}
-          BAD: ${{ steps.gate.outputs.bad }}
-          TREE: ${{ steps.target.outputs.tree }}
-          RELEASE_RUN: ${{ steps.target.outputs.release_run }}
-          WHY: ${{ steps.target.outputs.why }}
+          RESULT: ${{ steps.finalize.outputs.result }}
+          BAD: ${{ steps.finalize.outputs.bad }}
+          TREE: ${{ needs.gate-core.outputs.tree }}
+          RELEASE_RUN: ${{ needs.gate-core.outputs.release_run }}
+          WHY: ${{ needs.gate-core.outputs.why }}
         run: |
           if [ "$RESULT" = PASS ]; then
             state=success; desc="PASS (strict, --release) tree $TREE"
@@ -212,19 +543,22 @@ jobs:
             -f target_url="$RUN_URL" -f description="$(printf '%s' "$desc" | cut -c1-140)" >/dev/null
           echo "posted $CONTEXT=$state on $STATUS_SHA: $desc"
       - name: Ledger row (dry run, TEST)
-        if: always() && github.event_name == 'pull_request' && steps.target.outcome == 'success'
+        if: always() && github.event_name == 'pull_request' && needs.gate-core.outputs.target_ok == 'yes'
         env:
-          RESULT: ${{ steps.gate.outputs.result }}
-          TREE: ${{ steps.target.outputs.tree }}
+          RESULT: ${{ steps.finalize.outputs.result }}
+          TREE: ${{ needs.gate-core.outputs.tree }}
         run: |
           python3 scripts/ledger-append.py --dry-run --actor "Release gate workflow (TEST)" \
             --decision "TEST proof run of the release gate on $TARGET_SHA" \
             --evidence "TEST ; commit $TARGET_SHA ; tree $TREE ; run $RUN_URL ; $RESULT"
+      - name: Fail job if gate did not pass
+        if: steps.finalize.outputs.result != 'PASS'
+        run: exit 1
 
   ledger:
     name: Ledger row on release-gate-ledger (release PASS only)
-    needs: gate
-    if: github.event_name == 'workflow_dispatch' && needs.gate.outputs.result == 'PASS' && needs.gate.outputs.release_run == 'yes'
+    needs: gate-finalize
+    if: github.event_name == 'workflow_dispatch' && needs.gate-finalize.outputs.result == 'PASS' && needs.gate-finalize.outputs.release_run == 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -234,7 +568,7 @@ jobs:
       cancel-in-progress: false
     env:
       TARGET_SHA: ${{ inputs.sha }}
-      TREE: ${{ needs.gate.outputs.tree }}
+      TREE: ${{ needs.gate-finalize.outputs.tree }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       LEDGER_BRANCH: release-gate-ledger
     steps:

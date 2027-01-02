@@ -118,6 +118,10 @@ jobs:
         run: bash scripts/tests/verify-release.sh
       - name: Runner-capacity rerun decision tests
         run: bash scripts/tests/ci-rerun-capacity.sh
+      - name: Release gate timeout tests
+        run: bash scripts/tests/release-gate-timeout.sh
+      - name: Release gate shard tests
+        run: bash scripts/tests/release-gate-shards.sh
 
   rust:
     name: Rust (fmt, clippy, tests) — Linux

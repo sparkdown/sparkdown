@@ -7,6 +7,8 @@
 
 # The release gate (it holds the scenario pin) and the release path.
 /scripts/release-gate.sh @paulovitorjp
+/scripts/release-gate-shards.py @paulovitorjp
+/scripts/release-gate-journey-weights.json @paulovitorjp
 /scripts/release.sh @paulovitorjp
 /scripts/check-gate-pass.py @paulovitorjp
 /scripts/release-tag.sh @paulovitorjp
