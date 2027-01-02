@@ -179,7 +179,7 @@ jobs:
           WORK="$GATE_WORK" bash scripts/release-gate.sh \
             --release \
             --verify-only j17 \
-            --export-binary "$GATE_WORK/sparkdown-bin" \
+            --export-binary "$GATE_WORK/exported-binary/sparkdown" \
             --core-meta-out "$GATE_WORK/core-meta.json" \
             "$TARGET_SHA" 2>&1 | tee "$GATE_WORK/gate.out"
           rc=$?
@@ -204,7 +204,7 @@ jobs:
           set -euo pipefail
           digest=$(python3 scripts/release-gate-shards.py plan \
             --repo "$GATE_WORK/repo" \
-            --binary "$GATE_WORK/sparkdown-bin" \
+            --binary "$GATE_WORK/exported-binary/sparkdown" \
             --weights scripts/release-gate-journey-weights.json \
             --shards 3 \
             --core-journeys j17 \
@@ -215,14 +215,14 @@ jobs:
             --digest-out "$GATE_WORK/shard-manifest.sha256")
           echo "manifest_sha256=$digest" >> "$GITHUB_OUTPUT"
           echo "core_attempt=${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
-          tar -cf "$GATE_WORK/sparkdown-bin.tar" -C "$GATE_WORK" sparkdown-bin
+          tar -cf "$GATE_WORK/sparkdown-release.tar" -C "$GATE_WORK/exported-binary" sparkdown
           cat "$GATE_WORK/shard-manifest.json"
       - name: Upload release binary and shard manifest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-gate-bin-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/gate-work/sparkdown-bin.tar
+            ${{ runner.temp }}/gate-work/sparkdown-release.tar
             ${{ runner.temp }}/gate-work/shard-manifest.json
           retention-days: 1
           if-no-files-found: error
@@ -323,8 +323,8 @@ jobs:
                    WINDOWS_CERTIFICATE WINDOWS_CERTIFICATE_PASSWORD SSH_AUTH_SOCK; do
             unset "$v"
           done
-          tar -xf "$SHARD_WORK/bundle/sparkdown-bin.tar" -C "$SHARD_WORK/bin"
-          BIN="$SHARD_WORK/bin/sparkdown-bin"
+          tar -xf "$SHARD_WORK/bundle/sparkdown-release.tar" -C "$SHARD_WORK/bin"
+          BIN="$SHARD_WORK/bin/sparkdown"
           chmod +x "$BIN"
           ONLY_IDS=$(python3 scripts/release-gate-shards.py verify-shard-inputs \
             --manifest "$SHARD_WORK/bundle/shard-manifest.json" \
@@ -348,13 +348,21 @@ jobs:
             (cd "$SKILL/scripts" && python3 harness.py down)
             exit 1
           fi
+          # GitHub runs steps with bash -e. Keep going after a journey or scan
+          # failure so the harness stops and the shard metadata is recorded.
+          set +e
           (cd "$SKILL/scripts" && python3 verify.py --bin "$BIN" --evidence "$EV" --repo "$SHARD_WORK/repo" --only "$ONLY_IDS") \
             2>&1 | tee "$SHARD_WORK/logs/verify-ui-shard-$SHARD.log"
-          verify_rc=${PIPESTATUS[0]}
+          verify_pipe=("${PIPESTATUS[@]}")
+          verify_rc=${verify_pipe[0]}
+          if [ "$verify_rc" -eq 0 ] && [ "${verify_pipe[1]}" -ne 0 ]; then
+            verify_rc=${verify_pipe[1]}
+          fi
           (cd "$SKILL/scripts" && python3 harness.py down)
           python3 scripts/scan-secrets.py "$SHARD_WORK/logs/verify-ui-shard-$SHARD.log" \
             > "$SHARD_WORK/logs/secret-scan-shard-$SHARD.log" 2>&1
           scan_rc=$?
+          set -e
           BIN_SHA256=$(sha256sum "$BIN" | awk '{print $1}')
           SCEN_SHA256=$(cd "$SKILL/scripts" && python3 verify.py --print-scenarios-hash)
           python3 scripts/release-gate-shards.py record-shard \

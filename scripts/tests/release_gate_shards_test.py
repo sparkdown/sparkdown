@@ -150,6 +150,103 @@ class WorkflowAndGateStructure(unittest.TestCase):
         )
 
 
+    def test_exported_and_restored_binary_keeps_sparkdown_name(self):
+        import tarfile
+        import textwrap
+
+        def step_run(name):
+            marker = f"      - name: {name}\n"
+            self.assertIn(marker, self.yml)
+            block = self.yml.split(marker, 1)[1].split("\n      - ", 1)[0]
+            run_block = block.split("        run: |\n", 1)[1]
+            return textwrap.dedent(run_block)
+
+        core = self.jobs["gate-core"]
+        exported = re.search(r'--export-binary\s+"([^"]+)"', core)
+        self.assertIsNotNone(exported)
+        self.assertEqual(pathlib.PurePosixPath(exported.group(1)).name, "sparkdown")
+        planned = re.search(r'release-gate-shards\.py plan.*?\n\s*--binary\s+"([^"]+)"', core, re.S)
+        self.assertIsNotNone(planned)
+        self.assertEqual(planned.group(1), exported.group(1))
+        restored = re.search(r'^\s*BIN="([^"]+)"', self.jobs["verify-ui"], re.M)
+        self.assertIsNotNone(restored)
+        self.assertEqual(pathlib.PurePosixPath(restored.group(1)).name, "sparkdown")
+
+        # Execute the actual archive and restore commands from the workflow.
+        with tempfile.TemporaryDirectory(prefix="rg-binary-name-") as d:
+            root = pathlib.Path(d)
+            work, shard = root / "core", root / "shard"
+            (shard / "bin").mkdir(parents=True)
+            (shard / "bundle").mkdir()
+            env = {**os.environ, "GATE_WORK": str(work), "SHARD_WORK": str(shard)}
+            dest = pathlib.Path(exported.group(1).replace("$GATE_WORK", str(work)))
+            dest.parent.mkdir(parents=True)
+            dest.write_text("#!/bin/sh\nexit 0\n")
+            pack = [l.strip() for l in step_run("Build shard manifest and archive release binary").splitlines()
+                    if l.strip().startswith("tar ")]
+            unpack = [l.strip() for l in step_run("Verify shard inputs and run verify-ui shard").splitlines()
+                      if l.strip().startswith(("tar ", "BIN=", "chmod +x"))]
+            self.assertEqual(len(pack), 1)
+            self.assertEqual(len(unpack), 3)
+            p = subprocess.run(["bash", "-e", "-c", pack[0]], env=env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            archives = list(work.glob("*.tar"))
+            self.assertEqual(len(archives), 1)
+            shutil.copy(archives[0], shard / "bundle" / archives[0].name)
+            with tarfile.open(archives[0]) as tf:
+                self.assertEqual(tf.getnames(), ["sparkdown"])
+            p = subprocess.run(["bash", "-e", "-c", "\n".join(unpack) + '\nprintf "%s" "$BIN"'],
+                               env=env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            got = pathlib.Path(p.stdout)
+            self.assertEqual(got.name, "sparkdown")
+            self.assertTrue(os.access(got, os.X_OK))
+            self.assertEqual(got.read_bytes(), dest.read_bytes())
+
+    def test_failed_shard_stops_harness_scans_logs_and_records_result(self):
+        import textwrap
+        marker = "      - name: Verify shard inputs and run verify-ui shard\n"
+        block = self.yml.split(marker, 1)[1].split("\n      - ", 1)[0]
+        script = textwrap.dedent(block.split("        run: |\n", 1)[1])
+        script = 'SKILL="$SHARD_WORK/repo/.cursor/skills/verify-sparkdown"' + script.split(
+            'SKILL="$SHARD_WORK/repo/.cursor/skills/verify-sparkdown"', 1)[1]
+        script = re.sub(r"\$\{\{.*?\}\}", "1", script)
+        for verify_exit, scan_exit in ((0, 0), (1, 0), (0, 1)):
+            with self.subTest(verify_exit=verify_exit, scan_exit=scan_exit), \
+                    tempfile.TemporaryDirectory(prefix="rg-shard-result-") as d:
+                root = pathlib.Path(d)
+                skill = root / "repo/.cursor/skills/verify-sparkdown/scripts"
+                skill.mkdir(parents=True)
+                (root / "logs").mkdir()
+                (root / "scripts").mkdir()
+                (skill / "harness.py").write_text(
+                    "import os,sys\n"
+                    "open(os.environ['SHARD_WORK']+'/events','a').write('harness '+sys.argv[1]+'\\n')\n")
+                (skill / "verify.py").write_text(
+                    "import os,sys\n"
+                    "if '--print-scenarios-hash' in sys.argv: print('pin')\n"
+                    "else: sys.exit(int(os.environ['VERIFY_EXIT']))\n")
+                (root / "scripts/scan-secrets.py").write_text(
+                    "import os,sys\n"
+                    "open(os.environ['SHARD_WORK']+'/events','a').write('scan\\n')\n"
+                    "sys.exit(int(os.environ['SCAN_EXIT']))\n")
+                (root / "scripts/release-gate-shards.py").write_text(
+                    "import os,sys,json\n"
+                    "json.dump(sys.argv[1:],open(os.environ['SHARD_WORK']+'/shard-meta.json','w'))\n")
+                binary = root / "sparkdown"
+                binary.write_text("binary")
+                env = {**os.environ, "SHARD_WORK": d, "BIN": str(binary), "SHARD": "1",
+                       "ONLY_IDS": "j01", "VERIFY_EXIT": str(verify_exit), "SCAN_EXIT": str(scan_exit),
+                       "MANIFEST_SHA256": "m", "TARGET_SHA": "c", "EXPECTED_TREE": "t", "CORE_ATTEMPT": "1"}
+                p = subprocess.run(["bash", "-e", "-c", script], cwd=d, env=env,
+                                   capture_output=True, text=True, timeout=10)
+                self.assertEqual(p.returncode, 1 if verify_exit or scan_exit else 0, p.stdout + p.stderr)
+                self.assertEqual((root / "events").read_text().splitlines(),
+                                 ["harness up", "harness down", "scan"])
+                recorded = json.loads((root / "shard-meta.json").read_text())
+                self.assertEqual(recorded[recorded.index("--exit-code") + 1], str(verify_exit))
+                self.assertEqual(recorded[recorded.index("--secret-scan-exit-code") + 1], str(scan_exit))
+
 class ShardPlannerAndVerifier(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="rg-shards-test-"))
@@ -178,7 +275,7 @@ class ShardPlannerAndVerifier(unittest.TestCase):
         self.commit = run(["git", "rev-parse", "HEAD"], cwd=self.repo).stdout.strip()
         self.tree = run(["git", "rev-parse", "HEAD^{tree}"], cwd=self.repo).stdout.strip()
 
-        self.bin = self.tmp / "sparkdown-bin"
+        self.bin = self.tmp / "sparkdown"
         self.bin.write_bytes(b"fake-release-binary-content-v1\n")
         self.bin_sha = sha256_bytes(self.bin.read_bytes())
 
@@ -556,6 +653,29 @@ class ShardPlannerAndVerifier(unittest.TestCase):
         self.assertIn("needs.gate-core.outputs.core_attempt", yml)
         self.assertIn("overwrite: true", yml)
 
+
+    def test_plan_and_shard_inputs_reject_renamed_binary(self):
+        renamed = self.tmp / "sparkdown-bin"
+        shutil.copy(self.bin, renamed)
+        plan = run([
+            sys.executable, str(SHARDS_PY), "plan",
+            "--repo", str(self.repo), "--binary", str(renamed),
+            "--weights", str(WEIGHTS_JSON), "--pin-from", str(GATE_SH),
+            "--run-id", self.run_id, "--run-attempt", self.run_attempt,
+            "--out", str(self.tmp / "renamed-manifest.json"),
+        ])
+        self.assertEqual(plan.returncode, 1, plan.stdout + plan.stderr)
+        self.assertIn("must be named sparkdown", plan.stderr)
+        shard = run([
+            sys.executable, str(SHARDS_PY), "verify-shard-inputs",
+            "--manifest", str(self.manifest_path),
+            "--expected-manifest-sha256", self.manifest_digest,
+            "--repo", str(self.repo), "--binary", str(renamed), "--shard", "1",
+            "--pin-from", str(GATE_SH),
+            "--run-id", self.run_id, "--run-attempt", self.run_attempt,
+        ])
+        self.assertEqual(shard.returncode, 1, shard.stdout + shard.stderr)
+        self.assertIn("must be named sparkdown", shard.stderr)
 
 if __name__ == "__main__":
     unittest.main()

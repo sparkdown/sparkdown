@@ -154,6 +154,10 @@ def cmd_plan(args) -> int:
     if not binary.is_file():
         print(f"FAIL: binary not found: {binary}", file=sys.stderr)
         return 1
+    # The UI journeys find the application by its executable name.
+    if binary.name != "sparkdown":
+        print(f"FAIL: release binary must be named sparkdown, got {binary.name!r}", file=sys.stderr)
+        return 1
     if not weights_path.is_file():
         print(f"FAIL: weights file not found: {weights_path}", file=sys.stderr)
         return 1
@@ -211,6 +215,10 @@ def cmd_verify_shard_inputs(args) -> int:
     binary = pathlib.Path(args.binary)
     shard_key = str(args.shard)
     problems = []
+
+    if binary.name != "sparkdown":
+        print(f"FAIL: release binary must be named sparkdown, got {binary.name!r}", file=sys.stderr)
+        return 1
 
     if not manifest_path.is_file():
         print(f"FAIL: manifest not found: {manifest_path}", file=sys.stderr)

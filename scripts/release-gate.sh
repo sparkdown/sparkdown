@@ -346,6 +346,10 @@ step linux-release-build linux_release_build
 step release-binary-gate bash "$REPO/scripts/check-release-gate.sh" "$BIN"
 if [ -n "$EXPORT_BINARY" ]; then
   export_binary() {
+    if [ "$(basename "$EXPORT_BINARY")" != sparkdown ]; then
+      echo "exported release binary must be named sparkdown: $EXPORT_BINARY"
+      return 1
+    fi
     [ -f "$BIN" ] || { echo "release binary not found at $BIN"; return 1; }
     mkdir -p "$(dirname "$EXPORT_BINARY")"
     cp -f "$BIN" "$EXPORT_BINARY"
