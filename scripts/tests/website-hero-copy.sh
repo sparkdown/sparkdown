@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 python3 - "${1:-website/index.html}" <<'PY'
+import re
 import sys
 from html.parser import HTMLParser
 
@@ -15,6 +16,7 @@ class Page(HTMLParser):
         self.meta = {}
         self.values = {"title": [], "h1": [], "lede": [], "facts": []}
         self.active = []
+        self.heading_elements = []
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -25,6 +27,8 @@ class Page(HTMLParser):
         if tag in {"meta", "link", "img", "br", "hr", "input", "source", "area", "base", "embed", "wbr"}:
             return
         classes = a.get("class", "").split()
+        if any(entry[0] == "h1" for entry in self.stack):
+            self.heading_elements.append(tag)
         in_hero = any("hero" in entry[1] for entry in self.stack)
         key = None
         if tag == "title":
@@ -66,6 +70,8 @@ def values(key):
     return [" ".join(v.split()) for v in page.values[key]]
 
 checks = [
+    ("h1 markup", page.heading_elements, []),
+    ("h1 alignment", re.findall(r'<h1\b[^>]*class="([^"]*)"', open(sys.argv[1], encoding="utf-8").read()), ["diff-head line"]),
     ("title", values("title"), [title]),
     ("h1", values("h1"), [h1]),
     ("lede", values("lede"), [lede]),
