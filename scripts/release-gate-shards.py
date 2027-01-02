@@ -22,8 +22,22 @@ import sys
 SCHEMA_VERSION = 1
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+ATTEMPT_RE = re.compile(r"^[1-9][0-9]*$")
 PIN_RE = re.compile(r'^readonly SCENARIOS_PIN="([0-9a-f]{64})"$', re.M)
 VALID_STATUSES = ("PASS", "FAIL", "PARTIAL", "DESKTOP", "PENDING")
+
+
+def run_attempt_reusable(got, current) -> bool:
+    """True when got is this run's current attempt or an earlier one.
+
+    Failed-job reruns increment github.run_attempt without re-running successful
+    producers, so consumers must accept artifacts recorded on a prior attempt.
+    """
+    got_s = str(got) if got is not None else ""
+    cur_s = str(current) if current is not None else ""
+    if not ATTEMPT_RE.fullmatch(got_s) or not ATTEMPT_RE.fullmatch(cur_s):
+        return False
+    return int(got_s) <= int(cur_s)
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -256,9 +270,9 @@ def cmd_verify_shard_inputs(args) -> int:
         problems.append(f"tree mismatch (repo={tree}, manifest={manifest.get('tree')})")
     if str(manifest.get("run_id")) != str(args.run_id):
         problems.append(f"run_id mismatch (got={manifest.get('run_id')}, expected={args.run_id})")
-    if str(manifest.get("run_attempt")) != str(args.run_attempt):
+    if not run_attempt_reusable(manifest.get("run_attempt"), args.run_attempt):
         problems.append(
-            f"run_attempt mismatch (got={manifest.get('run_attempt')}, expected={args.run_attempt})"
+            f"run_attempt mismatch (got={manifest.get('run_attempt')}, expected<={args.run_attempt})"
         )
 
     try:
@@ -510,9 +524,9 @@ def cmd_finalize(args) -> int:
             problems.append(
                 f"manifest run_id {manifest.get('run_id')!r} != expected {args.run_id!r}"
             )
-        if str(manifest.get("run_attempt")) != str(args.run_attempt):
+        if not run_attempt_reusable(manifest.get("run_attempt"), args.run_attempt):
             problems.append(
-                f"manifest run_attempt {manifest.get('run_attempt')!r} != expected {args.run_attempt!r}"
+                f"manifest run_attempt {manifest.get('run_attempt')!r} is not reusable for current attempt {args.run_attempt!r}"
             )
         if expected_pin and manifest.get("scenarios_sha256") != expected_pin:
             problems.append(
@@ -597,9 +611,9 @@ def cmd_finalize(args) -> int:
                 problems.append(
                     f"core-meta run_id {core_meta.get('run_id')!r} != expected {args.run_id!r}"
                 )
-            if str(core_meta.get("run_attempt")) != str(args.run_attempt):
+            if not run_attempt_reusable(core_meta.get("run_attempt"), args.run_attempt):
                 problems.append(
-                    f"core-meta run_attempt {core_meta.get('run_attempt')!r} != expected {args.run_attempt!r}"
+                    f"core-meta run_attempt {core_meta.get('run_attempt')!r} is not reusable for current attempt {args.run_attempt!r}"
                 )
             if core_meta.get("exit_code") != 0:
                 problems.append(f"core-meta exit_code is {core_meta.get('exit_code')!r}, expected 0")
@@ -655,7 +669,7 @@ def cmd_finalize(args) -> int:
                         problems.append(f"shard-{sk}: metadata scenarios_sha256 mismatch")
                     if str(sm.get("run_id")) != str(args.run_id):
                         problems.append(f"shard-{sk}: metadata run_id mismatch")
-                    if str(sm.get("run_attempt")) != str(args.run_attempt):
+                    if not run_attempt_reusable(sm.get("run_attempt"), args.run_attempt):
                         problems.append(f"shard-{sk}: metadata run_attempt mismatch")
                     if sm.get("assigned") != expected_s_ids:
                         problems.append(f"shard-{sk}: metadata assigned journeys do not match manifest")

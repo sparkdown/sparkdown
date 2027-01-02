@@ -66,6 +66,8 @@ class WorkflowAndGateStructure(unittest.TestCase):
         self.assertIn("node-version: 22.22.2", ui)
         self.assertIn("VERIFY_NODE22=", ui)
         self.assertIn("verify-shard-inputs", ui)
+        self.assertIn("pattern: release-gate-bin-${{ github.run_id }}-attempt-*", ui)
+        self.assertIn("Select latest release binary bundle", ui)
         self.assertIn("scan-secrets.py", ui)
         self.assertIn("chmod +x", ui)
         self.assertIn("if-no-files-found: error", ui)
@@ -89,6 +91,11 @@ class WorkflowAndGateStructure(unittest.TestCase):
         self.assertIn("needs: [gate-core, verify-ui]", fin)
         self.assertIn("if: always()", fin)
         self.assertIn("release-gate-shards.py finalize", fin)
+        self.assertIn("pattern: release-gate-core-results-${{ github.run_id }}-attempt-*", fin)
+        self.assertIn("pattern: release-gate-shard-1-${{ github.run_id }}-attempt-*", fin)
+        self.assertIn("pattern: release-gate-shard-2-${{ github.run_id }}-attempt-*", fin)
+        self.assertIn("pattern: release-gate-shard-3-${{ github.run_id }}-attempt-*", fin)
+        self.assertIn("Select latest core and shard artifacts", fin)
         self.assertIn("scan-secrets.py", fin)
         self.assertIn("GATE: ALL PASS", fin)
         self.assertIn('state="$state"', fin)
@@ -384,8 +391,15 @@ class ShardPlannerAndVerifier(unittest.TestCase):
         bad_bin[bad_bin.index("--binary") + 1] = str(other_bin)
         self.assertEqual(run(bad_bin).returncode, 1)
 
-        # Mismatched run_id / attempt / pin / unknown shard
-        for flag, val in (("--run-id", "0"), ("--run-attempt", "2"), ("--expected-scenarios-pin", "1" * 64), ("--shard", "9")):
+        # A later workflow attempt may reuse a manifest produced by an earlier successful gate-core.
+        rerun = base_args[:]
+        rerun[rerun.index("--run-attempt") + 1] = "2"
+        ok_rerun = run(rerun)
+        self.assertEqual(ok_rerun.returncode, 0, ok_rerun.stderr)
+        self.assertEqual(ok_rerun.stdout.strip(), ",".join(self.manifest["shards"]["1"]))
+
+        # Mismatched run_id / invalid attempt / pin / unknown shard
+        for flag, val in (("--run-id", "0"), ("--run-attempt", "0"), ("--expected-scenarios-pin", "1" * 64), ("--shard", "9")):
             mut = base_args[:]
             mut[mut.index(flag) + 1] = val
             self.assertEqual(run(mut).returncode, 1, f"expected failure for {flag}={val}")
@@ -516,7 +530,16 @@ class ShardPlannerAndVerifier(unittest.TestCase):
         self.assertEqual(self.run_finalize(cm4, ce4, sd4, tree="b" * 40).returncode, 1)
         self.assertEqual(self.run_finalize(cm4, ce4, sd4, pin="c" * 64).returncode, 1)
         self.assertEqual(self.run_finalize(cm4, ce4, sd4, run_id="12345").returncode, 1)
+        self.assertEqual(self.run_finalize(cm4, ce4, sd4, run_attempt="0").returncode, 1)
+
+        # An artifact attempt newer than the current workflow attempt is rejected.
+        smp = sd4 / "shard-2" / "shard-meta.json"
+        sm = json.loads(smp.read_text(encoding="utf-8"))
+        sm["run_attempt"] = "3"
+        smp.write_text(json.dumps(sm), encoding="utf-8")
         self.assertEqual(self.run_finalize(cm4, ce4, sd4, run_attempt="2").returncode, 1)
+        sm["run_attempt"] = self.run_attempt
+        smp.write_text(json.dumps(sm), encoding="utf-8")
 
         # Mismatched binary_sha256 in shard results.json
         r3p = sd4 / "shard-3" / "verify-evidence" / "results.json"
@@ -524,6 +547,19 @@ class ShardPlannerAndVerifier(unittest.TestCase):
         r3d["binary_sha256"] = "d" * 64
         r3p.write_text(json.dumps(r3d), encoding="utf-8")
         self.assertEqual(self.run_finalize(cm4, ce4, sd4).returncode, 1)
+
+    def test_finalize_accepts_prior_attempt_artifacts_after_failed_job_rerun(self):
+        _, core_meta, core_ev, shards_dir = self.make_valid_finalize_tree()
+        p = self.run_finalize(core_meta, core_ev, shards_dir, run_attempt="2")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("FINALIZE: OK (26 journeys verified exact-once", p.stdout)
+
+        smp = shards_dir / "shard-2" / "shard-meta.json"
+        sm = json.loads(smp.read_text(encoding="utf-8"))
+        sm["run_attempt"] = "2"
+        smp.write_text(json.dumps(sm), encoding="utf-8")
+        p_mixed = self.run_finalize(core_meta, core_ev, shards_dir, run_attempt="2")
+        self.assertEqual(p_mixed.returncode, 0, p_mixed.stdout + p_mixed.stderr)
 
 
 if __name__ == "__main__":
