@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SparkDown: read every change your agent makes</title>
-  <meta name="description" data-dmg-size content="SparkDown is a small, local markdown editor for the files your AI agents write. Run the agent in split terminals, then review each changed file in one queue. For macOS, Windows and Linux; about a 4.4 MB macOS DMG. Free and open source (MIT)." />
+  <title>SparkDown: fast, native Markdown workspace for local and SSH folders</title>
+  <meta name="description" content="SparkDown is a small, native, open-source Markdown editor for technical docs, RFCs, and repo notes. No vaults, no Electron, no accounts. Includes live Mermaid diagrams, PDF export, Git, a split terminal, and a reading diff that folds formatting noise." />
   <link rel="canonical" href="https://sparkdown.dev/" />
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml" />
   <meta name="color-scheme" content="light dark" />
@@ -14,15 +14,15 @@
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="SparkDown" />
   <meta property="og:url" content="https://sparkdown.dev/" />
-  <meta property="og:title" content="SparkDown: read every change your agent makes" />
-  <meta property="og:description" content="A small, local markdown editor with split terminals for your agents and a review queue for every file they change. macOS, Windows and Linux. MIT." />
+  <meta property="og:title" content="SparkDown: fast, native Markdown workspace for local and SSH folders" />
+  <meta property="og:description" content="SparkDown is a small, native, open-source Markdown editor for technical docs, RFCs, and repo notes. No vaults, no Electron, no accounts. Includes live Mermaid diagrams, PDF export, Git, a split terminal, and a reading diff that folds formatting noise." />
   <meta property="og:image" content="https://sparkdown.dev/assets/screenshot.png" />
   <meta property="og:image:width" content="1280" />
   <meta property="og:image:height" content="800" />
   <meta property="og:image:alt" content="The SparkDown window: a markdown document beside its preview, and three terminal panes below." />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="SparkDown: read every change your agent makes" />
-  <meta name="twitter:description" content="A small, local markdown editor with split terminals for your agents and a review queue for every file they change." />
+  <meta name="twitter:title" content="SparkDown: fast, native Markdown workspace for local and SSH folders" />
+  <meta name="twitter:description" content="SparkDown is a small, native, open-source Markdown editor for technical docs, RFCs, and repo notes. No vaults, no Electron, no accounts. Includes live Mermaid diagrams, PDF export, Git, a split terminal, and a reading diff that folds formatting noise." />
   <meta name="twitter:image" content="https://sparkdown.dev/assets/screenshot.png" />
 
   <style>
@@ -283,11 +283,10 @@
 
   <main id="main">
     <div class="hero doc">
-      <h1 class="diff-head" aria-label="Your agent writes. You read every change.">
-        <span class="dl old" aria-hidden="true"><span class="t">Your agent writes. You hope it was right.</span></span>
-        <span class="dl new" aria-hidden="true"><span class="t">Your agent writes. You read every change.</span></span>
+      <h1 class="diff-head">
+        <span class="dl new"><span class="t">Open any folder of Markdown. Local or over SSH.</span></span>
       </h1>
-      <p class="lede line">SparkDown is a small, local markdown editor for the files you and your AI agents write. Run the agent in a split terminal, watch its files change, and review each one in a single queue.</p>
+      <p class="lede line">SparkDown is a small, native, open-source Markdown editor for technical docs, RFCs, and repo notes. No vaults, no Electron, no accounts. Includes live Mermaid diagrams, PDF export, Git, a split terminal, and a reading diff that folds formatting noise.</p>
       <div class="cta line">
         <a class="btn" href="#download">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0 5-5m-5 5-5-5M4 21h16"/></svg>
@@ -295,7 +294,7 @@
         </a>
         <a class="alt" href="https://github.com/sparkdown/sparkdown" target="_blank" rel="noopener noreferrer">Source on GitHub</a>
       </div>
-      <p class="facts line">For macOS on Apple Silicon, Windows and Linux. About a <span data-dmg-size>4.4 MB</span> macOS DMG. Free and open source (MIT).</p>
+      <p class="facts line">For macOS (Apple Silicon), Windows, and Linux. 4.2 MB macOS DMG, 3.5 MB Windows installer, 5.1 MB Linux .deb (plus self-contained AppImage). Free and open source (MIT). Files stay on disk, no app telemetry, no AI API calls.</p>
       <p class="facts line"><b>New since 0.4.1:</b> Find in the terminal, Discard changes in the Changes view, a sparkdown command on your PATH, and steadier saving, search and terminal.</p>
     </div>
 

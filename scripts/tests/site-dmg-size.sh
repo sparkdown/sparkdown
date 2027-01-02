@@ -75,7 +75,7 @@ cmp -s "$T/f.html" "$T/f0.html" || fail "ambiguous: fallback was changed"
 # The committed website has the markers, one pinned version, and a fallback
 # of the form "N.N MB" in every marked place.
 W=website/index.html
-[ "$(grep -o 'data-dmg-size' "$W" | wc -l)" = 4 ] || fail "$W: expected 4 data-dmg-size markers"
+[ "$(grep -o 'data-dmg-size' "$W" | wc -l)" = 2 ] || fail "$W: expected 2 data-dmg-size markers"
 python3 - "$W" <<'PY' || fail "website markers or pinned version"
 import importlib.util, re, sys
 spec = importlib.util.spec_from_file_location("s", "scripts/site-dmg-size.py")

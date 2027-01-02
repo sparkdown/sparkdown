@@ -21,7 +21,7 @@ only the canonical, Open Graph and Twitter URLs are absolute.
   hard-coded tag or a direct DMG link).
 - Size: quote the published Apple Silicon **DMG** only. Do not claim an installed
   `.app` size unless it was re-measured for that version. The "About a N MB
-  macOS DMG" lines (and the meta description) carry `data-dmg-size`. When Pages
+  macOS DMG" lines carry `data-dmg-size`. When Pages
   deploys, `scripts/site-dmg-size.py` reads the version from the pinned download
   links, looks up that release's `SparkDown_<version>_aarch64.dmg` on the GitHub
   API and writes its size in decimal MB (1 MB = 1,000,000 bytes, one decimal).
