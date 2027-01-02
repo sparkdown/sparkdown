@@ -306,8 +306,8 @@ class ShardPlannerAndVerifier(unittest.TestCase):
 
     def run_finalize(self, core_meta, core_ev, shards_dir, manifest_path=None,
                      manifest_digest=None, commit=None, tree=None, pin=None,
-                     run_id=None, run_attempt=None, outcomes=None):
-        return run([
+                     run_id=None, run_attempt=None, core_run_attempt=None, outcomes=None):
+        cmd = [
             sys.executable, str(SHARDS_PY), "finalize",
             "--manifest", str(manifest_path or self.manifest_path),
             "--expected-manifest-sha256", manifest_digest or self.manifest_digest,
@@ -321,7 +321,10 @@ class ShardPlannerAndVerifier(unittest.TestCase):
             "--core-evidence-dir", str(core_ev),
             "--shards-dir", str(shards_dir),
             "--job-outcomes", json.dumps(outcomes or {"gate-core": "success", "verify-ui": "success"}),
-        ])
+        ]
+        if core_run_attempt is not None:
+            cmd.extend(["--core-run-attempt", str(core_run_attempt)])
+        return run(cmd)
 
     def test_plan_exact_once_and_balanced(self):
         self.assertEqual(len(self.manifest["all_journeys"]), 26)
@@ -524,6 +527,34 @@ class ShardPlannerAndVerifier(unittest.TestCase):
         r3d["binary_sha256"] = "d" * 64
         r3p.write_text(json.dumps(r3d), encoding="utf-8")
         self.assertEqual(self.run_finalize(cm4, ce4, sd4).returncode, 1)
+
+
+    def test_finalize_supports_failed_job_rerun_attempt_and_rejects_stale_attempts(self):
+        # gate-core + shards 1,2 ran in attempt 1; shard 3 reran in attempt 2; finalize runs in attempt 2
+        _, cm, ce, sd = self.make_valid_finalize_tree()
+        s3p = sd / "shard-3" / "shard-meta.json"
+        s3 = json.loads(s3p.read_text(encoding="utf-8"))
+        s3["run_attempt"] = "2"
+        s3["core_run_attempt"] = "1"
+        s3p.write_text(json.dumps(s3), encoding="utf-8")
+        ok = self.run_finalize(cm, ce, sd, run_attempt="2", core_run_attempt="1")
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+        # Reject shard attempt greater than current finalize run_attempt
+        bad_future = self.run_finalize(cm, ce, sd, run_attempt="1", core_run_attempt="1")
+        self.assertEqual(bad_future.returncode, 1)
+
+        # Reject mismatched core_run_attempt on shard
+        s3["core_run_attempt"] = "2"
+        s3p.write_text(json.dumps(s3), encoding="utf-8")
+        bad_core = self.run_finalize(cm, ce, sd, run_attempt="2", core_run_attempt="1")
+        self.assertEqual(bad_core.returncode, 1)
+
+        # Workflow wires core_attempt and overwrite: true for failed-job reruns
+        yml = WORKFLOW_YML.read_text(encoding="utf-8")
+        self.assertIn("core_attempt:", yml)
+        self.assertIn("needs.gate-core.outputs.core_attempt", yml)
+        self.assertIn("overwrite: true", yml)
 
 
 if __name__ == "__main__":

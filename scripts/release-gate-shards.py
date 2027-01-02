@@ -317,6 +317,7 @@ def cmd_record_shard(args) -> int:
         "scenarios_sha256": args.scenarios_sha256,
         "run_id": str(args.run_id),
         "run_attempt": str(args.run_attempt),
+        "core_run_attempt": str(args.core_run_attempt or args.run_attempt),
         "assigned": assigned,
         "exit_code": int(args.exit_code),
         "secret_scan_exit_code": int(args.secret_scan_exit_code),
@@ -510,9 +511,10 @@ def cmd_finalize(args) -> int:
             problems.append(
                 f"manifest run_id {manifest.get('run_id')!r} != expected {args.run_id!r}"
             )
-        if str(manifest.get("run_attempt")) != str(args.run_attempt):
+        core_attempt = str(args.core_run_attempt or args.run_attempt)
+        if str(manifest.get("run_attempt")) != core_attempt:
             problems.append(
-                f"manifest run_attempt {manifest.get('run_attempt')!r} != expected {args.run_attempt!r}"
+                f"manifest run_attempt {manifest.get('run_attempt')!r} != expected core attempt {core_attempt!r}"
             )
         if expected_pin and manifest.get("scenarios_sha256") != expected_pin:
             problems.append(
@@ -597,9 +599,9 @@ def cmd_finalize(args) -> int:
                 problems.append(
                     f"core-meta run_id {core_meta.get('run_id')!r} != expected {args.run_id!r}"
                 )
-            if str(core_meta.get("run_attempt")) != str(args.run_attempt):
+            if str(core_meta.get("run_attempt")) != core_attempt:
                 problems.append(
-                    f"core-meta run_attempt {core_meta.get('run_attempt')!r} != expected {args.run_attempt!r}"
+                    f"core-meta run_attempt {core_meta.get('run_attempt')!r} != expected core attempt {core_attempt!r}"
                 )
             if core_meta.get("exit_code") != 0:
                 problems.append(f"core-meta exit_code is {core_meta.get('exit_code')!r}, expected 0")
@@ -655,8 +657,21 @@ def cmd_finalize(args) -> int:
                         problems.append(f"shard-{sk}: metadata scenarios_sha256 mismatch")
                     if str(sm.get("run_id")) != str(args.run_id):
                         problems.append(f"shard-{sk}: metadata run_id mismatch")
-                    if str(sm.get("run_attempt")) != str(args.run_attempt):
-                        problems.append(f"shard-{sk}: metadata run_attempt mismatch")
+                    sm_core_attempt = str(sm.get("core_run_attempt") or sm.get("run_attempt"))
+                    if sm_core_attempt != core_attempt:
+                        problems.append(
+                            f"shard-{sk}: metadata core_run_attempt {sm_core_attempt!r} != expected {core_attempt!r}"
+                        )
+                    try:
+                        s_att = int(str(sm.get("run_attempt")))
+                        c_att = int(core_attempt)
+                        cur_att = int(str(args.run_attempt))
+                        if not (c_att <= s_att <= cur_att):
+                            problems.append(
+                                f"shard-{sk}: metadata run_attempt {s_att} outside [{c_att}, {cur_att}]"
+                            )
+                    except ValueError:
+                        problems.append(f"shard-{sk}: invalid metadata run_attempt {sm.get('run_attempt')!r}")
                     if sm.get("assigned") != expected_s_ids:
                         problems.append(f"shard-{sk}: metadata assigned journeys do not match manifest")
                     if sm.get("exit_code") != 0:
@@ -754,6 +769,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--scenarios-sha256", required=True)
     p_rec.add_argument("--run-id", required=True)
     p_rec.add_argument("--run-attempt", required=True)
+    p_rec.add_argument("--core-run-attempt")
     p_rec.add_argument("--assigned", required=True)
     p_rec.add_argument("--exit-code", required=True, type=int)
     p_rec.add_argument("--secret-scan-exit-code", required=True, type=int)
@@ -770,6 +786,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--pin-from")
     p_fin.add_argument("--run-id", required=True)
     p_fin.add_argument("--run-attempt", required=True)
+    p_fin.add_argument("--core-run-attempt")
     p_fin.add_argument("--core-result-file", required=True)
     p_fin.add_argument("--core-evidence-dir", required=True)
     p_fin.add_argument("--shards-dir", required=True)
