@@ -3,7 +3,12 @@
 # exact commit and prints a PASS/FAIL table. Nothing is pushed, tagged or
 # released.
 #
-# Usage:   scripts/release-gate.sh [--release] <full-or-short-sha> [expected-version]
+# Usage:   scripts/release-gate.sh [--release] [--verify-only <ids>] [--export-binary <path>] [--core-meta-out <path>] <full-or-short-sha> [expected-version]
+#          --verify-only <ids>: partial run executing only the listed verify-ui
+#          journey IDs (non-empty comma-separated list); never prints GATE: ALL PASS.
+#          --export-binary <path>: copy the built Linux release binary out before
+#          cleanup removes the Cargo target directory.
+#          --core-meta-out <path>: write JSON metadata for the core phase.
 #          --release: the run is for a release (scripts/release.sh passes it);
 #          GATE_ALLOW_PENDING is refused.
 #          expected-version defaults to the version in src-tauri/tauri.conf.json
@@ -47,7 +52,54 @@ fi
 readonly SCENARIOS_PIN="630cb4d80e6dcde2915e331fe9556ab09cc395c0526b8c3cf1162c7087535362"
 
 RELEASE_MODE=0
-if [ "${1:-}" = --release ]; then RELEASE_MODE=1; shift; fi
+VERIFY_ONLY=""
+EXPORT_BINARY=""
+CORE_META_OUT=""
+PARTIAL_MODE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release)
+      RELEASE_MODE=1
+      shift
+      ;;
+    --verify-only)
+      if [ $# -lt 2 ] || [ -z "${2//[ ,]/}" ]; then
+        echo "release-gate: --verify-only requires a non-empty comma-separated list of journey IDs" >&2
+        exit 2
+      fi
+      VERIFY_ONLY="$2"
+      PARTIAL_MODE=1
+      shift 2
+      ;;
+    --export-binary)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        echo "release-gate: --export-binary requires a non-empty path" >&2
+        exit 2
+      fi
+      EXPORT_BINARY="$2"
+      shift 2
+      ;;
+    --core-meta-out)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        echo "release-gate: --core-meta-out requires a non-empty path" >&2
+        exit 2
+      fi
+      CORE_META_OUT="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    --*)
+      echo "release-gate: unknown option: $1" >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 ALLOW_PENDING=0
 if [ -n "${GATE_ALLOW_PENDING:-}" ] && [ "$GATE_ALLOW_PENDING" != 0 ]; then
   if [ $RELEASE_MODE -eq 1 ]; then
@@ -56,7 +108,7 @@ if [ -n "${GATE_ALLOW_PENDING:-}" ] && [ "$GATE_ALLOW_PENDING" != 0 ]; then
   fi
   ALLOW_PENDING=1
 fi
-SHA="${1:?usage: release-gate.sh [--release] <sha> [expected-version]}"
+SHA="${1:?usage: release-gate.sh [--release] [--verify-only <ids>] [--export-binary <path>] [--core-meta-out <path>] <sha> [expected-version]}"
 EXPECT_VERSION="${2:-}"
 GATE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="${SRC:-https://github.com/sparkdown/sparkdown.git}"
@@ -292,6 +344,20 @@ linux_release_build() {
 }
 step linux-release-build linux_release_build
 step release-binary-gate bash "$REPO/scripts/check-release-gate.sh" "$BIN"
+if [ -n "$EXPORT_BINARY" ]; then
+  export_binary() {
+    if [ "$(basename "$EXPORT_BINARY")" != sparkdown ]; then
+      echo "exported release binary must be named sparkdown: $EXPORT_BINARY"
+      return 1
+    fi
+    [ -f "$BIN" ] || { echo "release binary not found at $BIN"; return 1; }
+    mkdir -p "$(dirname "$EXPORT_BINARY")"
+    cp -f "$BIN" "$EXPORT_BINARY"
+    chmod +x "$EXPORT_BINARY"
+    sha256sum "$EXPORT_BINARY"
+  }
+  step export-binary export_binary
+fi
 
 # --- 8. smoke ------------------------------------------------------------------
 smoke_version() {
@@ -388,7 +454,11 @@ PY
       (cd "$SKILL/scripts" && python3 harness.py down)
       return 1
     fi
-    (cd "$SKILL/scripts" && python3 verify.py --bin "$BIN" --evidence "$ev" --repo "$REPO"); rc=$?
+    if [ -n "$VERIFY_ONLY" ]; then
+      (cd "$SKILL/scripts" && python3 verify.py --bin "$BIN" --evidence "$ev" --repo "$REPO" --only "$VERIFY_ONLY"); rc=$?
+    else
+      (cd "$SKILL/scripts" && python3 verify.py --bin "$BIN" --evidence "$ev" --repo "$REPO"); rc=$?
+    fi
     (cd "$SKILL/scripts" && python3 harness.py down)
     echo "verify.py exit $rc; evidence: $ev"
     [ -f "$ev/results.json" ] || { echo "no results.json"; return 1; }
@@ -449,6 +519,47 @@ else
   echo "fix-tests dependabot exemptions: none"
 fi
 echo "total: $(( $(date +%s) - START ))s   logs: $LOGS"
+FINAL_RC=0
+if [ $FAILED -ne 0 ]; then
+  FINAL_RC=1
+elif [ ${#PENDING[@]} -gt 0 ] && [ $ALLOW_PENDING -ne 1 ]; then
+  FINAL_RC=1
+fi
+if [ -n "$CORE_META_OUT" ]; then
+  FULL_TREE=$(git -C "$REPO" rev-parse 'HEAD^{tree}' 2>/dev/null || echo "")
+  BIN_FOR_HASH="$BIN"
+  [ -n "$EXPORT_BINARY" ] && [ -f "$EXPORT_BINARY" ] && BIN_FOR_HASH="$EXPORT_BINARY"
+  python3 - "$CORE_META_OUT" "$FULL_SHA" "$FULL_TREE" "$BIN_FOR_HASH" "$SCENARIOS_PIN"     "${GATE_RUN_ID:-}" "${GATE_RUN_ATTEMPT:-}" "$VERIFY_ONLY" "$FINAL_RC" "$FAILED" "${#PENDING[@]}"     "${RESULTS[@]}" <<'PY'
+import hashlib, json, os, pathlib, sys
+(out, commit, tree, bin_path, pin, run_id, run_attempt, verify_only,
+ rc, failed, pending_count, *results) = sys.argv[1:]
+bin_sha = ""
+if bin_path and os.path.isfile(bin_path):
+    h = hashlib.sha256()
+    with open(bin_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    bin_sha = h.hexdigest()
+meta = {
+    "schema_version": 1,
+    "commit": commit,
+    "tree": tree,
+    "binary_sha256": bin_sha,
+    "scenarios_sha256": pin,
+    "run_id": run_id,
+    "run_attempt": run_attempt,
+    "verify_only": [x.strip() for x in verify_only.split(",") if x.strip()],
+    "exit_code": int(rc),
+    "failed_count": int(failed),
+    "pending_count": int(pending_count),
+    "core_steps_ok": int(rc) == 0 and int(failed) == 0 and int(pending_count) == 0,
+    "results": results,
+}
+p = pathlib.Path(out)
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(json.dumps(meta, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+PY
+fi
 if [ $FAILED -ne 0 ]; then
   [ ${#PENDING[@]} -gt 0 ] && echo "PENDING: ${PENDING[*]}"
   echo "GATE: FAILED"; exit 1
@@ -461,5 +572,9 @@ if [ ${#PENDING[@]} -gt 0 ]; then
   fi
   echo "GATE: FAILED, ${#PENDING[@]} step(s) PENDING (${PENDING[*]}). PENDING fails the gate."
   exit 1
+fi
+if [ $PARTIAL_MODE -eq 1 ]; then
+  echo "GATE: CORE PASS (partial run; awaiting shard finalization)"
+  exit 0
 fi
 echo "GATE: ALL PASS"

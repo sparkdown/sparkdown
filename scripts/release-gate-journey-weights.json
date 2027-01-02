@@ -1,0 +1,32 @@
+{
+  "_note": "Measured verify-sparkdown journey durations (seconds) used for deterministic 3-shard balancing. Kept outside scenarios/ so scenario pin hashes stay unchanged.",
+  "default_seconds": 30,
+  "weights": {
+    "j01": 34.9,
+    "j02": 13.4,
+    "j03": 20.8,
+    "j04": 21.4,
+    "j05": 20.5,
+    "j06": 7.6,
+    "j07": 8,
+    "j08": 22,
+    "j09": 10.4,
+    "j10": 29.4,
+    "j11": 13.2,
+    "j12": 7.9,
+    "j13": 78.6,
+    "j14": 18.2,
+    "j15": 23.4,
+    "j16": 29.1,
+    "j17": 25.3,
+    "j18": 29.4,
+    "j19": 25.9,
+    "j20": 20.2,
+    "j21": 144.6,
+    "j22": 34.8,
+    "j23": 33.1,
+    "j24": 81.3,
+    "j25": 15.4,
+    "j26": 19.9
+  }
+}
